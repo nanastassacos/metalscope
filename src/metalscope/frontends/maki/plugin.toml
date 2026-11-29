@@ -1,0 +1,9 @@
+# The grants metalscope's Maki plugin needs: run metalscope, read its snapshot and oMLX's key, switch the model, and
+# reach oMLX on loopback. `metalscope maki install` writes this only when ~/.config/maki/plugin.toml is missing; an
+# existing one is checked, never rewritten.
+[permissions]
+run = true
+fs_read = true
+session_settings = true
+net = true
+net_hosts = ["127.0.0.1", "localhost"]

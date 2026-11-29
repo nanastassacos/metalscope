@@ -16,6 +16,8 @@ from tests.helpers import fake_profile, write_norms
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))     # Maki's, not the developer's
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
 
     def no_load(path, loader="mlx_lm"):
         raise AssertionError(f"loaded a model from {path}")
@@ -553,7 +555,7 @@ def test_uninstall_stops_ds4_removes_the_hook_restarts_omlx_and_removes_the_pi_p
     out, code, calls = uninstall(capsys)
     assert code == 0 and calls == ["ds4 stop", "omlx uninstall", "omlx restart", f"pi remove {config.PI_PACKAGE}"]
     assert out == ["ds4 stopped", "oMLX hook removed", "restarting oMLX without metalscope", "oMLX restarted",
-                   f"removed the Pi package {config.PI_PACKAGE}", *_kept()]
+                   f"removed the Pi package {config.PI_PACKAGE}", "Maki plugin: not installed", *_kept()]
 
 
 def test_uninstall_refuses_while_a_job_runs_and_touches_nothing(uninstall, capsys, monkeypatch):
@@ -574,10 +576,11 @@ def test_uninstall_with_nothing_installed_says_so_for_each_step_and_exits_0(unin
     uninstall.state.update(ds4=False, hook=SystemExit("no oMLX.app at /Applications/oMLX.app"), loaded=False, pi=None)
     out, code, calls = uninstall(capsys)
     assert code == 0 and calls == ["ds4 stop", "omlx uninstall"]
-    assert out == ["metalscope's ds4: not running", "oMLX hook: not installed", "Pi: not on PATH", *_kept()]
+    assert out == ["metalscope's ds4: not running", "oMLX hook: not installed", "Pi: not on PATH",
+                   "Maki plugin: not installed", *_kept()]
     uninstall.state.update(hook=False, pi=False)
     out, code, calls = uninstall(capsys)
-    assert code == 0 and out[1:3] == ["oMLX hook: not installed", "Pi package: not in `pi list`"]
+    assert code == 0 and out[2:3] == ["Pi package: not in `pi list`"] and "Maki plugin: not installed" in out
 
 
 def test_uninstall_whose_omlx_restart_fails_still_removes_the_pi_package_and_exits_1(uninstall, capsys):
@@ -587,7 +590,7 @@ def test_uninstall_whose_omlx_restart_fails_still_removes_the_pi_package_and_exi
     assert code == 1 and calls[-1] == f"pi remove {config.PI_PACKAGE}"
     assert out[3] == ("oMLX restart failed (server not answering at http://127.0.0.1:8008 after 180s): restart oMLX "
                       "by hand to finish")
-    assert out[4:] == [f"removed the Pi package {config.PI_PACKAGE}", *_kept()]
+    assert out[4:] == [f"removed the Pi package {config.PI_PACKAGE}", "Maki plugin: not installed", *_kept()]
 
 
 def test_uninstall_restarts_omlx_only_when_a_running_server_still_has_metalscope(uninstall, capsys):

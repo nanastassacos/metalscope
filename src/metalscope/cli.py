@@ -9,11 +9,11 @@ Backends (one serves a model at a time; starting one's model frees the other's):
     metalscope omlx install | uninstall    hook into oMLX.app (then metalscope omlx restart) · remove the hook
     metalscope omlx status | restart [--model ID] | load ID | unload ID | settings ID key=value
     metalscope ds4 install | serve GGUF [-- OPTS]   build ds4 with metalscope's patch · serve in the foreground
-    metalscope uninstall                   back to stock: ds4 stopped, the oMLX hook and Pi package removed (data kept)
+    metalscope uninstall                   back to stock: ds4 stopped, the oMLX hook and the Pi and Maki front ends removed
 
-Front ends: this command line and Pi:
+Front ends: this command line, Pi and Maki:
 
-    metalscope pi install | remove         the Pi extension (/model lists both backends' models; picking one starts it)
+    metalscope pi install | remove · maki install [--model ID] | remove   the Pi extension · the Maki plugin
 
 Every day:
 
@@ -66,7 +66,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import client, config, doctor
+from . import client, config, doctor, maki_install
 from .omlx import admin as omlx_admin, install as omlx_install
 
 def _set_mode(mode: str) -> None:
@@ -130,6 +130,14 @@ def cmd_pi(args) -> None:
               "starts its backend), then /scope")
     else:
         print(f"removed the Pi package {config.PI_PACKAGE}")
+
+
+def cmd_maki(args) -> None:
+    """The Maki front end: write the Lua plugin into ~/.config/maki and snapshot oMLX's models, or remove it."""
+    if args.action == "install":
+        maki_install.install(args.model or maki_install.DEFAULT_MODEL)
+    else:
+        maki_install.remove()
 
 
 def cmd_bench(args) -> None:
@@ -681,7 +689,8 @@ def cmd_ds4(args) -> None:
 
 def cmd_uninstall(args) -> None:
     """Back to stock engines: ds4 stopped, the oMLX hook removed (a running oMLX restarted without it), the Pi package
-    removed. Deletes no data. Refused while a job runs; a step that fails is said, the rest still run (exit 1)."""
+    and the Maki plugin removed. Deletes no data. Refused while a job runs; a step that fails is said, the rest still
+    run (exit 1)."""
     from . import backends
     from .ds4 import build
     backends.gpu_free("uninstall")                  # before anything changes: names the job and how to stop it
@@ -723,6 +732,13 @@ def cmd_uninstall(args) -> None:
             cmd_pi(argparse.Namespace(action="remove"))
         except SystemExit as exc:
             fail(f"Pi package: {exc}")
+    try:
+        if maki_install.remove(log=lambda line: None):
+            print("Maki plugin removed")
+        else:
+            print("Maki plugin: not installed")
+    except OSError as exc:
+        fail(f"Maki plugin: could not remove it ({exc})")
     print(f"kept: your data in {doctor.tilde(str(config.home()))}, the ds4 build and its models in "
           f"{doctor.tilde(str(build.build_dir()))}")
     print("last step: uv tool uninstall metalscope")
@@ -1028,9 +1044,14 @@ def main(argv=None) -> None:
     p = sub.add_parser("pi", help="the Pi front end: install or remove the extension")
     p.set_defaults(func=cmd_pi)
     p.add_argument("action", choices=["install", "remove"])
+    p = sub.add_parser("maki", help="the Maki front end: install or remove the Lua plugin")
+    p.set_defaults(func=cmd_maki)
+    p.add_argument("action", choices=["install", "remove"])
+    p.add_argument("--model", default=None,
+                   help=f"model to serve and make Maki's saved model (default: {maki_install.DEFAULT_MODEL})")
     sub.add_parser("uninstall", help="back to stock engines; your data stays",
                    description="Back to stock engines: stop ds4, remove the oMLX hook (restarting a running oMLX), "
-                               "remove the Pi package. Deletes no data. Then: uv tool uninstall metalscope"
+                               "remove the Pi package and the Maki plugin. Deletes no data. Then: uv tool uninstall metalscope"
                    ).set_defaults(func=cmd_uninstall)
     p = sub.add_parser("model", help="checkpoints: list them, show a served name's, link a served name to one")
     p.set_defaults(func=cmd_model)

@@ -13,13 +13,15 @@ metalscope omlx [MODEL] | omlx start [MODEL] | omlx stop     # MODEL: ds4 stoppe
 metalscope ds4 [MODEL|GGUF] | ds4 start [MODEL|GGUF] [--name ID] [--ctx N] [--no-wait] [-- DS4-SERVER OPTIONS] | ds4 stop
                                          # in the background, at the model's full context; oMLX's model unloaded first
 metalscope omlx install [--app PATH] | uninstall [--app PATH]
-metalscope uninstall                     # back to stock: ds4 stopped, the oMLX hook and Pi package removed; data kept
+metalscope uninstall                     # back to stock: ds4 stopped, the oMLX hook and the Pi and Maki front ends
+                                         # removed; data kept
 metalscope omlx status | restart [--model ID] | load ID | unload ID | settings ID key=value ...   [--url URL]
 metalscope ds4 install [--dir DIR] [--source URL|PATH] [--force]
 metalscope ds4 serve GGUF [--name ID] [--port 8009] [--ds4-dir DIR] [--ds4-port 8010] [-- DS4-SERVER OPTIONS]
 
-# front ends: this command line, Pi
+# front ends: this command line, Pi, Maki
 metalscope pi install | remove
+metalscope maki install [--model ID] | remove    # the Lua plugin: /model lists oMLX's models; picking one starts it
 
 # every day
 metalscope on | off

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- The Maki front end: `metalscope maki install [--model ID]` writes a Lua plugin into `~/.config/maki` (and
+  `metalscope maki remove` takes it out; `metalscope uninstall` does too). In Maki, `/model` lists oMLX's models as
+  `metalscope-omlx/...`; picking one starts it, `/scope start|stop|status` drives the backend, and the installed
+  model becomes Maki's saved model. `/scope view` (or `<C-\>`) opens a compact live panel of the reply: each token's
+  probability, the top alternatives, the experts it used, and the deepest lens read, fed by `/scope/api/live`.
+  `/scope board` opens the full board in a right split: TOKENS, MAP, LENS with SETTLING, EXPERTS and RESIDUAL STREAM
+  (`1`-`5`, `tab`, `h`/`l`, `m`, `q`), from the same stream with `lens=1&writes=1`. The default model is
+  `Swift-1.5-Qwen3.8-27B-4bit-MLX-vision`.
+
 ## 0.1.2 (2026-11-29)
 
 - ds4 moves from 5379c1c to b3f5018 (246 commits: faster V4.1 and Qwen3.8 decode and prefill, a session memory leak

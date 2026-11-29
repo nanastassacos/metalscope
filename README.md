@@ -92,6 +92,12 @@ The example steers with `joyful`, a concept that ships with its texts. On our Ma
 5. `/steer joyful`: every reply from now on is steered at the calibrated dose. After a reply, `/steer replay` shows
    it beside the same message answered unsteered. `/steer off` stops it.
 
+**With Maki** (install [Maki](https://maki.sh), then `metalscope maki install`): `/model` lists oMLX's models as
+`metalscope-omlx/...`; picking one starts it, and `/scope start | stop | status` drives the backend. `/scope view`
+(or `<C-\>`) opens a compact live panel; `/scope board` opens the full board in a right split — TOKENS, MAP, LENS
+with SETTLING, EXPERTS and RESIDUAL STREAM, keys `1`–`5`, `tab`, `h`/`l` for the focused token, `m` mini, `q`
+close. Maki starts on the model named at install (`--model`, default `Swift-1.5-Qwen3.8-27B-4bit-MLX-vision`).
+
 **Without Pi**, the same from the command line:
 
 ```bash

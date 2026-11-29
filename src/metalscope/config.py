@@ -31,6 +31,7 @@ import tempfile
 from pathlib import Path
 
 PI_PACKAGE = Path(__file__).resolve().parent / "frontends" / "pi"   # the Pi front end, shipped inside the package
+MAKI_PACKAGE = Path(__file__).resolve().parent / "frontends" / "maki"   # the Maki plugin, shipped inside the package
 MODES = ("off", "on")
 HEADER = "x-scope-trace"
 # Lets a client (e.g. the Pi extension) pick out its own requests on the live stream.
