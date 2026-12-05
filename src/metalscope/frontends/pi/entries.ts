@@ -45,7 +45,7 @@ export function registerEntries(pi: ExtensionAPI) {
 			return [...jobEntryLines(g.job, { width, th: theme }), ...list];
 		});
 	});
-	pi.registerEntryRenderer<{ v: 1; concept: ConceptInfo; rank: { rank: number; of: number } | null; backend: LearnBackend }>("scope-concept", (entry, _opts, theme) => {
+	pi.registerEntryRenderer<{ v: 1; concept: ConceptInfo; rank: { rank: number; of: number } | null; backend?: LearnBackend }>("scope-concept", (entry, _opts, theme) => {
 		const g = entry.data;
 		if (!g || g.v !== 1 || !g.concept) return undefined;
 		return margin((width) => overviewLines(g.concept, g.rank, g.backend, width, theme));

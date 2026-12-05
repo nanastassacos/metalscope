@@ -17,10 +17,13 @@ def _no_leaked_methods():
 
 @pytest.fixture(autouse=True)
 def _private_home(tmp_path_factory, monkeypatch):
-    """Every test gets a data home of its own unless it sets one, and no ds4 build (not the machine's: whether it is
-    current would decide what `ds4 start` does)."""
+    """Every test gets a data home of its own unless it sets one, and no ds4 or llama.cpp build (not the machine's:
+    whether it is current would decide what `start` does)."""
     monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path_factory.mktemp("home")))
     monkeypatch.setenv("METALSCOPE_DS4_DIR", str(tmp_path_factory.mktemp("ds4-build")))
+    monkeypatch.setenv("METALSCOPE_LLAMA_DIR", str(tmp_path_factory.mktemp("llama-build")))
+    for name in ("METALSCOPE_LLAMA_GGUF", "METALSCOPE_DS4_GGUF", "METALSCOPE_URL"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +50,14 @@ def _no_port_checks(request, monkeypatch):
     if "real_ports" not in request.fixturenames:
         from metalscope import backends
         monkeypatch.setattr(backends, "port_taken", lambda port: False)
+
+
+@pytest.fixture(autouse=True)
+def _no_machine_processes(monkeypatch):
+    """No test finds the machine's own processes by name (backends._pgrep): a live `ds4 serve` or `llama serve` and
+    their servers are never listed, stopped or signalled. A test that needs some sets its own _pgrep."""
+    from metalscope import backends
+    monkeypatch.setattr(backends, "_pgrep", lambda *a: [])
 
 
 @pytest.fixture(autouse=True)

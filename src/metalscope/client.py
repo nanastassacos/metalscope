@@ -1,11 +1,12 @@
-"""Talking to a metalscope server: oMLX's (metalscope runs inside it) or the ds4 proxy (``metalscope ds4 serve``).
+"""Talking to a metalscope server: oMLX's (metalscope runs inside it) or a hosted engine's proxy (``metalscope ds4
+serve``, ``metalscope llama serve``).
 
 One place for which servers there are and which one serves a model, and for the requests every caller makes: JSON
 under ``/scope/api``, a rendered prompt as the server's own token ids, and completions traced under one client id
 with that client's per-token events from the live feed (``Session``). Pi's provider.ts mirrors ``candidates`` in
-TypeScript. oMLX's admin API (load, unload, restart) is omlx/admin.py's.
+TypeScript for oMLX and ds4 (not llama yet). oMLX's admin API (load, unload, restart) is omlx/admin.py's.
 
-    candidates()      METALSCOPE_URL when set, else oMLX's URL (~/.omlx/settings.json), then the ds4 proxy's
+    candidates()      METALSCOPE_URL when set, else oMLX's URL (~/.omlx/settings.json), then the ds4 and llama proxies'
     serving()         those answering with a served model, as Clients with their status
     for_model(name)   the Client of the server serving ``name`` (else the first serving, else the first candidate)
 """
@@ -22,9 +23,11 @@ import urllib.request
 from typing import Optional
 
 from . import config
+from .hosted import TOKENIZE, hosts
 from .omlx import admin as omlx_admin
 
-DS4_URL = "http://127.0.0.1:8009"   # metalscope ds4 serve's default port
+DS4_URL = "http://127.0.0.1:8009"     # metalscope ds4 serve's default port
+LLAMA_URL = "http://127.0.0.1:8011"   # metalscope llama serve's
 # A request that never got a whole answer: refused or reset, timed out, or its reply cut short (IncompleteRead).
 BROKEN = (OSError, ValueError, http.client.HTTPException)
 
@@ -45,7 +48,7 @@ class ServerError(RuntimeError):
 
 def candidates() -> list[str]:
     url = config.env("URL")
-    return [url.rstrip("/")] if url else [omlx_admin.server_url(), DS4_URL]
+    return [url.rstrip("/")] if url else [omlx_admin.server_url(), *(h.url() for h in hosts().values())]
 
 
 def _where(url: str) -> tuple:
@@ -162,12 +165,13 @@ class Client:
     def tokenize(self, text: str) -> list[int]:
         """A rendered prompt as the server's own tokenizer reads it, chat markers included (POST /v1/scope/tokenize on
         a ``token_prompts`` server): the token ids it feeds as given."""
-        return [int(t) for t in self.post("/v1/scope/tokenize", {"text": text, "specials": True})["tokens"]]
+        return [int(t) for t in self.post(TOKENIZE, {"text": text, "specials": True})["tokens"]]
 
 
 def not_served(name: str) -> str:
     """What a job says for a model no server serves or can load (backends.require_served, web's job routes)."""
-    return f"{name} is not being served: start it with `metalscope omlx {name}` or `metalscope ds4 {name}`"
+    return (f"{name} is not being served: start it with `metalscope omlx {name}`, `metalscope ds4 {name}` or "
+            f"`metalscope llama {name}`")
 
 
 def serving() -> list[Client]:

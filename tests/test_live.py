@@ -6,11 +6,13 @@ import numpy as np
 import pytest
 
 from metalscope import config
-from metalscope.live import READOUT_KINDS, TraceManager
+from metalscope.hooks import is_hooked
+from metalscope.live import TraceManager
 from metalscope.middleware import conversation_meta
 from metalscope.store import Trace
 from tests.helpers import tiny_llama, tiny_moe
-from tests.helpers import Tok, drain, wait_saved
+from tests.helpers import Tok
+from tests.hosted_helpers import drain, wait_saved
 
 
 def test_mode_off_installs_nothing(home):
@@ -104,13 +106,14 @@ def test_batched_requests_are_split_and_saved(home):
 
     index = [json.loads(l) for l in config.index_path().read_text().splitlines()]
     assert {e["conversation"] for e in index} == {"c1", "c2"}
-    assert [e["experts"] for e in index] == [False, False]                  # a dense model
+    assert [(e["experts"], e["replay"]) for e in index] == [(False, True)] * 2      # a dense model; read-outs kept
     by_conv = {e["conversation"]: Trace.load(e["path"]) for e in index}
     a, c = by_conv["c1"], by_conv["c2"]
     assert a.tokens == [1, 5, 9, 11, 12] and a.prompt_len == 3
     assert a.get("resid_norm", 0).shape == (5,)
-    # The read-outs (the output's top k, both lenses) went out on the live stream; the trace keeps none.
-    assert not (a.kinds() | c.kinds()) & READOUT_KINDS and a.meta["level"] == c.meta["level"] == "on"
+    # The read-outs (the output's top k, the lens) are kept, and the reply's last token (never fed).
+    assert a.get("logit_ids").shape == (5, 10) and "lens_ids" in c.kinds() and a.meta["last_token"] == 13
+    assert a.meta["level"] == c.meta["level"] == "on"
 
     # Values match running request a on its own.
     solo = tiny_llama()
@@ -169,7 +172,7 @@ def test_a_trace_saved_with_meters_and_read_outs_still_loads(home):
            "logit_entropy/-1": np.ones(3, np.float32), "lens_ids/0": np.zeros((3, 10), np.int32),
            "lens_entropy/0": np.ones(3, np.float32), "jlens_ids/1": np.zeros((3, 10), np.int32),
            "jlens_entropy/1": np.ones(3, np.float32), "probe/1": np.zeros((3, 2), np.float32)}
-    np.savez_compressed(path / "arrays.npz", **arrays, **old)
+    np.savez_compressed(path / "arrays.npz", **dict(arrays, **old))
     meta = json.loads((path / "meta.json").read_text())
     meta.update(meter_names={"1": ["calm", "duty"]}, steer=dict(label="calm@0.3;read=calm/1", read=dict(name="calm", layer=1)),
                 vocab={"ids": [0], "text": ["a"]}, probe_names={"1": ["harm", "code"]}, jlens_flags=[])
@@ -321,9 +324,9 @@ def test_a_trace_stops_at_its_cap_and_keeps_its_first_tokens(home, monkeypatch, 
         path = max((home / "traces").rglob("meta.json"), key=lambda p: p.stat().st_mtime_ns).parent
         return Trace.load(path), drain(loop, q)
     whole, _ = run(10 ** 9)
-    # tiny_moe keeps 52 bytes a token (input_ids, two layers' resid_norm, resid_write_norm, router_ids and router_probs
-    # at k 2)
-    t, events = run(19 * 52 + 10 * 52)
+    # tiny_moe keeps 296 bytes a token (input_ids, two layers' resid_norm, resid_write_norm, router_ids and router_probs
+    # at k 2: 52; the read-outs, the output's top 10 and two lens layers': 244), a prompt chunk's 52 (no read-outs)
+    t, events = run(19 * 52 + 10 * 296)
     kept = 19 + (9 if mtp else 10)              # the prompt chunk and the decode steps that fit, whole windows under MTP
     assert t.meta["capped"] == kept and t.tokens == whole.tokens[:kept] and t.prompt_len == 20
     assert t.meta["completion"] == whole.meta["completion"] and t.meta["generated_tokens"] == 30
@@ -352,7 +355,7 @@ def test_records_line_up_with_their_tokens_past_a_cached_prefix_the_stop_token_a
     for cap in (None, 5, 12, 18, 24, 25):
         for cached in (0, 6):
             for extra in (0, 1):
-                monkeypatch.setattr(live, "TRACE_MAX_BYTES", 10 ** 12 if cap is None else cap * 52)   # 52 B a token
+                monkeypatch.setattr(live, "TRACE_MAX_BYTES", 10 ** 12 if cap is None else cap * 296)   # 296 B a token
                 rid, saved = f"c{cap}-{cached}-{extra}", mgr.saved
                 mgr.register(rid, "on", dict(client="me"))
                 cache = make_prompt_cache(model)
@@ -1001,10 +1004,15 @@ def test_mtp_reply_ending_on_a_correction_has_no_routing_for_it(home):
 
 class Qwen35Verifier:
     """mlx-vlm's Qwen3_5BatchInvariantForward as oMLX runs a Qwen3.5-family MTP verify window (its ``_model``): every
-    decoder layer computed by ``_layer``, none called, so no hook on a layer runs unless patch_mtp_verify wraps it."""
+    decoder layer computed by ``_layer`` and its attention by ``_attention``, neither module called, so no hook on
+    either runs unless patch_mtp_verify wraps them."""
+
+    def _attention(self, attention, x, mask, cache, position_ids, position_embeddings):
+        attend = getattr(attention, "attend", None)       # ProjectedAttention's, as the verifier's: not its call
+        return attend(x, mask, cache) if attend else attention(x, mask, cache)
 
     def _layer(self, layer, hidden, mask, cache):
-        h = hidden + layer.self_attn(layer.input_layernorm(hidden), mask, cache)
+        h = hidden + self._attention(layer.self_attn, layer.input_layernorm(hidden), mask, cache, None, None)
         return h + layer.mlp(layer.post_attention_layernorm(h))
 
     def forward(self, model, ids, cache):
@@ -1016,15 +1024,16 @@ class Qwen35Verifier:
         return model.lm_head(model.model.norm(h))
 
 
-def verifying_llama():
-    """The tiny llama, its windows (``verify=True``) through the verifier inside the top-level call, as oMLX's
-    LanguageModel does with ``speculative_verify``: the call's own hooks (the output, the step's end) still run."""
+def verifying_llama(build=tiny_llama):
+    """The tiny llama (or ``build()``'s), its windows (``verify=True``) through the verifier inside the top-level call,
+    as oMLX's LanguageModel does with ``speculative_verify``: the call's own hooks (the output, the step's end) still
+    run."""
     from mlx_lm.models import llama
 
     class VerifyingLlama(llama.Model):
         def __call__(self, inputs, cache=None, verify=False):
             return Qwen35Verifier().forward(self, inputs, cache) if verify else super().__call__(inputs, cache)
-    model = tiny_llama()
+    model = build()
     model.__class__ = VerifyingLlama
     model._omlx_mtp_decode_enabled = True
     return model
@@ -1091,6 +1100,39 @@ def test_mtp_verify_windows_that_never_call_the_layers_are_traced_and_steered(ho
     steer.close()
 
 
+def test_mtp_verify_windows_record_the_attention_their_verifier_computes(monkeypatch):
+    """A Qwen3.5-family verify window computes each attention in the verifier's ``_attention`` without calling the
+    module, so the post-hook that scores its rows never ran: no window row had attention. patch_mtp_verify runs the
+    attention's hooks on what ``_attention`` returns: a window records what the plain forward over the same tokens
+    does."""
+    from mlx_lm.models.cache import make_prompt_cache
+    from metalscope.adapters import install
+    from metalscope.capture import CaptureSession
+    from metalscope.config import CaptureConfig
+    from metalscope.omlx import patches, patches_mtp
+    from tests.helpers import projected_llama
+    monkeypatch.setattr(patches, "APPLIED", set())
+    patches_mtp.patch_mtp_verify(Qwen35Verifier)
+    model = verifying_llama(projected_llama)
+
+    def window(verify):
+        session = CaptureSession(CaptureConfig(logits_topk=5, attn=6))
+        install(session, model)
+        session.set_rows([0])
+        cache = make_prompt_cache(model)
+        for ids, v in (([1, 2, 3, 4, 5, 6, 7], False), ([8, 9, 10], verify)):        # a prompt, then a window
+            model(mx.array([ids]), cache=cache, verify=v)
+            mx.eval(session.pending_arrays())
+            session.end_step()
+            recs = {(r.kind, r.layer): np.array(r.value) for r in session.drain()}
+        session.close()
+        return {k: v for k, v in recs.items() if k[0].startswith("attn")}
+    verified, plain = window(True), window(False)
+    assert sorted(verified) == sorted(plain) and (verified[("attn_src", 2)] >= 0).all()
+    for key, v in plain.items():
+        np.testing.assert_allclose(verified[key], v, atol=1e-6, err_msg=str(key))
+
+
 @pytest.mark.parametrize("how", ["release", "sweep"])
 def test_a_reply_let_go_unfinished_holds_none_of_its_records(home, how):
     """A traced reply cancelled (release) or gone stale (_sweep) lets every record go at once, its last step's too,
@@ -1108,7 +1150,7 @@ def test_a_reply_let_go_unfinished_holds_none_of_its_records(home, how):
         model(mx.array([ids]))
         mgr.clear_rows(tracer)
     held = [weakref.ref(e[1]) for v in mgr.requests["r"].parts.values() for e in v]
-    assert tracer.fresh and len(held) == 3 * 5          # input_ids and four stacked records a step
+    assert tracer.fresh and len(held) == 3 * 12         # input_ids, four stacked records and seven read-outs a step
     if how == "release":
         assert mgr.release("r")
     else:
@@ -1150,7 +1192,7 @@ def test_a_record_that_cannot_be_copied_to_host_memory_never_breaks_the_next_ste
         mgr.clear_rows(tracer)
     monkeypatch.setattr(live, "np", np)
     assert len([r for r in caplog.records if "host memory" in r.getMessage()]) == 1
-    assert sorted(len(v) for v in mgr.requests["r"].parts.values()) == [5] * 5          # every step filed whole
+    assert sorted(len(v) for v in mgr.requests["r"].parts.values()) == [5] * 12         # every step filed whole
     assert mgr.requests["r"].step_tokens == [2, 1, 1, 1, 1] and not tracer.capture._pending
     mgr.finish("r", prompt, fed[1:] + [9], tracer)
     wait_saved(mgr, 1)
@@ -1185,8 +1227,10 @@ def test_a_traced_reply_keeps_one_step_of_mlx_arrays_however_long_it_runs(home, 
     for i in range(0, len(fed), 3 if mtp else 1):
         fwd(fed[i:i + 3] if mtp else fed[i:i + 1])
     # A step's own records, never more: the prompt chunk's input_ids and each layer's resid_norm, resid_write_norm,
-    # router_ids and router_probs (9), then a decode step's input_ids and the four stacked over the layers (5).
-    assert held[0] == 9 and set(held[1:]) == {5}
+    # router_ids and router_probs (9; its read-outs are not kept), then a decode step's input_ids and the four stacked
+    # over the layers (5) and its seven read-outs (the output's top 10 ids, log-probabilities and entropy, two lens
+    # layers' ids and log-probabilities).
+    assert held[0] == 9 and set(held[1:]) == {12}
     mgr.finish("r", prompt, fed[1:] + [99], tracer)
     wait_saved(mgr, 1)
     t = Trace.load(next((home / "traces").rglob("meta.json")).parent)
@@ -1568,7 +1612,7 @@ def test_lens_steps_spread_over_the_depth_the_last_always_the_j_lens_within_its_
     its last always; the logit lens beside it the same and the model's last; alone, the logit lens spreads over the
     model's 48. Large no longer every layer."""
     from types import SimpleNamespace
-    from metalscope.tracer import lens_steps, spread_layers
+    from metalscope.jlens import lens_steps, spread_layers
     setup = SimpleNamespace(lens=SimpleNamespace(layers=list(range(47))))
     steps = lens_steps(setup, 48)
     assert [(len(j), len(l)) for j, l in steps] == [(4, 5), (16, 17), (24, 25)]
@@ -1590,7 +1634,7 @@ def test_lens_steps_at_any_shape_read_their_size_evenly_and_the_last():
     fewer), the last of them always, the gaps between them within one of each other; the logit lens beside a J-lens
     the same and the model's last; every layer the model's."""
     from types import SimpleNamespace
-    from metalscope.tracer import lens_steps
+    from metalscope.jlens import lens_steps
     for n in range(1, 101):
         shapes = [None, list(range(n)), list(range(max(1, n - 1))), list(range(0, n, 2)), list(range(max(0, n - 8), n)),
                   sorted({0, n // 2, n - 1})]
@@ -1850,3 +1894,169 @@ def test_a_lens_of_another_layout_fails_only_an_edits_plan(home, monkeypatch):
     assert failed(steer.parse_header("calm@0.3/1")) is None and got["jac"] is None
     edit = steer.SteerSpec(steer.parse_header("remove~soccer/1").parts, positions="decode", edit=True)
     assert failed(edit) == "plan: this lens is not as wide as the model's state at visit 1: fit it again (/jlens learn)"
+
+
+def test_mlx_attention_reaches_the_trace_the_live_stream_and_replay_as_a_hosted_engines_does(home):
+    """oMLX's in-process path records the attention llama-server and ds4 write (capture.py): each step that reads its
+    logits is saved with the attn_* records (meta attn_layers), an ``attn`` subscriber gets the prompt event and each
+    token's attention from the row that chose it, and the saved reply replays the same. With the settings' ``attn``
+    off, a request records none."""
+    import asyncio
+    from mlx_lm.models.cache import make_prompt_cache
+    from metalscope.livestream import replay
+    from metalscope.store import read_index
+    from tests.helpers import projected_llama
+    config.save_settings(mode="on")
+    model = projected_llama()
+    mgr = TraceManager()
+    tracer = mgr.attach(model, "tiny", Tok())
+    loop = asyncio.new_event_loop()
+    want, plain = mgr.hub.subscribe(loop, "me", attn=True), mgr.hub.subscribe(loop, "me")
+    prompt = list(range(1, 21))
+
+    def reply(rid):
+        mgr.register(rid, "on", dict(client="me"), model=model)
+        cache = make_prompt_cache(model)
+
+        def fwd(ids, phase):
+            mgr.rows_for(tracer, [rid], phase)
+            out = model(mx.array([ids]), cache=cache)
+            mgr.clear_rows(tracer)
+            return int(mx.argmax(out[0, -1]).item())
+        mgr.note_prompt(rid, len(prompt), prompt=prompt, tracer=tracer)
+        fwd(prompt[:-1], "prefill")
+        fed, outputs = prompt[-1], []
+        for _ in range(4):
+            fed = fwd([fed], "decode")
+            outputs.append(fed)
+        mgr.finish(rid, prompt, outputs, tracer)
+        return outputs
+
+    outputs = reply("r1")
+    wait_saved(mgr, 1)
+    entry = read_index()[0]
+    t = Trace.load(entry["path"])
+    assert t.meta["attn_layers"] == [0, 1, 2]
+    n = len(prompt) + 3
+    assert t.get("attn_src", 1).shape == (n, 25) and t.get("attn_all_src").shape == (n, 40)
+    read = [q for q in range(n) if (t.get("attn_src", 0)[q] >= 0).any()]
+    assert read == [19, 20, 21, 22], "every decode row; none of the prompt chunk (its rows chose no reply token)"
+    assert np.isfinite(t.get("attn_all_ent")[read]).all() and np.isnan(t.get("attn_all_ent")[:19]).all()
+    events = drain(loop, want)
+    assert [e["type"] for e in events][:2] == ["start", "prompt"]
+    assert events[1]["n"] == 20 and len(events[1]["tokens"]) == 20
+    tokens = [e for e in events if e["type"] == "token"]
+    assert [e["id"] for e in tokens] == outputs
+    for i, e in enumerate(tokens):
+        q, a = len(prompt) - 1 + i, e["attn"]           # the row that chose it
+        assert a["layers"] == [0, 1, 2] and all(s <= q for layer in a["L"] for s, _ in layer)
+        assert a["L"][2] == [[int(s), round(float(x), 5)] for s, x in zip(t.get("attn_src", 2)[q], t.get("attn_w", 2)[q])
+                             if s >= 0]
+        assert a["top"] == [[int(s), round(float(x), 5)] for s, x in zip(t.get("attn_all_src")[q], t.get("attn_all_w")[q])
+                            if s >= 0]
+        assert a["spread"] == round(float(np.exp(t.get("attn_all_ent")[q])), 1)
+    assert not any(e["type"] == "prompt" or "attn" in e for e in drain(loop, plain))
+    live = [e for e in events if e["type"] != "prefill"]
+    assert replay(t, tracer, entry["id"], attn=True) == live
+
+    config.save_settings(attn=False)
+    reply("r2")
+    assert not any(is_hooked(layer.self_attn) for layer in model.model.layers), "off: nothing of it on the model"
+    wait_saved(mgr, 2)
+    t2 = Trace.load(next(e for e in read_index() if e["id"].endswith("r2"))["path"])
+    assert not [k for k in t2.arrays if k.startswith("attn")] and "attn_layers" not in t2.meta
+    assert not any("attn" in e for e in drain(loop, want) if e["type"] == "token")
+    loop.close()
+
+
+def test_a_prompt_chunk_keeps_no_read_outs_or_attention_and_the_rest_line_up_as_before(home, monkeypatch):
+    """A prompt chunk (longer than mtp.MAX_WINDOW) keeps none of its read-outs and attention (livestream.HEAD_KINDS:
+    its rows choose no reply token): they neither count against the cap nor stay in memory, its rows are -1 / NaN, and
+    every later row is what it was when they were kept, one step after another and by position (MTP). Once a short
+    step kept some (a short chunk first), a later prompt chunk keeps its own, so right-aligned rows stay in place."""
+    from mlx_lm.models.cache import make_prompt_cache
+    from metalscope import live
+    from metalscope.livestream import HEAD_KINDS
+    from tests.helpers import projected_llama
+    config.save_settings(mode="on")
+    prompt = list(range(1, 25))
+
+    def run(chunks, mtp, skip=True):
+        monkeypatch.setattr(live, "MAX_WINDOW", 16 if skip else 10 ** 6)
+        model = projected_llama()
+        model._omlx_mtp_decode_enabled = mtp
+        mgr = TraceManager()
+        tracer = mgr.attach(model, "tiny", Tok())
+        mgr.register("r", "on", {}, model=model)
+        cache, at = make_prompt_cache(model), 0
+        for n in chunks + [1, 1, 1]:
+            ids = (prompt + [30, 31, 32])[at:at + n]
+            mgr.rows_for(tracer, ["r"])
+            model(mx.array([ids]), cache=cache)
+            mgr.clear_rows(tracer)
+            at += n
+        rt = mgr.requests["r"]
+        steps = {k: {e[0] for e in ps} for k, ps in rt.parts.items()}
+        kept = rt.kept_bytes
+        mgr.finish("r", prompt, [30, 31, 32, 33], tracer)
+        wait_saved(mgr, 1)
+        path = max((home / "traces").rglob("meta.json"), key=lambda p: p.stat().st_mtime_ns).parent
+        return Trace.load(path), steps, kept
+    for mtp in (False, True):
+        t, steps, kept = run([23], mtp)
+        whole, _, kept_whole = run([23], mtp, skip=False)
+        heads = [k for k in steps if k.split("/")[0] in HEAD_KINDS]
+        assert heads and all(0 not in steps[k] for k in heads), "the prompt chunk (step 0) keeps none"
+        assert kept < kept_whole and t.tokens == whole.tokens and sorted(t.arrays) == sorted(whole.arrays)
+        for k, v in whole.arrays.items():
+            np.testing.assert_array_equal(t.arrays[k][23:], v[23:], err_msg=f"mtp={mtp} {k}")
+            if k.split("/")[0] in HEAD_KINDS:
+                assert (t.arrays[k][:23] == -1).all() or np.isnan(t.arrays[k][:23]).all(), k
+            else:
+                np.testing.assert_array_equal(t.arrays[k][:23], v[:23], err_msg=k)
+        t, steps, _ = run([3, 20], mtp)                  # a short chunk first: the long one after it keeps its own
+        whole, _, _ = run([3, 20], mtp, skip=False)
+        assert all(1 in steps[k] for k in steps if k.startswith(("lens_ids/", "attn_src/")))
+        read = [q for q in range(len(t.tokens)) if (t.get("attn_src", 0)[q] >= 0).any()]
+        assert read == [0, 1, 2, 23, 24, 25], "the short chunk's rows and the decode rows, in place"
+        for k, v in whole.arrays.items():
+            np.testing.assert_array_equal(t.arrays[k], v, err_msg=f"mtp={mtp} {k}")
+
+
+def test_an_attn_subscriber_joining_while_the_prompt_goes_out_gets_it_once_and_its_tokens_are_built_once():
+    """A subscriber that joins between the prompt event's sending and the hub's look at its subscribers gets it on the
+    next step, not twice; the prompt's texts and kinds are built once, whoever joins later."""
+    import asyncio
+    from types import SimpleNamespace
+    from metalscope.livestream import LiveHub, LiveStreamer
+    hub, loop = LiveHub(), asyncio.new_event_loop()
+    streamer = LiveStreamer(hub)
+    decoded = []
+    tok = SimpleNamespace(decode=lambda xs: decoded.append(1) or "".join(f"<{x}>" for x in xs), all_special_ids=[])
+    tracer = SimpleNamespace(tokenizer=tok, n_layers=1)
+    first = hub.subscribe(loop, None, attn=True)
+    joined, publish = {}, hub.publish
+
+    def racing(event, after=0, upto=None):
+        if event["type"] == "prompt" and "q" not in joined:
+            joined["q"] = hub.subscribe(loop, None, attn=True)     # joins after _send_prompt read attn_serial
+        publish(event, after, upto)
+    hub.publish = racing
+    rt = SimpleNamespace(request_id="r", meta=dict(client="c"), level="on", prompt_len=3, stop_ids=frozenset(), live=None)
+    streamer.on_register(rt)
+    streamer.on_prompt(rt, [1, 2, 3], tracer)
+    built = len(decoded)
+    for _ in range(3):
+        streamer.on_step(rt, {}, tracer)
+    hub.subscribe(loop, None, attn=True)
+    streamer.on_step(rt, {}, tracer)
+    loop.run_until_complete(asyncio.sleep(0))
+
+    def prompts(q):
+        n = 0
+        while not q.empty():
+            n += q.get_nowait()["type"] == "prompt"
+        return n
+    assert prompts(first) == 1 and prompts(joined["q"]) == 1
+    assert built == 3 and len(decoded) == built, "each token decoded once, for the first prompt event only"
+    loop.close()

@@ -32,7 +32,7 @@ def profile(engine, concept: Concept, log_fn: Callable[[str], None] = print) -> 
     check_name(concept.name)                    # the vector is saved under it; refuse before the GPU work
     model_name, tok = engine.checkpoint, engine.tok
     n_layers = engine.shape.n_layers
-    layers = list(range(n_layers))
+    layers = engine.residual_layers()           # every layer, but llama.cpp's last (its output is not read)
     position, chat = "mean", False              # each text's mean residual, the text alone (no chat turn)
     t0 = time.perf_counter()
     out = dict(concept=concept.name, model=model_name, measured_on=dict(engine=engine.kind, served=engine.served),

@@ -31,12 +31,12 @@ LOOKUP_CHUNK = 512            # next_logprobs' most tokens per forward: [512, vo
 TOP_ROWS = 128                # rows per top-choices pick: [128, vocab] float32 negation and uint32 indices, 0.25 GB on Flash Next
 
 
-def load_model(path: str, loader: str = "mlx_lm"):
+def load_model(path: str, loader: str = "mlx_lm", trust_remote_code: bool = False):
     """The model and tokenizer, loaded by mlx_lm or (``omlx``) oMLX's own loader (models only oMLX can load; run
-    under scripts/omlx-python)."""
+    under scripts/omlx-python; ``trust_remote_code`` runs the checkpoint's own Python)."""
     if loader == "omlx":
         from ..omlx.load import load_omlx_model
-        return load_omlx_model(path)
+        return load_omlx_model(path, trust_remote_code)
     from mlx_lm import load
     return load(path)
 
@@ -116,8 +116,8 @@ class MlxEngine(Engine):
         self.block, self.steer_layers = adapters.steer_block(model), adapters.steer_layers(model)
 
     @classmethod
-    def load(cls, path: str, served: str, loader: str = "mlx_lm") -> "MlxEngine":
-        return checked(cls(*load_model(path, loader), served))
+    def load(cls, path: str, served: str, loader: str = "mlx_lm", trust_remote_code: bool = False) -> "MlxEngine":
+        return checked(cls(*load_model(path, loader, trust_remote_code), served))
 
     @cached_property
     def shape(self) -> Shape:

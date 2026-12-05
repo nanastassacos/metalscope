@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runningOn } from "../backends.ts";
 import { DEFAULT_CONTEXT, DS4_URL, PROVIDER, type Server, contextWindow, defaultServer, keptFirst, keptText, nextBase, omlxServer, onMetalscope, refreshFlags, registerUrl,
-	requestFailed, scopeAuth, serverFor, staleNotices, traceApi } from "../provider.ts";
+	requestFailed, scopeAuth, serverFor, staleNotices, traceApi, engineOf, unreachable, effortMap, piModel } from "../provider.ts";
 import { type Live, follow, onEvent } from "../state.ts";
 
 /** A fake Pi that records provider registrations. */
@@ -149,6 +149,20 @@ test("registerUrl: its chat models (not embedders) as provider metalscope-<engin
 	});
 });
 
+test("piModel: a template's reasoning efforts (llama-server's /props) take Pi's thinking level by name or the nearest", () => {
+	assert.deepEqual(effortMap(["low", "medium", "xhigh"]), { minimal: "low", low: "low", medium: "medium", high: "xhigh", xhigh: "xhigh" });
+	assert.deepEqual(effortMap(["none", "high"]), { minimal: "high", low: "high", medium: "high", high: "high" });
+	const m = piModel("QFN-llama", 262144, { reasoning: true, thinking_format: "qwen-chat-template", efforts: ["low", "medium", "xhigh"] });
+	assert.equal((m.compat as any).thinkingFormat, "chat-template");
+	assert.deepEqual((m.compat as any).chatTemplateKwargs, { enable_thinking: { $var: "thinking.enabled" }, preserve_thinking: true,
+		reasoning_effort: { $var: "thinking.effort", omitWhenOff: true } });
+	assert.equal((m as any).thinkingLevelMap.low, "low");
+	// No efforts: the switch alone, as before.
+	const q = piModel("Q", 8192, { reasoning: true, thinking_format: "qwen-chat-template", efforts: [] });
+	assert.equal((q.compat as any).thinkingFormat, "qwen-chat-template");
+	assert.equal((q as any).thinkingLevelMap, undefined);
+});
+
 test("refreshFlags: a reply's start asks its server once a model (oMLX's edit and caps, known once loaded); then only while one is unknown", async () => {
 	const servers = new Map<string, Server>([["metalscope-omlx", { base: "http://o", key: "", status: { chat: {
 		Q: { reasoning: true, tested: true }, D: { tested: false, edit: false } } } }]]);
@@ -282,4 +296,16 @@ test("requestFailed: no answer in time says the server is up and may still be wo
 	const timeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
 	assert.equal(requestFailed(timeout, "http://127.0.0.1:8008", ctx), "oMLX at 127.0.0.1:8008: no answer in 20 s (it may still be working: try again in a moment)");
 	assert.match(requestFailed(new TypeError("fetch failed"), "http://127.0.0.1:8008", ctx), /^oMLX is not answering at 127\.0\.0\.1:8008: /);
+});
+
+test("engineOf and unreachable: each backend's provider its engine, said as the user calls it; another provider none", () => {
+	const at = (provider: string) => ({ model: { provider } });
+	assert.deepEqual(["omlx", "ds4", "llama", "mock"].map((e) => engineOf(at(`${PROVIDER}-${e}`))), ["omlx", "ds4", "llama", undefined]);
+	assert.equal(engineOf(at("anthropic")), undefined);
+	assert.equal(unreachable("http://127.0.0.1:8011", "llama", "Q"), "llama is not answering at 127.0.0.1:8011: send a message (Pi starts the model) or run metalscope llama Q");
+	assert.equal(unreachable("http://127.0.0.1:8009", "ds4"), "ds4 is not answering at 127.0.0.1:8009: send a message (Pi starts the model) or run metalscope ds4 MODEL");
+	assert.match(unreachable("http://h:1"), /^no metalscope server is answering at h:1: /);
+	const llama = { model: { provider: `${PROVIDER}-llama`, id: "Q" } };
+	assert.equal(requestFailed(Object.assign(new Error("no"), { status: 409 }), "http://127.0.0.1:8011", llama), "llama at 127.0.0.1:8011 answered: no");
+	assert.match(requestFailed(new TypeError("fetch failed"), "http://127.0.0.1:8011", llama), /^llama is not answering at 127\.0\.0\.1:8011: .* metalscope llama Q$/);
 });

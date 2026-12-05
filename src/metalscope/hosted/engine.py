@@ -1,8 +1,9 @@
-"""The ds4 engine: measurements on the model ds4-server serves (``metalscope ds4 serve``).
+"""The hosted engine: measurements on the model a host's server serves (``metalscope ds4|llama serve``: ds4-server,
+llama-server).
 
-Every call is one request straight to ds4-server's own port, which the proxy names at /scope/api/ds4 (through the
-proxy a request's scope options would be replaced): the prompt as token ids, fed as given (ds4-server applies no
-chat template to them), greedy, traced to a capture file ``frames.ScopeReader`` reads, and the adds in a DS4STEER
+Every call is one request straight to the server's own port, which the proxy names at its host's info route
+(/scope/api/ds4; through the proxy a request's scope options would be replaced): the prompt as token ids, fed as
+given (the server applies no chat template to them), greedy, traced to a capture file ``frames.ScopeReader`` reads, and the adds in a DS4STEER
 file, added after their layers at every position, prompt and reply (``steer_decode_only`` false). Both files are
 removed after the request. One prompt per request, one request at a time; each reads its whole prompt (scope
 ``fresh``: no reuse of what the session holds).
@@ -17,8 +18,8 @@ removed after the request. One prompt per request, one request at a time; each r
   sweep reads no row's head, the rows from ``start - 1`` on go one at a time). Meanwhile the capture is read as it
   grows: each forward's STEP record says how far it is (``fed``).
 
-Encoding and chat turns are ds4's own tokenizer's (POST /v1/scope/tokenize), decoding the GGUF's vocabulary
-(ds4/vocab.py). No per-position residuals: ds4 does not ship rows to the host.
+Encoding and chat turns are the server's own tokenizer's (``Host.tokenize``: ds4's POST /v1/scope/tokenize), decoding
+the GGUF's vocabulary (hosted/vocab.py). No per-position residuals: the engine does not ship rows to metalscope.
 """
 
 from __future__ import annotations
@@ -34,13 +35,12 @@ from typing import Optional
 import httpx
 import numpy as np
 
-from .. import client, models
-from ..ds4 import scope_dir
-from ..ds4.frames import VERSION, ScopeReader, Step, write_steering
-from ..ds4.vocab import model_shape, read_gguf_meta, tokenizer_for
-from . import END_TOKENS, SINK, Engine, EngineUnavailable, NextLp, Shape, Stopped, Tokenizer, checked
+from .. import models
+from ..engines import END_TOKENS, SINK, Engine, EngineUnavailable, NextLp, Shape, Stopped, Tokenizer, checked
+from . import Host
+from .frames import DONE, VERSION, ScopeReader, Step, write_steering
+from .vocab import read_gguf_meta
 
-MAX_IDS = 256                         # logit ids ds4 reads per request (ds4.c, DS4_SCOPE_MAX_IDS)
 END_WAIT = 30.0                       # s a capture may take to end after ds4-server's reply (it ends just after; the proxy's bound)
 STALE_S = 3600.0                      # a request's files this old are left over (no measurement request takes an hour)
 STOP_POLL = 0.1                       # s between looks at a request's stop (ds4-server looks at its socket as often)
@@ -48,8 +48,8 @@ BEGIN_WAIT = 0.3                      # s a dropped request's capture may take t
 
 
 def sweep_runs(runs: Path, now: Optional[float] = None, stale_s: float = STALE_S) -> None:
-    """Remove request files a run left behind: a cancelled or killed run's last request, which ds4-server may still
-    write after the run removed its files (the proxy's runs too, as `ds4 serve` starts: proxy.py)."""
+    """Remove request files a run left behind: a cancelled or killed run's last request, which the server may still
+    write after the run removed its files (the proxy's runs too, as `ds4 serve` starts: ds4/proxy.py)."""
     now = time.time() if now is None else now
     for f in [*runs.glob("*.bin"), *runs.glob("*.steer")]:
         try:
@@ -59,11 +59,11 @@ def sweep_runs(runs: Path, now: Optional[float] = None, stale_s: float = STALE_S
             pass
 
 
-class Ds4Tokenizer(Tokenizer):
-    """ds4-server's tokenizer for text and chat turns; the GGUF's vocabulary for decoding."""
+class HostedTokenizer(Tokenizer):
+    """The server's tokenizer for text and chat turns; the GGUF's vocabulary for decoding."""
 
-    def __init__(self, engine: "Ds4Engine", gguf: Path):
-        self._engine, self._vocab = engine, tokenizer_for(gguf)
+    def __init__(self, engine: "HostedEngine", gguf: Path):
+        self._engine, self._vocab = engine, engine.host.tokenizer(gguf)
         eos = read_gguf_meta(gguf).get("tokenizer.ggml.eos_token_id")
         eos = set() if eos is None else {int(eos)}
         for text in END_TOKENS:
@@ -79,7 +79,7 @@ class Ds4Tokenizer(Tokenizer):
         return self._engine.tokenize({"text": text})
 
     def chat(self, user: str, thinking: Optional[bool] = False) -> list[int]:
-        """The prompt ds4-server renders for one user turn; ``thinking=None`` leaves its default."""
+        """The prompt the server renders for one user turn; ``thinking=None`` leaves its default."""
         body: dict = {"messages": [{"role": "user", "content": user}]}
         if thinking is not None:
             body["thinking"] = bool(thinking)
@@ -89,52 +89,55 @@ class Ds4Tokenizer(Tokenizer):
         return self._vocab.decode(ids)
 
 
-class Ds4Engine(Engine):
-    kind = "ds4"
-
-    def __init__(self, served: str, gguf: Path, upstream: str, transport: Optional[httpx.BaseTransport] = None):
-        """``transport``: tests stand a fake ds4-server behind the engine."""
+class HostedEngine(Engine):
+    def __init__(self, host: Host, served: str, gguf: Path, upstream: str,
+                 transport: Optional[httpx.BaseTransport] = None):
+        """``transport``: tests stand a fake server behind the engine."""
+        self.host, self.kind = host, host.name
+        self.last_layer_read, self.steer_from = host.last_layer_read, host.steer_from
         self.served, self.checkpoint = served, models.checkpoint_of(served)
         self.gguf, self.upstream = Path(gguf), upstream.rstrip("/")
         self._transport = transport
         self._http = httpx.Client(base_url=self.upstream, timeout=httpx.Timeout(None, connect=10.0), transport=transport)
-        self.runs = scope_dir() / "engine"           # ds4-server opens scope files only in its --scope-dir
+        self.runs = host.scope_dir() / "engine"      # the server opens scope files only in the scope directory
         self.runs.mkdir(parents=True, exist_ok=True)
         sweep_runs(self.runs)
-        self.model: Optional[str] = None      # the model ds4-server's first measurement reply named
-        s = model_shape(self.gguf)
-        self.tok = Ds4Tokenizer(self, self.gguf)
+        self.model: Optional[str] = None      # the model the server's first measurement reply named
+        s = host.shape(self.gguf)
+        self.tok = HostedTokenizer(self, self.gguf)
         self.shape = Shape(s["n_layer"], s["n_hc"] * s["n_embd"], s["n_hc"], s["n_embd"], len(self.tok))
 
     @classmethod
-    def open(cls, served: str, url: Optional[str] = None) -> "Ds4Engine":
-        """The engine on the model the ds4 proxy at ``url`` (default ``client.DS4_URL``) serves, which must be ``served``."""
-        url = url or client.DS4_URL
+    def open(cls, host: Host, served: str, url: Optional[str] = None) -> "HostedEngine":
+        """The engine on the model the ``host``'s proxy at ``url`` (default ``host.url()``) serves, which must be
+        ``served``."""
+        url = url or host.url()
         try:
-            r = httpx.get(f"{url.rstrip('/')}/scope/api/ds4", timeout=10.0)
+            r = httpx.get(f"{url.rstrip('/')}{host.info_route}", timeout=10.0)
             r.raise_for_status()
             info = r.json()
         except httpx.HTTPError as exc:
-            raise EngineUnavailable(f"no metalscope ds4 proxy at {url} ({exc}); start one with `metalscope ds4 serve`") from None
+            raise EngineUnavailable(f"no metalscope {host.name} proxy at {url} ({exc}); start one with "
+                                    f"`metalscope {host.name} serve`") from None
         if info["name"] != served:
-            raise EngineUnavailable(f"the ds4 proxy at {url} serves {info['name']}, not {served}")
-        return checked(cls(info["name"], Path(info["gguf"]), info["upstream"]))
+            raise EngineUnavailable(f"the {host.name} proxy at {url} serves {info['name']}, not {served}")
+        return checked(cls(host, info["name"], Path(info["gguf"]), info["upstream"]))
 
     def close(self) -> None:
         self._http.close()
 
-    # ---- ds4-server
+    # ---- the server
 
     def _post(self, path: str, body: dict, stop: Optional[threading.Event] = None, watch=None) -> dict:
         r = self._http.post(path, json=body) if stop is None else asyncio.run(self._post_until(path, body, stop, watch))
         if r.status_code >= 400:
-            raise RuntimeError(f"ds4-server {path}: HTTP {r.status_code}: {r.text[:300]}")
+            raise RuntimeError(f"{self.host.server} {path}: HTTP {r.status_code}: {r.text[:300]}")
         # A reply cut at max_tokens can end inside a multi-byte character, and ds4-server sends those bytes as they
         # are: not valid UTF-8. The measurements read tokens from the capture, never this text.
         try:
             return json.loads(r.content.decode("utf-8", "replace"))
         except ValueError:
-            raise RuntimeError(f"ds4-server {path}: the reply is not JSON: {r.content[:300]!r}") from None
+            raise RuntimeError(f"{self.host.server} {path}: the reply is not JSON: {r.content[:300]!r}") from None
 
     async def _post_until(self, path: str, body: dict, stop: threading.Event, watch=None) -> httpx.Response:
         """The POST, its connection dropped once ``stop`` is set (Stopped); ``watch()`` between the looks."""
@@ -152,11 +155,11 @@ class Ds4Engine(Engine):
             return sent.result()
 
     def tokenize(self, body: dict) -> list[int]:
-        """POST /v1/scope/tokenize: ``{"text", "specials"}`` or a chat body -> its token ids."""
-        return [int(t) for t in self._post("/v1/scope/tokenize", body)["tokens"]]
+        """``{"text", "specials"}`` or a chat body -> its token ids, by the server's tokenizer (Host.tokenize)."""
+        return self.host.tokenize(self._post, body)
 
     def _ended(self, reader: ScopeReader) -> list:
-        """The capture's records (those ``reader`` has not read yet) once ds4-server has ended it (END_), END_WAIT s
+        """The capture's records (those ``reader`` has not read yet) once the server has ended it (END_), END_WAIT s
         at most."""
         records = reader.poll()
         deadline = time.monotonic() + END_WAIT
@@ -174,7 +177,7 @@ class Ds4Engine(Engine):
         rid = uuid.uuid4().hex
         trace = self.runs / f"{rid}.bin"
         files = [trace]
-        reader, records = ScopeReader(trace), []
+        reader, records = ScopeReader(trace, self.host.name), []
 
         def keep(got: list) -> None:
             records.extend(s for s in got if isinstance(s, Step) and s.out_at_ids is not None)
@@ -212,19 +215,20 @@ class Ds4Engine(Engine):
                 if self.model is None:
                     self.model = model
                 elif model != self.model:
-                    raise RuntimeError(f"ds4-server now serves {model}, not {self.model}: the model changed mid-run")
+                    raise RuntimeError(f"{self.host.server} now serves {model}, not {self.model}: the model changed mid-run")
             # ds4-server answers from inside the job and ends the capture (RSUM, END_) just after: read until it
             # has, or the reply came before the file was done (once in about 2,400 requests on V4.1).
             keep(self._ended(reader))
         finally:
             for f in files:
                 f.unlink(missing_ok=True)
+        server = self.host.server
         if reader.end is None:
-            raise RuntimeError("ds4-server's capture of a measurement request ended early (see ds4-server.log)")
-        if reader.end.finish != "done":
-            raise RuntimeError(f"ds4-server's capture of a measurement request ended {reader.end.finish!r}, not done")
+            raise RuntimeError(f"{server}'s capture of a measurement request ended early (see {server}.log)")
+        if reader.end.finish != DONE:
+            raise RuntimeError(f"{server}'s capture of a measurement request ended {reader.end.finish!r}, not {DONE}")
         if reader.prompt != [int(i) for i in ids]:
-            raise RuntimeError(f"ds4-server fed a different prompt than the ids sent (is it the format-{VERSION} build?)")
+            raise RuntimeError(f"{server} fed a different prompt than the ids sent (is it the format-{VERSION} build?)")
         return out, reader, records
 
     # ---- the measurements
@@ -237,23 +241,28 @@ class Ds4Engine(Engine):
             _out, reader, _records = self._run(ids, 1, adds, rsum=dict(sink=int(sink)))
             s = reader.rsum
             if s is None:
-                raise RuntimeError(f"ds4-server wrote no residual sums (is it the format-{VERSION} build?)")
+                raise RuntimeError(f"{self.host.server} wrote no residual sums (is it the format-{VERSION} build?)")
             want = len(ids) - min(int(sink), len(ids) - 1)
             short = [l for l in layers if int(s.n[l]) != want]
+            top = self.shape.n_layers - 1
+            if top in short and not self.host.last_layer_read:
+                raise RuntimeError(f"{self.host.name} does not read layer {top}, the last (its output is not in the "
+                                   f"capture): measure at layers 0 to {top - 1}")
             if short:
-                raise RuntimeError(f"ds4 summed fewer than the prompt's {want} rows at layers {short} (a V4.1 prompt "
-                                   f"of 8192 tokens or more runs its deep layers on a suffix)")
+                raise RuntimeError(f"{self.host.name} summed fewer than the prompt's {want} rows at layers {short} "
+                                   f"{self.host.short_sums}".rstrip())
             mean[i], last[i] = s.mean[layers], s.last[layers]
         return mean, last
 
     def logprobs(self, ids, token_ids, adds=None):
         token_ids = [int(t) for t in token_ids]
-        if not 0 < len(token_ids) <= MAX_IDS:
-            raise ValueError(f"ds4 reads 1 to {MAX_IDS} logit ids per request, not {len(token_ids)}")
+        n = self.host.max_ids
+        if not 0 < len(token_ids) <= n:
+            raise ValueError(f"{self.host.name} reads 1 to {n} logit ids per request, not {len(token_ids)}")
         _out, reader, records = self._run(ids, 1, adds, logit_ids=token_ids)
         row = next((s.out_at_ids[-1] for s in records if s.pos0 + s.T == len(ids)), None)
         if row is None or reader.logit_ids != token_ids:
-            raise RuntimeError("ds4-server's capture holds no output at the prompt's last row")
+            raise RuntimeError(f"{self.host.server}'s capture holds no output at the prompt's last row")
         return np.asarray(row, np.float32)
 
     def next_logprobs(self, ids, start, lookup=True, stop=None, fed=None):
@@ -268,10 +277,10 @@ class Ds4Engine(Engine):
         rows = range(start - 1, len(ids) - 1)
         got = [reader.next_lp.get(p) for p in rows]
         if None in got:
-            raise RuntimeError("ds4-server read no next-token log-probabilities (is it the build with next_lp?)")
+            raise RuntimeError(f"{self.host.server} read no next-token log-probabilities (is it the build with next_lp?)")
         top = [reader.next_top.get(p) for p in rows]
         if None in top:
-            raise RuntimeError("ds4-server read no next-token top choices (is it the build with NXTK?)")
+            raise RuntimeError(f"{self.host.server} read no next-token top choices (is it the build with NXTK?)")
         return NextLp(np.asarray(got, np.float32), np.stack([t[0] for t in top]), np.stack([t[1] for t in top]))
 
     def generate(self, ids, adds, max_tokens):

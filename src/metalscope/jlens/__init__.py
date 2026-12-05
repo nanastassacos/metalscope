@@ -30,11 +30,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import mlx.core as mx
+import numpy as np
 
 from .. import config, models
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 SKIP_FIRST_N_POSITIONS = 16  # attention-sink positions are atypical: the fit (reference default) and its windows skip them
 LOGIT = "logit"         # the lens name /jlens use takes for the plain logit lens (J = I): the model reads no lens directory
@@ -43,7 +46,7 @@ JLENS = "jlens"         # and for "the model's J-lens", whichever that is (pick_
 
 @dataclass
 class Lens:
-    jacobians: dict[int, mx.array]          # layer -> [d, d]
+    jacobians: dict          # layer -> [d, d]: MLX arrays, numpy ones on a hosted engine (load)
     meta: dict = field(default_factory=dict)
 
     @property
@@ -60,13 +63,21 @@ def lenses_dir(model: str) -> Path:
     return models.model_dir(model) / "lenses"
 
 
-def load(path: str | Path) -> Lens:
+def load(path: str | Path, mlx: bool = True) -> Lens:
+    """A lens directory's lens, its Jacobians as MLX arrays; ``mlx`` False: numpy arrays (a hosted engine's: it writes
+    them to the engine's file, frames.write_jlens; no MLX needed)."""
     path = Path(path)
-    tensors = mx.load(str(path / "lens.safetensors"))
+    if mlx:
+        import mlx.core as mx
+        tensors = mx.load(str(path / "lens.safetensors"))
+    else:
+        from ..vectors import read_tensors
+        tensors = read_tensors(path / "lens.safetensors")
     jac = {int(k.split(".", 1)[1]): v for k, v in tensors.items() if k.startswith("J.")}
-    # Materialise now: MLX streams are per thread, and the lens may be loaded
-    # on a web thread but used on the scheduler thread.
-    mx.eval(list(jac.values()))
+    if mlx:
+        # Materialise now: MLX streams are per thread, and the lens may be loaded
+        # on a web thread but used on the scheduler thread.
+        mx.eval(list(jac.values()))
     meta = json.loads((path / "lens.json").read_text()) if (path / "lens.json").exists() else {}
     return Lens(jac, meta)
 
@@ -75,6 +86,7 @@ def save(lens: Lens, path: str | Path) -> Path:
     """Write a lens directory; its meta must name the checkpoint the lens is for (``checkpoint``)."""
     if not lens.meta.get("checkpoint"):
         raise ValueError("a lens names its checkpoint: lens.meta['checkpoint'] (metalscope model list)")
+    import mlx.core as mx
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     mx.save_safetensors(str(path / "lens.safetensors"),
@@ -209,13 +221,45 @@ def workspace_band(n_layers: int) -> tuple[int, int]:
     return int(0.38 * n_layers), min(n_layers - 2, int(0.92 * n_layers))
 
 
-def concept_vectors(lens: Lens, layer: int, unembed_rows: mx.array,
-                    norm_weight: Optional[mx.array]) -> mx.array:
-    """[n_words, d] word directions v_t = J_l^T (gamma * u_t) for one layer."""
-    U = unembed_rows.astype(mx.float32)                     # [n, d]
-    if norm_weight is not None:
-        U = U * norm_weight.astype(mx.float32)[None, :]
-    return (U @ lens.jacobians[layer].astype(mx.float32))   # (J^T u)^T = u^T J
+def spread_layers(layers: list[int], k: int) -> list[int]:
+    """``k`` of ``layers`` (ascending) spread evenly over them, the last always: the ((i + 1) n / k)th of the n, i
+    from 0; all of them where there are no more than ``k``."""
+    n = len(layers)
+    return list(layers) if n <= k else [layers[(i + 1) * n // k - 1] for i in range(k)]
+
+
+def lens_steps(setup: Optional[LensSetup], n_layers: int) -> list[tuple[list[int], list[int]]]:
+    """The layers each of LENS's steps (- + in the dock, settings' lens_step; config.LENS_SIZES: small, medium, large)
+    reads, fewest first: (the J-lens's, the logit lens's), as many as config.lens_reads gives for the model's depth,
+    spread over the depth (spread_layers), the last always. The main lens's: the J-lens's over the layers it has (all
+    of them where it has fewer: 16 of 47 at medium on Flash Next, 8 of 8 on a lens fitted on 8), else the logit lens's
+    over the model's. The logit lens beside a J-lens reads the same layers and the model's last (its output), so
+    either lens fills the same rows (s in the dock)."""
+    out = []
+    for k in config.lens_reads(n_layers):
+        if setup is None:
+            out.append(([], spread_layers(list(range(n_layers)), k)))
+        else:
+            jl = spread_layers(setup.lens.layers, k)
+            out.append((jl, sorted({*jl, n_layers - 1})))
+    return out
+
+
+def concept_vectors(lens: Lens, layer: int, unembed_rows, norm_weight):
+    """[n_words, d] word directions v_t = J_l^T (gamma * u_t) for one layer: with numpy for a numpy lens (a hosted
+    engine's, ``load`` mlx False; its head rows are the GGUF's), else with MLX."""
+    J = lens.jacobians[layer]
+    if isinstance(J, np.ndarray):
+        U = np.asarray(unembed_rows).astype(np.float32)                         # [n, d]
+        if norm_weight is not None:
+            U = U * np.asarray(norm_weight).astype(np.float32)[None, :]
+        return U @ J.astype(np.float32)                                          # (J^T u)^T = u^T J
+    import mlx.core as mx
+    U, gamma = (mx.array(a) if isinstance(a, np.ndarray) else a for a in (unembed_rows, norm_weight))
+    U = U.astype(mx.float32)                                # [n, d]
+    if gamma is not None:
+        U = U * gamma.astype(mx.float32)[None, :]
+    return (U @ J.astype(mx.float32))                       # (J^T u)^T = u^T J
 
 
 def first_token_ids(tokenizer, words: list[str]) -> list[tuple[str, int]]:
@@ -232,6 +276,8 @@ def first_token_ids(tokenizer, words: list[str]) -> list[tuple[str, int]]:
 
 def unembed_rows(model, token_ids: list[int]) -> mx.array:
     """[n, d] unembedding rows (dequantised) for the given tokens."""
+    import mlx.core as mx
+
     from ..adapters.generic import lm_head, text_model
     head = lm_head(model)
     if head is None:  # tied: the embedding table is the unembedding
@@ -241,6 +287,7 @@ def unembed_rows(model, token_ids: list[int]) -> mx.array:
 
 def head_rows(head, token_ids: list[int]) -> mx.array:
     """[n, d] float32 rows of an output head (a Linear, or a QuantizedLinear: just these rows dequantised)."""
+    import mlx.core as mx
     ids = mx.array(token_ids)
     if "scales" in head:  # QuantizedLinear: dequantise just these rows
         w = mx.dequantize(head["weight"][ids], head["scales"][ids], head.get("biases", None)[ids]
@@ -252,6 +299,8 @@ def head_rows(head, token_ids: list[int]) -> mx.array:
 def norm_gain(model) -> Optional[mx.array]:
     """The final norm's effective per-dimension gain, measured rather than
     assumed (some models scale by w, others by 1 + w): norm(ones) = gain."""
+    import mlx.core as mx
+
     from ..adapters.generic import text_model
     inner = text_model(model)
     norm = next((inner[n] for n in ("norm", "final_layernorm", "ln_f") if n in inner), None)

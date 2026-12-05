@@ -22,43 +22,8 @@ from typing import Any, Callable, Optional
 import mlx.core as mx
 import numpy as np
 
+from .config import CaptureConfig
 from .hooks import add_hook
-
-
-@dataclass
-class CaptureConfig:
-    # Decoder layer indices to record residual reductions for; None = all.
-    layers: Optional[list[int]] = None
-    residual_norm: bool = True
-    # MoE router: the experts each token went to and the weights they were
-    # mixed with, by the model's own rule and k (routing.py; the adapter sets
-    # ``session.routing``).
-    router: bool = False
-    # Final logits: top-k token ids and log-probs, plus entropy.
-    logits_topk: int = 0
-    # Logit lens: read each recorded residual out through the adapter's
-    # readout (final norm + LM head); records the top-k per layer.
-    logit_lens_topk: int = 0
-    # Restrict the (expensive) lens to every Nth layer plus the last K, or to
-    # ``logit_lens_layers`` when given (``reads_lens``).
-    lens_every: int = 1
-    lens_last: int = 0
-    logit_lens_layers: Optional[list[int]] = None
-    # Jacobian lens (jlens.py): layer -> J_l [d, d]; full top-k readout at
-    # ``jlens_layers`` (default: every layer with a J).
-    jlens: Optional[dict] = None
-    jlens_topk: int = 0
-    jlens_layers: Optional[list[int]] = None
-    # A step longer than this (a prompt chunk) reads both lenses on its last
-    # ``lens_tail`` rows only, the rows before recorded empty; 0 reads every row.
-    lens_tail: int = 0
-
-    def reads_lens(self, i: int, n_layers: Optional[int]) -> bool:
-        """Whether the logit lens reads layer ``i``: one of ``logit_lens_layers`` when given, else every
-        ``lens_every``-th and the last ``lens_last``."""
-        if self.logit_lens_layers is not None:
-            return i in self.logit_lens_layers
-        return i % self.lens_every == 0 or (n_layers is not None and i >= n_layers - self.lens_last)
 
 
 STACKED = -2  # Record.layer for a value stacked over ``Record.layers``
@@ -76,6 +41,14 @@ LENS_BATCH_ROWS = 64
 # _topk_ids finds the same k from the TOPK_BLOCK-wide blocks with the largest maxima: 9 ms for those 180 rows.
 # docs/measurements.md's bench table has what tracing costs a served model.
 TOPK_BLOCK = 512
+# The layers' mean attention row keeps its heaviest this many sources (``attn_all_*``), as llama-server and ds4 do.
+ATTN_ALL = 40
+# A step's attention scores (layers x heads x rows x keys) up to this many go through one softmax together (decode is
+# bound by kernel launches); more, each layer's is reduced to its head-mean row and entropy before they are stacked.
+# A dense model at 100k keys (16 layers, 24 heads on 4 KV heads of 256, a 4-row window): the step's attention peaked
+# at 3.4 GB with one softmax for all and float32 keys (MLX's matmul), 1.7 GB layer by layer from the keys as held
+# (adapters.generic._key_scores); either change alone ~3.3-3.6 GB.
+ATTN_STACK_MAX = 1 << 22
 
 
 def _topk_ids(z: mx.array, k: int) -> mx.array:
@@ -95,6 +68,41 @@ def _topk_ids(z: mx.array, k: int) -> mx.array:
     j = mx.argpartition(-cand, kth=k - 1, axis=-1)[..., :k]
     ids = mx.take_along_axis(best, j // TOPK_BLOCK, axis=-1) * TOPK_BLOCK + j % TOPK_BLOCK
     return ids.reshape(*lead, k)
+
+
+def _largest(z: mx.array, k: int) -> tuple[mx.array, mx.array]:
+    """The k largest entries of z's last axis, largest first: (their indices int32, their values)."""
+    ids = _topk_ids(z, k)
+    top = mx.take_along_axis(z, ids, axis=-1)
+    order = mx.argsort(-top, axis=-1)
+    return mx.take_along_axis(ids, order, axis=-1).astype(mx.int32), mx.take_along_axis(top, order, axis=-1)
+
+
+def _heaviest(W: mx.array, k: int) -> tuple[mx.array, mx.array]:
+    """The k heaviest entries of W's last axis, heaviest first: (their indices, -1 where the weight is 0 or there are
+    fewer than k; their weights, 0 there)."""
+    n = min(k, W.shape[-1])
+    ids, w = _largest(W, n)
+    if n < k:
+        pad = [(0, 0)] * (W.ndim - 1) + [(0, k - n)]
+        ids, w = mx.pad(ids, pad, constant_values=-1), mx.pad(w, pad)
+    return mx.where(w > 0, ids, -1), w
+
+
+def _softmax_stats(Z: mx.array) -> tuple[mx.array, mx.array]:
+    """The softmax over Z's last axis (an attention layer's scores [.., heads, R, n]) averaged over its heads, and the
+    heads' mean entropy in nats: (W [.., R, n], ent [.., R])."""
+    logp = Z - mx.logsumexp(Z, axis=-1, keepdims=True)
+    P = mx.exp(logp)
+    return P.mean(-3), -mx.where(P > 0, P * logp, 0).sum(-1).mean(-2)
+
+
+def _full_scores(z: mx.array, pos: Optional[mx.array], S: int) -> tuple:
+    """Scores at their keys' positions (CaptureSession.record_attention) put out over all S keys, -inf elsewhere."""
+    if pos is None:
+        return z, None, S
+    full = mx.full((*z.shape[:-1], S), -mx.inf, z.dtype)
+    return mx.put_along_axis(full, mx.broadcast_to(pos, z.shape), z, axis=-1), None, S
 
 
 def _stacked(xs: list, missing: Optional[mx.array] = None) -> Optional[mx.array]:
@@ -158,6 +166,12 @@ class CaptureSession:
         self._router_tokens: Optional[mx.array] = None
         # Told when one of this session's hooks raises (the tracer sets it: TraceManager.capture_failed).
         self.on_error: Optional[Callable[[BaseException], None]] = None
+        # Attention (record_attention): the layers the adapter reads it at, how it hooks them and their removals while
+        # hooked (attention_reader), and this step's scores by layer.
+        self.attn_layers: list[int] = []
+        self._attn_install: Optional[Callable[[list], None]] = None
+        self._attn_hooks: list[Callable[[], None]] = []
+        self._attn: dict[int, tuple[Callable[[], mx.array], int]] = {}
 
     @property
     def active(self) -> bool:
@@ -165,6 +179,12 @@ class CaptureSession:
         return self.enabled and (self.rows is None or len(self.rows) > 0)
 
     def set_rows(self, rows: Optional[list[int]], owners: Optional[list] = None) -> None:
+        """Before a forward (or after one, with none): the rows it records. What a forward that raised kept for its
+        attention (the queries, the closures over the cache's keys: record_attention) is let go here, not pinned until
+        the next step's end."""
+        self._attn = {}
+        for key in [k for k in self.carry if isinstance(k, tuple) and k[0] == "attn_q"]:
+            del self.carry[key]
         self.rows, self.owners = rows, owners
         self._row_index = None if rows is None else mx.array(rows, dtype=mx.int32)
         self._identity = rows is not None and rows == list(range(len(rows)))
@@ -191,6 +211,24 @@ class CaptureSession:
         for remove in self._removers:
             remove()
         self._removers.clear()
+        self._attn_install = None
+        self.sync_attn()
+
+    def attention_reader(self, layers: list[int], install: Callable[[list], None]) -> None:
+        """The adapter reads attention at ``layers``; ``install(removers)`` hooks them, appending each hook's removal.
+        They are hooked only while the config records attention (sync_attn): with it off nothing runs."""
+        self.attn_layers, self._attn_install = list(layers), install
+        self.sync_attn()
+
+    def sync_attn(self) -> None:
+        """Hook the attention layers when the config records attention (``attn``), unhook them when it does not; after
+        the config changed (ModelTracer.use_attn)."""
+        if self.config.attn > 0 and self._attn_install is not None:
+            if not self._attn_hooks:
+                self._attn_install(self._attn_hooks)
+        else:
+            while self._attn_hooks:
+                self._attn_hooks.pop()()
 
     def wants_layer(self, i: int) -> bool:
         return self.config.layers is None or i in self.config.layers
@@ -350,8 +388,86 @@ class CaptureSession:
         self.emit_stacked("router_ids", layers, ids)
         self.emit_stacked("router_probs", layers, w)
 
+    def record_attention(self, layer: int, scores: Callable[[], tuple], T: int) -> None:
+        """An attention layer's scores for the R rows of a short step (T of them, R = T), built by ``scores()`` at the
+        step's end only if the step reads its logits (_attn_reductions): the logits its softmax reads (scaled; -inf at
+        a key the row does not attend), with the key positions they are at and the key count S: ([B, heads, R, S],
+        None, S), key s at position s; or ([B, heads, R, n], positions [R, n], S), the keys each row reads only. Held
+        until the step's end or the next set_rows (a forward that raised never reaches its end)."""
+        self._attn[layer] = (scores, T)
+
+    def _attn_reductions(self, got: dict) -> None:
+        """A step that read its logits (its rows choose tokens) gets the attention records, as llama-server and ds4
+        write them: each attention layer's softmax averaged over its heads, its top ``attn`` sources (``attn_src``,
+        ``attn_w``; -1 and 0 past the keys a row attends) and the heads' mean entropy (``attn_ent``, nats), and the
+        layers' mean row's top ATTN_ALL and entropy (``attn_all_*``). Rows without scores are -1 / NaN: a prompt chunk's
+        (longer than BATCH_MAX_TOKENS: its rows choose no reply token, so none is scored), a step's whose scores cannot
+        be read or reduced (a batch of several requests; a layer that fails). Every such step has the records, so a
+        trace's rows stay aligned (live.assemble; the server keeps no prompt chunk's: live.TraceManager.close_step)."""
+        A, layers = self.config.attn, self.attn_layers
+        if not A or not layers:
+            return
+        logits = next((r.value for r in self._pending if r.kind == "logit_ids"), None)
+        if logits is None or any(r.kind == "attn_all_ent" for r in self._pending):
+            return
+        B, T = logits.shape[:2]
+        try:
+            recs = self._attn_records(got, A, layers, B, T)
+        except Exception as exc:        # a reduction that cannot be built leaves the step's rows empty, as a failing hook
+            self._hook_failed(exc)
+            recs = self._attn_records({}, A, layers, B, T)
+        for kind, x in zip(("attn_src", "attn_w", "attn_ent"), recs):
+            self.emit_stacked(kind, layers, x)
+        for kind, x in zip(("attn_all_src", "attn_all_w", "attn_all_ent"), recs[3:]):
+            self.emit(kind, -1, x)
+
+    def _attn_records(self, got: dict, A: int, layers: list, B: int, T: int) -> list:
+        """The step's six attention records (_attn_reductions), each with a row for each of its T rows: the layers'
+        [na, B, T, ..] three, then the mean row's [B, T, ..] three."""
+        built = {}
+        for l in layers:
+            try:            # a layer's scores that cannot be built leave the step's rows empty, as a failing hook would
+                built[l] = got[l][0]() if l in got else None
+            except Exception as exc:
+                self._hook_failed(exc)
+        got = {l: z for l, z in built.items() if z is not None}
+        if len(got) == len(layers) and len({(z.shape, p is None, S) for z, p, S in got.values()}) > 1:
+            got = {l: _full_scores(*z) for l, z in got.items()}             # some read a few keys, some all
+        if len(got) == len(layers) and len({(z.shape, p is None, S) for z, p, S in got.values()}) == 1:
+            Zs = [got[l][0] for l in layers]                                # each [B, H, R, n]
+            if len(Zs) * Zs[0].size <= ATTN_STACK_MAX:
+                W, ent = _softmax_stats(mx.stack(Zs))                       # [na, B, R, n], [na, B, R]
+            else:
+                W, ent = (mx.stack(x) for x in zip(*map(_softmax_stats, Zs)))
+            src, w = _heaviest(W, A)
+            pos, S = got[layers[0]][1], got[layers[0]][2]
+            if pos is None:
+                M = W.mean(0)                                               # [B, R, S]
+            else:                   # positions: the keys' own, and the layers' mean row over all S
+                Pos = mx.stack([got[l][1] for l in layers])[:, None]       # [na, 1, R, n]
+                src = mx.where(src >= 0, mx.take_along_axis(Pos, mx.maximum(src, 0), axis=-1), -1)
+                R = Pos.shape[2]
+                flat = (mx.arange(R)[:, None] * S + Pos).reshape(-1)
+                M = (mx.zeros((R * S,), mx.float32).at[flat].add(W.reshape(-1)) / len(layers)).reshape(1, R, S)
+            recs = [src, w, ent, *_heaviest(M, ATTN_ALL), -mx.where(M > 0, M * mx.log(M), 0).sum(-1)]
+        else:
+            na = len(layers)
+            recs = [mx.full((na, B, 0, A), -1, mx.int32), mx.full((na, B, 0, A), mx.nan), mx.full((na, B, 0), mx.nan),
+                    mx.full((B, 0, ATTN_ALL), -1, mx.int32), mx.full((B, 0, ATTN_ALL), mx.nan), mx.full((B, 0), mx.nan)]
+        out = []
+        for n, x in enumerate(recs):
+            axis = 2 if n < 3 else 1                                        # the rows' axis
+            lead = T - x.shape[axis]
+            if lead:        # rows not scored
+                shape = list(x.shape)
+                shape[axis] = lead
+                x = mx.concatenate([mx.full(shape, -1 if x.dtype == mx.int32 else mx.nan, x.dtype), x], axis=axis)
+            out.append(x)
+        return out
+
     def _flush(self) -> None:
         stash, self._stash = self._stash, {}
+        attn, self._attn = self._attn, {}
         carry, self.carry = self.carry, {}
         for fn in self._flushers:
             fn(carry)
@@ -366,6 +482,7 @@ class CaptureSession:
         for kind, by_layer in stash.items():
             layers = sorted(by_layer)
             handlers[kind](layers, mx.stack([by_layer[l][0] for l in layers]), [by_layer[l][1] for l in layers])
+        self._attn_reductions(attn)
 
     def record_logits(self, logits: mx.array) -> None:
         self._emit_topk("logit", -1, logits, self.config.logits_topk)
@@ -392,12 +509,8 @@ class CaptureSession:
         JSON parser refuses)."""
         z = logits.astype(mx.float32)
         lse = mx.logsumexp(z, axis=-1, keepdims=True)
-        ids = _topk_ids(z, k)
-        top = mx.take_along_axis(z, ids, axis=-1) - lse
-        # Sort the k entries so index 0 is the argmax.
-        order = mx.argsort(-top, axis=-1)
-        return (mx.take_along_axis(ids, order, axis=-1).astype(mx.int32),
-                mx.take_along_axis(top, order, axis=-1),
+        ids, top = _largest(z, k)               # index 0 the argmax
+        return (ids, top - lse,
                 lse[..., 0] - (mx.exp(z - lse) * mx.where(z > -mx.inf, z, 0)).sum(axis=-1) if entropy else None)
 
     # -- step boundary ---------------------------------------------------
@@ -424,18 +537,3 @@ class CaptureSession:
             out.extend(r.expand())
         self.records = []
         return out
-
-
-# ---------------------------------------------------------------- what a traced request records
-
-LENS_PROMPT_TAIL = 64
-
-
-def capture_config() -> CaptureConfig:
-    """What a traced request records."""
-    # router: each MoE layer's experts by the model's own rule and k (routing.py).
-    # The logit lens's top 10, beside the J-lens when the model has one (live.py).
-    # lens_tail: a prompt chunk reads both lenses on its last 64 rows only; every prompt row cost ~2.7 ms per lens
-    # per token (Flash Next, LM head alone).
-    # The layers the lenses read: the lens step's (tracer.lens_steps), set by the tracer.
-    return CaptureConfig(router=True, logits_topk=10, logit_lens_topk=10, lens_tail=LENS_PROMPT_TAIL)

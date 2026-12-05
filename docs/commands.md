@@ -4,28 +4,33 @@ The CLI (`metalscope --help` prints a shorter list; `scripts/omlx-python -m
 metalscope.cli ...` runs the model-loading commands under oMLX's Python):
 
 ```
-# backends: oMLX, ds4 (one serves a model at a time; starting one's model frees the other's)
+# backends: oMLX, ds4, llama (one serves a model at a time; starting one's model frees the others')
 metalscope status [--json]               # each backend: running or not, its models and their context, what is loaded,
                                          # then how to switch, stop and get help (metalscope alone: the same)
 metalscope help [COMMAND ...]            # this list (--help), or one command's options: metalscope help ds4 start
 metalscope --version                     # the installed version
-metalscope omlx [MODEL] | omlx start [MODEL] | omlx stop     # MODEL: ds4 stopped first, MODEL loaded
+metalscope omlx [MODEL] | omlx start [MODEL] | omlx stop     # MODEL: ds4 and llama stopped first, MODEL loaded
 metalscope ds4 [MODEL|GGUF] | ds4 start [MODEL|GGUF] [--name ID] [--ctx N] [--no-wait] [-- DS4-SERVER OPTIONS] | ds4 stop
-                                         # in the background, at the model's full context; oMLX's model unloaded first
+                                         # in the background, at the model's full context; the others' models freed first
+metalscope llama [MODEL|GGUF] | llama start [MODEL|GGUF] [--name ID] [--ctx N] [--no-wait] [-- LLAMA-SERVER OPTIONS] | llama stop
 metalscope omlx install [--app PATH] | uninstall [--app PATH]
-metalscope uninstall                     # back to stock: ds4 stopped, the oMLX hook and Pi package removed; data kept
+metalscope uninstall                     # back to stock: ds4 and llama stopped, the oMLX hook and Pi package removed; data kept
 metalscope omlx status | restart [--model ID] | load ID | unload ID | settings ID key=value ...   [--url URL]
 metalscope ds4 install [--dir DIR] [--source URL|PATH] [--force]
 metalscope ds4 serve GGUF [--name ID] [--port 8009] [--ds4-dir DIR] [--ds4-port 8010] [-- DS4-SERVER OPTIONS]
+metalscope llama install [--dir DIR] [--source URL|PATH] [--force] [--cuda]   # --cuda: Linux, an NVIDIA card
+metalscope llama serve GGUF [--name ID] [--port 8011] [--llama-dir DIR] [--llama-port 8012] [-- LLAMA-SERVER OPTIONS]
 
-# front ends: this command line, Pi
+# front ends: this command line, Pi, a terminal of its own
 metalscope pi install | remove
+metalscope top [omlx|ds4|llama|URL]   # the dock full-screen, every client's replies (watch only; Node 22.19+);
+                                         # ctrl+n the next server, v the attention screen, ctrl+c quits
 
 # every day
 metalscope on | off
 metalscope doctor [--app PATH] [--live]   # every piece; a table of the models: tested, J-lens, concepts, edit (info only)
                                          # --live: a traced and a steered completion on each backend; exits 1 when a check fails
-metalscope bench [--backend omlx|ds4] [--model ID] [--quick] [--rest 60] [--repeats 3] [--max-tokens 300] [--contexts 1000,4000,16000] [--json FILE]
+metalscope bench [--backend omlx|ds4|llama] [--model ID] [--quick] [--rest 60] [--repeats 3] [--max-tokens 300] [--contexts 1000,4000,16000] [--json FILE]
 metalscope steering on | off
 metalscope traces | traces status         # saved traces: total, count, size budget (Traces and their size budget)
 metalscope traces keep SIZE              # the budget, e.g. 20GB (default 10GB)
@@ -36,6 +41,7 @@ metalscope traces pin | unpin ID         # never prune this trace, or let it go 
 metalscope jobs [cancel [JOB]]
 metalscope model list | show NAME | link SERVED CHECKPOINT
 metalscope experts tally [NAME] [--rebuild|--clear]   # the expert pages' tally from your chats: its size, count it afresh, delete it
+                                         # (cleared, saved traces are not counted again until --rebuild)
 metalscope experts layout [NAME] [--rebuild]          # the expert map the dock's grids are laid out by: build it, or again
 metalscope jlens status [NAME]
 metalscope jlens learn NAME [PATH] --until HH:MM | --windows N [--fresh] [--model PATH] [--loader auto|mlx_lm|omlx] [--need-gb GB]
@@ -45,7 +51,7 @@ metalscope jlens pull DIR|OWNER/REPO[@REV] SERVED   # a shared lens (lens.safete
 metalscope jlens on | off NAME
 metalscope concept list [NAME]
 metalscope concept show CONCEPT NAME
-metalscope concept learn CONCEPT NAME [--description TEXT] [--corpus DIR] [--engine auto|mlx|ds4] [--url URL] [--model PATH]
+metalscope concept learn CONCEPT NAME [--description TEXT] [--corpus DIR] [--engine auto|mlx|ds4|llama] [--url URL] [--model PATH]
            [--loader auto|mlx_lm|omlx] [--writer MODEL] [--need-gb GB] [--sweep-layers ..] [--strengths 0.1,..] [--seed 0]
            [--job ID] [--origin cli|pi]
 metalscope concept calibrate CONCEPT NAME [--max-tokens 4000] [--url URL] [--job ID] [--origin cli|pi]
@@ -74,7 +80,7 @@ In Pi:
                                                           last job, then the last ten; help scope: these forms)
 /concept list | NAME | learn NAME [<what it means> | --corpus DIR]
        | calibrate NAME | help [SUB]                    (alone: list; SUB help: one subcommand; learn asks first: on oMLX it
-                                                        unloads the model (Qwen3.6: 26 min with calibration), on ds4 refuses chat while measuring
+                                                        unloads the model (Qwen3.6: 26 min with calibration), on ds4 and llama refuses chat while measuring
                                                         (V4.1: 1-1.5 h, then 3-6 h calibrating);
                                                         learn NAME alone: a library concept, or one with a saved description)
 /steer <concept>[@dose] [dose] [+ <concept> …] | again | off | status | replay [<steer>] [temp:T] | help     (alone: what is on)
@@ -105,6 +111,8 @@ The dock's keys (`?` in the dock explains the panel in focus):
 | TOKENS | ↑/↓ the next or previous unsure token |
 | Steer page | ↑/↓ a concept, ←/→ a dose, enter steers, `x` off, `d` then `y` deletes it (to the trash), `n`/`N` a turn of its test chats, `6` the board; with nothing learned, `l` links a same-shape model |
 | Mini dock | `[`/`]` more layers, `s` the next RESIDUAL STREAM view, `m` the whole dock |
+| `metalscope top` | the same keys, always stepped in (no Steer page, edit or `g`); `ctrl+n` the next server that answers, `v` the attention screen, `ctrl+c` quits |
+| Attention screen (`top`) | the token keys; esc or `q` the newest again; `k` 10 or 25 sources a layer, `l` one layer or all, `w` the tally's window (whole reply, last 1000, 100, 50, 10), `a` the template ranked too, `o` the context packed, `v` the board; the mouse: a card, a click steps to a token, the wheel a token |
 
 Editing a word on LENS (experimental): enter puts the cursor on the word the model wrote; ⌫ removes it, letters or
 ↑/↓ type another over it, enter answers the reply again from that token with the edit at that one position, and

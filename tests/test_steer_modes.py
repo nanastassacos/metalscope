@@ -12,8 +12,10 @@ import pytest
 from metalscope import config, steer, vectors
 from metalscope.live import TraceManager
 from tests.helpers import tiny_llama
-from tests.helpers import Tok, wait_saved
-from tests.helpers import TOKENS, manual_logits, rand_vec, run_middleware, write_norms
+from tests.helpers import Tok
+from tests.hosted_helpers import wait_saved
+from tests.helpers import TOKENS, manual_logits, rand_vec, run_middleware
+from tests.hosted_helpers import write_norms
 
 
 @pytest.fixture(autouse=True)

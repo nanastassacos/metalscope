@@ -43,6 +43,7 @@ from typing import Optional
 
 from . import config, models, store
 from .concepts.corpus import TEXTS
+from .vectors import safetensors_header
 
 FORMAT = 1
 REFERENCE = "reference"
@@ -386,31 +387,9 @@ def _check_profile(p: Path, name: str, where: str) -> None:
 
 
 def tensors(p: Path) -> dict[str, tuple[str, list, int]]:
-    """The tensors a safetensors file declares, ``{key: (dtype, shape, bytes)}``, from its header alone (8 bytes of
-    header length, then JSON; no tensor loaded). ValueError when it is not one."""
-    size = p.stat().st_size
-    with p.open("rb") as f:
-        n = int.from_bytes(f.read(8), "little")
-        if size < 10 or not 2 <= n <= min(size - 8, 100 << 20):
-            raise ValueError("no safetensors header")
-        try:
-            head = json.loads(f.read(n))
-        except ValueError:
-            raise ValueError("its header is not JSON") from None
-    if not isinstance(head, dict):
-        raise ValueError("its header is not a table of tensors")
-    out, body = {}, size - 8 - n
-    for k, t in head.items():
-        if k == "__metadata__":
-            continue
-        t = t if isinstance(t, dict) else {}
-        off, dims = t.get("data_offsets"), t.get("shape")
-        if not (isinstance(t.get("dtype"), str) and isinstance(dims, list) and all(isinstance(x, int) and x >= 0 for x in dims)
-                and isinstance(off, list) and len(off) == 2 and all(isinstance(x, int) for x in off)
-                and 0 <= off[0] <= off[1] <= body):
-            raise ValueError(f"its tensor {k!r} is not described as safetensors describes one")
-        out[k] = (t["dtype"], t["shape"], off[1] - off[0])
-    return out
+    """The tensors a safetensors file declares, ``{key: (dtype, shape, bytes)}``, from its header alone (no tensor
+    loaded; vectors.safetensors_header). ValueError when it is not one."""
+    return {k: (dtype, dims, end - start) for k, (dtype, dims, (start, end)) in safetensors_header(p)[1].items()}
 
 
 def _check_layers(p: Path, where: str, key: str, what: str, shape: dict, whose: str, fits, need: str) -> dict:

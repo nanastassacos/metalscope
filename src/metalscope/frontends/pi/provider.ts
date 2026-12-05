@@ -1,8 +1,8 @@
 /**
  * The metalscope servers Pi talks to, each as a Pi provider named after its engine ("metalscope-omlx",
- * "metalscope-ds4"), and what the other modules share about them.
+ * "metalscope-ds4", "metalscope-llama"), and what the other modules share about them.
  *
- * - The servers come from the metalscope command line (backends.ts registers both backends' models); omlxServer is
+ * - The servers come from the metalscope command line (backends.ts registers every backend's models); omlxServer is
  *   where oMLX's answers (~/.omlx/settings.json). Picking a model with /model picks its server: the live stream, the
  *   dock and the commands follow it (index.ts).
  * - registerUrl: with METALSCOPE_URL set, that one server instead (one pointed at by hand, or
@@ -24,8 +24,20 @@ import { steerHeader, steerLabel } from "./steer.ts";
 
 /** Every provider the extension registers is named PROVIDER-<engine>. */
 export const PROVIDER = "metalscope";
-/** Where `metalscope ds4 serve` puts its proxy by default. */
+/** Where `metalscope <engine> serve` puts its proxy by default (client.py DS4_URL, LLAMA_URL). */
 export const DS4_URL = "http://127.0.0.1:8009";
+export const LLAMA_URL = "http://127.0.0.1:8011";
+/** The hosted engines (backends.py hosted(), in its order): each one's provider and proxy. */
+export const HOSTED = [
+	{ engine: "ds4", provider: `${PROVIDER}-ds4`, url: DS4_URL },
+	{ engine: "llama", provider: `${PROVIDER}-llama`, url: LLAMA_URL },
+] as const;
+export type Hosted = (typeof HOSTED)[number];
+export type Engine = "omlx" | Hosted["engine"];
+/** The hosted engine whose provider this is; undefined for oMLX's or any other. */
+export const hostedOf = (provider?: string): Hosted | undefined => HOSTED.find((h) => h.provider === provider);
+/** A backend as the user calls it: "oMLX", "ds4", "llama". */
+export const engineLabel = (engine?: string) => (engine === "omlx" ? "oMLX" : engine ?? "the server");
 
 /** What every feature module gets from the extension entry. */
 export interface Ext {
@@ -67,11 +79,11 @@ export function notOnMetalscope(ctx: any, why?: string): boolean {
 	return true;
 }
 
-/** The selected model's engine: "omlx" or "ds4" for the backends' providers; undefined for another (a server set
- * with METALSCOPE_URL, or a model that is not metalscope's). */
-export function engineOf(ctx: { model?: { provider?: string } } | undefined): "omlx" | "ds4" | undefined {
+/** The selected model's engine for the backends' providers; undefined for another (a server set with METALSCOPE_URL,
+ * or a model that is not metalscope's). */
+export function engineOf(ctx: { model?: { provider?: string } } | undefined): Engine | undefined {
 	const p = ctx?.model?.provider;
-	return p === `${PROVIDER}-omlx` ? "omlx" : p === `${PROVIDER}-ds4` ? "ds4" : undefined;
+	return p === `${PROVIDER}-omlx` ? "omlx" : hostedOf(p)?.engine;
 }
 
 /** A server's address without its scheme: "127.0.0.1:8008". */
@@ -80,8 +92,8 @@ export const hostOf = (base: string) => base.replace(/^https?:\/\//, "");
 /** What every place says when the server did not answer: the engine, where, and the next step ("oMLX is not answering
  * at 127.0.0.1:8008: send a message (Pi starts the model) or run metalscope omlx MODEL"; `engine` undefined: no
  * backend's model is selected). */
-export function unreachable(base: string, engine?: "omlx" | "ds4", model?: string): string {
-	if (engine) return `${engine === "omlx" ? "oMLX" : "ds4"} is not answering at ${hostOf(base)}: send a message (Pi starts the model) or run metalscope ${engine} ${model || "MODEL"}`;
+export function unreachable(base: string, engine?: Engine, model?: string): string {
+	if (engine) return `${engineLabel(engine)} is not answering at ${hostOf(base)}: send a message (Pi starts the model) or run metalscope ${engine} ${model || "MODEL"}`;
 	return `no metalscope server is answering at ${hostOf(base)}: pick a model marked (metalscope) with /model`;
 }
 
@@ -92,7 +104,7 @@ export const API_TIMEOUT_MS = 20000;
  * answer in API_TIMEOUT_MS (it is up, maybe still working: /jlens use loading a lens); else that it did not answer
  * (unreachable). */
 export function requestFailed(e: any, base: string, ctx: any): string {
-	const engine = engineOf(ctx), who = `${engine === "ds4" ? "ds4" : engine === "omlx" ? "oMLX" : "The server"} at ${hostOf(base)}`;
+	const engine = engineOf(ctx), who = `${engine ? engineLabel(engine) : "The server"} at ${hostOf(base)}`;
 	if (typeof e?.status === "number") return `${who} answered: ${e.message}`;
 	if (e?.name === "TimeoutError") return `${who}: no answer in ${API_TIMEOUT_MS / 1000} s (it may still be working: try again in a moment)`;
 	return unreachable(base, engine, modelShort(ctx));
@@ -116,7 +128,7 @@ export function omlxServer(settingsPath = join(homedir(), ".omlx", "settings.jso
 
 /** What a server says of itself at /scope/api/status (the parts Pi reads). */
 export interface ServerStatus {
-	engine?: string; // "omlx", "ds4"
+	engine?: string; // "omlx", "ds4", "llama"
 	caps?: string[]; // what it can do now (web.py Backend; `lookup` while a served model has an engram)
 	models?: { name: string }[]; // the models it serves now (loaded)
 	chat?: Record<string, ModelFlags>; // each served model's thinking controls and flags
@@ -191,10 +203,10 @@ export function contextWindow(maxModelLen: unknown): number {
 }
 
 /** The models a server lists at /v1/models (asked with its key, within `ms`); throws when it does not answer. */
-export async function listModels(c: Candidate, ms: number): Promise<{ id: string; max_model_len?: number | null }[]> {
+export async function listModels(c: Candidate, ms: number): Promise<{ id: string; max_model_len?: number | null; owned_by?: string }[]> {
 	const res = await fetch(`${c.base}/v1/models`, { headers: c.key ? { Authorization: `Bearer ${c.key}` } : {}, signal: AbortSignal.timeout(ms) });
 	if (!res.ok) throw new Error(`HTTP ${res.status}`);
-	return ((await res.json()) as { data: { id: string; max_model_len?: number | null }[] }).data;
+	return ((await res.json()) as { data: { id: string; max_model_len?: number | null; owned_by?: string }[] }).data;
 }
 
 async function chatModels(server: Candidate, chat?: ServerStatus["chat"]) {
@@ -204,13 +216,33 @@ async function chatModels(server: Candidate, chat?: ServerStatus["chat"]) {
 	return all.filter((m) => !/markitdown|embed|rerank|whisper|tts/i.test(m.id)).map((m) => piModel(m.id, m.max_model_len, chat[m.id]));
 }
 
-/** A served model as Pi registers it: its context window (contextWindow), output cap and thinking controls. */
-export function piModel(id: string, maxModelLen: unknown, thinking: { reasoning?: boolean; thinking_format?: string | null } = {}) {
+const LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+type Level = (typeof LEVELS)[number];
+
+/** Pi's thinking levels as a template's reasoning efforts (`efforts`): the same name, else up to high the nearest
+ * (the higher on a tie); xhigh and max only by name (unmapped: Pi does not offer them). */
+export function effortMap(efforts: string[]): Partial<Record<Level, string>> {
+	const at = efforts.map((e) => LEVELS.indexOf(e as Level)).filter((i) => i >= 0);
+	const out: Partial<Record<Level, string>> = {};
+	LEVELS.forEach((l, i) => {
+		const near = at.length ? at.reduce((a, b) => (Math.abs(b - i) <= Math.abs(a - i) ? b : a)) : -1;
+		if (efforts.includes(l)) out[l] = l;
+		else if (i <= 3 && near >= 0) out[l] = LEVELS[near];
+	});
+	return out;
+}
+
+/** A served model as Pi registers it: its context window (contextWindow), output cap and thinking controls; a
+ * template that takes reasoning efforts gets Pi's level as one (chat-template: effortMap). */
+export function piModel(id: string, maxModelLen: unknown,
+	thinking: { reasoning?: boolean; thinking_format?: string | null; efforts?: string[] } = {}) {
 	const context = contextWindow(maxModelLen);
+	const efforts = thinking.reasoning && thinking.efforts?.length ? thinking.efforts : undefined;
 	return {
 		id,
 		name: `${id} (metalscope)`,
 		reasoning: !!thinking.reasoning,
+		...(efforts ? { thinkingLevelMap: effortMap(efforts) } : {}),
 		input: ["text"] as ("text" | "image")[],
 		contextWindow: context,
 		maxTokens: Math.min(MAX_OUTPUT, context),
@@ -220,7 +252,11 @@ export function piModel(id: string, maxModelLen: unknown, thinking: { reasoning?
 			supportsDeveloperRole: false,
 			supportsUsageInStreaming: true,
 			maxTokensField: "max_tokens" as const,
-			...(thinking.reasoning && thinking.thinking_format ? { thinkingFormat: thinking.thinking_format as "qwen-chat-template" } : {}),
+			...(efforts ? {
+				thinkingFormat: "chat-template" as const,
+				chatTemplateKwargs: { enable_thinking: { $var: "thinking.enabled" as const }, preserve_thinking: true,
+					reasoning_effort: { $var: "thinking.effort" as const, omitWhenOff: true } },
+			} : thinking.reasoning && thinking.thinking_format ? { thinkingFormat: thinking.thinking_format as "qwen-chat-template" } : {}),
 		},
 	};
 }

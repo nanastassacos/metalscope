@@ -43,11 +43,16 @@ WRAPPED = [
     (SITE + "mlx_lm/generate.py", "GenerationBatch", "next", False, ["self"], []),
     (SITE + "mlx_vlm/models/qwen3_5/speculative_verifier.py", "Qwen3_5BatchInvariantForward", "_layer", False,
      ["self", "layer", "hidden"], []),
+    (SITE + "mlx_vlm/models/qwen3_5/speculative_verifier.py", "Qwen3_5BatchInvariantForward", "_attention", False,
+     ["self", "attention", "x", "mask", "cache", "position_ids", "position_embeddings"], []),
     ("omlx/cache/prefix_cache.py", "BlockAwarePrefixCache", "fetch_cache", False, ["self", "request_id", "tokens"], []),
     ("omlx/cache/prefix_cache.py", "BlockAwarePrefixCache", "store_cache", False, ["self", "request_id"], []),
     ("omlx/cache/prefix_cache.py", "BlockAwarePrefixCache", "fetch_exact_prefix", False, ["self", "request_id"], []),
     ("omlx/patches/mlx_lm_mtp/prompt_priming.py", None, "_publish_boundary_candidate", False, ["ctx"], []),
-    ("omlx/patches/mlx_lm_mtp/batch_generator.py", None, "_reconcile_mtp_to_standard", False, ["gen_batch", "state"], []),
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", None, "_reconcile_mtp_to_standard", False,
+     ["gen_batch", "state"], []),
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", None, "_arm_std_tax_probe", False,
+     ["gen_batch", "t0_ms", "uid"], []),
     ("omlx/engine_pool.py", "EnginePool", "_load_engine", True, ["self", "model_id"], ["runtime_settings"]),
     ("omlx/engine_pool.py", "EnginePool", "get_engine", True, ["self", "model_id"], ["runtime_settings"]),
     ("omlx/engine_pool.py", "EnginePool", "_unload_engine", True, ["self", "model_id"], []),
@@ -71,8 +76,19 @@ CALLED = [
     ("omlx/model_settings.py", "ModelSettingsManager", "get_settings", False, ["self", "model_id"], []),
     ("omlx/exceptions.py", "ModelUnavailableError", "__init__", False, ["self", "model_id", "message"], []),
     ("omlx/server.py", None, "resolve_model_id", False, ["model_id"], []),
+    # omlx/load.py: a GPU job's copy of the model, with oMLX's own Trust Remote Code setting for it.
+    ("omlx/engine/vlm.py", "VLMBatchedEngine", "__init__", False, ["self", "model_name", "trust_remote_code"], []),
     ("omlx/server.py", None, "get_server_state", False, [], []),
     ("omlx/server.py", None, "verify_api_key", True, ["request", "credentials"], []),      # check_key, before /scope
+    # adapters/qwen4_exp._qsa_keys / _qsa_select: QSA's selection as the vendored Flash Next makes it.
+    (Q4 + "language.py", None, "_row_exact_verify_armed", False, [], []),
+    (Q4 + "language.py", "Qwen4ExpQSAIndexer", "_apply_rope", False, ["self", "x", "position_ids"], []),
+    (Q4 + "language.py", "Qwen4ExpQSAIndexer", "_pooled_selection_mask", False,
+     ["self", "query", "pooled_keys", "past_len", "key_len"], []),
+    (Q4 + "language.py", "_QSAIndexerCache", "pooled_indexer_keys", False, ["self"], ["cache_tag"]),
+    (Q4 + "qsa_fast.py", None, "decode_block_selection_tokens", False, ["head_scores"],
+     ["head_dim", "key_tokens", "compress_ratio", "block_topk"]),
+    (Q4 + "qsa_fast.py", None, "_portable_indexer_head_scores", False, ["queries", "pooled_keys", "head_dim"], []),
 ]
 # Attributes read (and one flag set): the text that defines each, in the file that should.
 READ = [
@@ -160,6 +176,36 @@ READ = [
     # own wrapper of _layer, applied before the model loads, is the one ours wraps.
     (SITE + "mlx_vlm/models/qwen3_5/speculative_verifier.py", "hidden = self._layer(\n                layer,"),
     ("omlx/patches/qwen35_verify_qmm.py", "Qwen3_5BatchInvariantForward._layer = _layer"),
+    # ... and each attention through _attention (never calling it), oMLX's _layer too: its hooks (the attention
+    # capture's) run from patch_mtp_verify's wrapper of _attention.
+    (SITE + "mlx_vlm/models/qwen3_5/speculative_verifier.py",
+     "residual = self._attention(\n                layer.self_attn,"),
+    ("omlx/patches/qwen35_verify_qmm.py", "residual = self._attention(\n                layer.self_attn,"),
+    # patch_mtp_readout: the verify routing is a thread-local pair of flags (the whole of what arming sets: a new one
+    # fails here), armed around the verify forward (inside which the step closer runs the lens reads), read as below,
+    # and row-exact sends a call of over 16 rows one row at a time.
+    ("omlx/patches/qwen35_verify_qmm.py", "_ROUTE_ARMED = threading.local()"),
+    ("omlx/patches/qwen35_verify_qmm.py", '    """\n'
+                                          "    _ROUTE_ARMED.value = bool(flag) and not row_exact\n"
+                                          "    _ROUTE_ARMED.row_exact = bool(flag) and bool(row_exact)\n"
+                                          "    _ROUTE_ARMED.layers = 0\n\n\n"),
+    ("omlx/patches/qwen35_verify_qmm.py", 'return getattr(_ROUTE_ARMED, "value", False)'),
+    ("omlx/patches/qwen35_verify_qmm.py", 'return getattr(_ROUTE_ARMED, "row_exact", False)'),
+    ("omlx/patches/qwen35_verify_qmm.py", "if is_row_exact_armed() and x.ndim >= 2 and x.size // x.shape[-1] > 1:"),
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", "        result = model(inputs, **kwargs)\n"
+                                                   "    finally:\n"),
+    # patch_mtp_tax: a park arms the loop-tax probe with the sequence's uid, the scheduler's step running.
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", "        _arm_std_tax_probe(\n            gen_batch,\n"
+                                                   "            state.controller.t.get(0),\n            state.uid,\n"),
+    # The attention capture (adapters/generic.install_attention): the queries and the keys attention reads, as the
+    # Qwen3.5 family's _prepare_projected_qkv and Flash Next's _fused_prologue return them (the latter's keys only the
+    # call's new ones); QSA's selection (adapters/qwen4_exp._qsa_select) from the vendored model's own pieces.
+    (SITE + "mlx_vlm/models/qwen3_5/language.py", "keys, values = cache.update_and_fetch(keys, values)\n"
+                                                  "        return queries, keys, values, gate, mask"),
+    (Q4 + "language.py", "keys, values = cache.update_and_fetch(keys, values)\n"
+                         "        return queries, keys, values, gate, mask"),
+    (Q4 + "language.py", "return q_out, index_out, v_out, queries, keys, index_positions"),
+    (Q4 + "language.py", "from mlx_vlm.speculative.ops.linear import _target_verify_linear"),
     # adapters/qwen4_exp.py on oMLX's vendored Flash Next (the live copy: ahead of mlx_vlm's own on its path): the
     # mixer, the MoE input under MTP verify, the deferred write's tuple, the lookup (lookup.py) and the flags fit_setup
     # turns the fused kernels off with.
@@ -183,9 +229,12 @@ READ = [
 # adapters/inkling2.py on oMLX's own Inkling 2 (oMLX 0.8.3 on; checked only where the app has 0.8.3's layout, its
 # cache.py: an older oMLX's Inkling 2 is refused, inkling2.matches). 0.8.4's (INK084: its fused kernels, fused.py) moves
 # the MoE's input and the router's into ``_post_attn`` and adds LoopCD's visits; INK_083 and INK_084 pin each layout.
+# 0.8.5's (INK085: ragged rows end early, cache.py's ``tails``) keeps the MoE's experts in expert order past ``unreduced``
+# and trims a verify window's rows in place; INK_084_ONLY and INK_085 pin what differs from 0.8.4.
 INK = "omlx/patches/inkling2/"
 INKLING = (RES / INK / "cache.py").is_file()
 INK084 = INKLING and (RES / INK / "fused.py").is_file()
+INK085 = INK084 and "\ndef tails(state)" in (RES / INK / "cache.py").read_text()
 INK_CALLED = [
     (INK + "model.py", "Inkling2Layer", "__call__", False, ["self", "h", "blocks"], ["cache", "bank", "tau"]),  # hooked
     (INK + "model.py", "Inkling2Layer", "_post", False, ["self", "out", "gate", "h", "mlp_blocks"], []),   # run plain
@@ -260,7 +309,8 @@ INK_READ = [
     # (test_each_pass_from_a_restored_prefix_cache_is_the_models_own).
     (INK + "cache.py", "    if buffer is not None and buffer.view is keys:\n        return buffer\n"),
     (INK + "cache.py", "    state.cache[KEYS] = state.cache[VALUES] = buffer.view = None\n"
-                       "    buffer.keys[:, :, buffer.n : buffer.n + length] = keys\n"),
+                       + ("    if buffer.tails:\n" if INK085 else "    buffer.keys[:, :, buffer.n : buffer.n + length] = keys\n")),
+    *([(INK + "cache.py", "    else:\n        buffer.keys[:, :, buffer.n : buffer.n + length] = keys\n")] if INK085 else []),
     # The J-lens. The state after a visit: a block's first layer appends its incoming sum, unit-RMS, to ``blocks`` in
     # place; later passes restart from the prelude and read the pass before as their bank; the head reads its mix of
     # the blocks and the sum. inkling2.differentiable runs this loop itself, inkling2.lens_sources counts it from the config.
@@ -327,14 +377,9 @@ INK_083 = [
     (INK + "model.py", "\nfrom . import kernels\n"),
 ] if INKLING and not INK084 else []
 INK_084 = [
-    # MTP verify on several rows: rows that accept different counts are realigned, each row's offset lowered (the
-    # deferred realignment pinned above), so window_starts places each row's window.
-    (INK + "model.py", "            elif any(extra):\n                kv.prepare(right_padding=extra)\n                kv.finalize()\n"),
     # The second half calls _post_attn, then the MoE's unreduced on its input and the router's float32 copy (the fused
     # mix and norm's, else None: route casts x), as _eager_while_recording hands the router hook; the plain mix is
-    # mlp_input's call on the sum's unit-RMS, as it hands _Reads.
-    (INK + "model.py", "        residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)\n"
-                       "        z, zw = self.mlp.unreduced(x, x32)\n"),
+    # mlp_input's call on the sum's unit-RMS, as it hands _Reads. (The call itself: INK_084_ONLY, INK_085.)
     (INK + "model.py", "        return residual, x, x32, s2\n"),
     (INK + "model.py", "            x, x32 = _part(fused[0], 0), _part(fused[1], 0)\n"),
     (INK + "model.py", "                x, x32 = _norm(self.mlp_norm, y).astype(h.dtype), None\n"),
@@ -357,7 +402,6 @@ INK_084 = [
     # attention, which asks none (the fit's stand-in returns None, as unsupported).
     (INK + "model.py", "\nfrom . import expert_mma, fused, kernels, loopcd, verify_experts\n"),
     *((INK + f, "\nimport mlx.core as mx\n") for f in ("fused.py", "verify_experts.py", "expert_mma.py")),
-    (INK + "kernels.py", "        mx.default_device() != mx.gpu\n        or threads > 1024\n"),
     (INK + "kernels.py", "def loop_bf16_supported(hidden: int, rank: int) -> bool:\n    return (\n"
                          "        mx.default_device() == mx.gpu\n"),
     (INK + "kernels.py", "    hidden = mixed.shape[-1]\n    return (\n        mx.default_device() == mx.gpu\n"),
@@ -367,10 +411,37 @@ INK_084 = [
     (INK + "kernels.py", "\nfrom ...utils import nax_attention\n"),
     (INK + "kernels.py", "    out = nax_attention.nax_banded_sink_attention(\n"),
     (INK + "fused.py", "    return (\n        mx.default_device() == mx.gpu\n        and q.shape[0] == 1\n"),
-    (INK + "verify_experts.py", '    if mx.default_device() != mx.gpu or proj.mode != "nvfp4":\n        return False\n'),
     (INK + "expert_mma.py", "        dtype != mx.float16\n        or mx.default_device() != mx.gpu\n"),
 ] if INK084 else []
-INK_READ += INK_083 + INK_084
+INK_084_ONLY = [
+    # MTP verify on several rows: rows that accept different counts are realigned, each row's offset lowered (the
+    # deferred realignment pinned above), so window_starts places each row's window.
+    (INK + "model.py", "            elif any(extra):\n                kv.prepare(right_padding=extra)\n                kv.finalize()\n"),
+    (INK + "model.py", "        residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)\n"
+                       "        z, zw = self.mlp.unreduced(x, x32)\n"),
+    (INK + "kernels.py", "        mx.default_device() != mx.gpu\n        or threads > 1024\n"),
+    (INK + "verify_experts.py", '    if mx.default_device() != mx.gpu or proj.mode != "nvfp4":\n        return False\n'),
+] if INK084 and not INK085 else []
+INK_085 = [
+    # Verify rows that accept different counts are trimmed in place, each row's offset lowered: window_starts as above.
+    (INK + "model.py", "            elif any(extra):\n                _trim_kv_rows(kv, extra)\n"),
+    (INK + "model.py", "    kv.offset = kv.offset - mx.array(extra, dtype=kv.offset.dtype)\n"),
+    # _post_attn's call as in 0.8.4; the experts' outputs may stay in expert order past unreduced (``rows``), put back in
+    # token order by _post_mlp when its fused conv does not run (a fit: that kernel is behind a device check).
+    (INK + "model.py", "        residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)\n"
+                       "        z, zw, rows = self.mlp.unreduced(x, x32, sorted_rows=True)\n"),
+    (INK + "model.py", "        if conv is None:\n            if rows is not None:\n"
+                       "                z = _scatter_unsort(z, rows, zw.shape).squeeze(-2)\n"),
+    (INK + "kernels.py", "        mx.default_device() != mx.gpu\n        or tg_bytes > _THREADGROUP_BYTES\n"),
+    (INK + "kernels.py", "    if mx.default_device() != mx.gpu:\n        return output_gate_reference(out, gate)\n"),
+    (INK + "verify_experts.py",
+     '    if mx.default_device() != mx.gpu or proj.mode not in ("nvfp4", "mxfp8"):\n        return False\n'),
+    # model.py's own kernel (NVFP4 experts on a host without NAX), behind model.py's device check: _fit_paths switches it.
+    (INK + "model.py", '        return (\n            mx.default_device() == mx.gpu\n            and self.mode == "nvfp4"\n'),
+    (INK + "model.py", "\nfrom ...custom_kernels.quant_matmul import fast as quant_fast\n"),
+    (INK + "model.py", "            return quant_fast.nvfp4_gather_qmm_rhs("),
+] if INK085 else []
+INK_READ += INK_083 + INK_084 + INK_084_ONLY + INK_085
 
 
 # Names a patch function takes from an oMLX module that defines them elsewhere.
@@ -381,6 +452,7 @@ OWNERS = {"patch_engine_core": ["EngineCore"], "patch_scheduler": ["Scheduler", 
           "patch_mtp_next": ["GenerationBatch"], "patch_mtp_verify": ["Qwen3_5BatchInvariantForward"],
           "patch_prefix_cache": ["BlockAwarePrefixCache"],
           "patch_mtp_priming": [None], "patch_mtp_reconcile": [None], "patch_engine_pool": ["EnginePool"],
+          "patch_mtp_readout": ["CaptureSession"], "patch_mtp_tax": [None],
           "patch_server": [None], "name": ["VLMBatchedEngine", "BatchedEngine"]}     # name: _patch_engine, both engines
 
 
@@ -429,9 +501,11 @@ def test_inklings_metal_kernels_each_have_a_plain_path():
     INK_READ) that inkling2._fit_paths turns to the plain path. 0.8.4's eleven add the fused mix and norm, the loop
     messages', two of flash decode, q/k/v's clips and the MoE sum's conv; fused.py's long attention and the experts'
     kernels (verify_experts.py, expert_mma.py) are switched the same way, and its NAX banded attention (one call)
-    by a stand-in. verify_attention.py's and row_exact_gemv.py's run only on row-exact verify rows, never in a fit. A
-    new one would need its own."""
-    want = {"kernels.py": 11, "fused.py": 1, "verify_experts.py": 1, "expert_mma.py": 1} if INK084 else {"kernels.py": 5}
+    by a stand-in. 0.8.5's thirteen add the attention's output gate and the MoE sum's conv on expert-order rows (flash
+    decode is still two), and model.py's own NVFP4 expert kernel (INK_085). verify_attention.py's and
+    row_exact_gemv.py's run only on row-exact verify rows, never in a fit. A new one would need its own."""
+    want = {"kernels.py": 13 if INK085 else 11, "fused.py": 1, "verify_experts.py": 1, "expert_mma.py": 1} if INK084 \
+        else {"kernels.py": 5}
     assert {f: source(INK + f).count("mx.fast.metal_kernel(") for f in want} == want
     assert source(INK + "kernels.py").count("nax_attention.") == INK084
 
@@ -476,7 +550,7 @@ def test_omlx_module_has_the_name(rel, name):
 
 def test_the_list_above_is_what_patches_wraps():
     """Each ``_apply`` in PATCHES names the attributes it assigns, class by class (OWNERS); uvicorn's
-    handle_exit is middleware.py's."""
+    handle_exit is middleware.py's; CaptureSession is metalscope's own (patch_mtp_readout)."""
     assigned = set()
     for call in (c for p in PATCHES for c in ast.walk(ast.parse(p.read_text()))):
         if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "_apply":
@@ -486,7 +560,8 @@ def test_the_list_above_is_what_patches_wraps():
                 groups = groups * len(owners)
             assert len(groups) == len(owners)
             assigned |= {(owner, kw.arg) for owner, group in zip(owners, groups) for kw in group.elts[1].keywords}
-    assert assigned | {("Server", "handle_exit")} == {(cls, fn) for _, cls, fn, *_ in WRAPPED}
+    assert assigned - {("CaptureSession", "_lens_reads")} | {("Server", "handle_exit")} == \
+        {(cls, fn) for _, cls, fn, *_ in WRAPPED}
 
 
 def test_omlx_assigns_the_qwen35_verifier_layer_once():
@@ -495,3 +570,6 @@ def test_omlx_assigns_the_qwen35_verifier_layer_once():
     sites = [(p.relative_to(RES), n) for p in sorted((RES / "omlx").rglob("*.py"))
              for n in [p.read_text(errors="replace").count("Qwen3_5BatchInvariantForward._layer =")] if n]
     assert sites == [(Path("omlx/patches/qwen35_verify_qmm.py"), 1)]
+    # Its _attention, which it wraps too, oMLX does not assign at all.
+    assert not [p for p in (RES / "omlx").rglob("*.py")
+                if "BatchInvariantForward._attention =" in p.read_text(errors="replace")]

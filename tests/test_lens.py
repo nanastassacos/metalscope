@@ -7,7 +7,8 @@ import pytest
 
 from metalscope import cli, gpulock, jlens, models
 from metalscope.learn import job as J, state, window as Win
-from tests.helpers import fake_child, learn_job, scope_client, write_norms
+from tests.helpers import fake_child, learn_job, scope_client
+from tests.hosted_helpers import write_norms
 
 WAIT_AVAILABLE = gpulock.wait_available        # the real one, before the window fixture replaces it
 
@@ -65,11 +66,11 @@ def test_lens_status_on_the_command_line(tmp_path, monkeypatch, capsys):
 
 class FakeAdmin:
     """oMLX's admin API: the model loaded until unloaded, back once loaded; every call recorded."""
-    def __init__(self, loaded=True):
-        self.loaded, self.calls = loaded, []
+    def __init__(self, loaded=True, **entry):
+        self.loaded, self.calls, self.entry = loaded, [], entry        # entry: more of the model's fields (model_path...)
 
     def admin_models(self):
-        return [dict(id="m", loaded=self.loaded, is_loading=False)]
+        return [dict(id="m", loaded=self.loaded, is_loading=False, **self.entry)]
 
     def trace_status(self):
         return dict(gpu_lock_enforced=True)
@@ -126,6 +127,34 @@ def test_a_gpu_job_takes_the_lock_unloads_runs_the_child_and_reloads(window, mon
     assert steps["measure"] == ("done", "2 words on 778 tokens") and steps["load"][0] == "done"
     assert state.read_state("win-m-1")["outcome"] == "done"
     assert 7 in waits                                                                     # memory checked for the run
+
+
+def test_a_gpu_jobs_child_runs_a_checkpoints_python_only_where_omlx_trusts_that_path(window, monkeypatch, tmp_path):
+    """The child gets --trust-remote-code only when oMLX's admin API has Trust Remote Code on for an entry whose
+    model_path is the very checkpoint the child loads: not for another path served under the job's id, not for a
+    setting that is merely truthy."""
+    from metalscope.learn import gpu
+    ckpt = tmp_path / "Qwen4"
+    ckpt.mkdir()
+    on = dict(trust_remote_code=True)
+    assert Win.trusted([dict(id="q", model_path=str(ckpt), settings=on)], f"{ckpt}/")
+    assert not Win.trusted([dict(id="q", model_path="/other/ckpt", settings=on)], str(ckpt))           # another path
+    for odd in (dict(trust_remote_code="true"), dict(trust_remote_code=1), dict(), None):
+        assert not Win.trusted([dict(id="q", model_path=str(ckpt), settings=odd)], str(ckpt))
+    assert not Win.trusted([dict(id="q", settings=on)], str(ckpt)) and not Win.trusted([], str(ckpt))
+    cmds = {}
+    for name, entry in (("same", dict(model_path=str(ckpt), settings=on)),
+                        ("other", dict(model_path="/other/ckpt", settings=on)),
+                        ("off", dict(model_path=str(ckpt), settings=dict(trust_remote_code=False)))):
+        seen = {}
+        fake_child(monkeypatch, LINES, seen=seen)
+        st = WindowJob(str(ckpt), "m", loader="mlx_lm", need_gb=7, admin=FakeAdmin(**entry), job=f"win-trust-{name}").run()
+        assert st["outcome"] == "done"
+        cmds[name] = "--trust-remote-code" in seen["cmd"]
+    assert cmds == dict(same=True, other=False, off=False)
+    ap = gpu.child_parser("x")                                   # every child's arguments (fake_child parses them too)
+    assert ap.parse_args(["m", "--model", "/c", "--trust-remote-code"]).trust_remote_code is True
+    assert ap.parse_args(["m", "--model", "/c"]).trust_remote_code is False
 
 
 def test_a_finished_job_releases_the_lock_cleanly_when_memory_settles_below_the_need(window, monkeypatch):

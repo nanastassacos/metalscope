@@ -308,12 +308,14 @@ def served_copy(served: str) -> dict:
 
 # The model families metalscope has been run on, by engine, as the README's table names them (a test pins it there).
 # A family is what the engine already knows of a model: oMLX's pool entry's config_model_type (the checkpoint's
-# config.json model_type), ds4's family of the GGUF's architecture (ds4/vocab.py FAMILIES). Nothing gates on it: a
-# model outside it is marked untested (/scope/api/status ``chat``, Pi's dock, doctor).
+# config.json model_type), ds4's and llama's family of the GGUF's architecture (ds4/host.py and llama/host.py
+# FAMILIES). Nothing gates on it: a model outside it is marked untested (/scope/api/status ``chat``, Pi's dock, doctor).
 TESTED = {
     "omlx": {"qwen3_5": "Qwen3.5 2B, Qwen3.8 27B (MTP)", "qwen3_5_moe": "Qwen3.6 35B", "qwen4_exp": "Qwen3.8 Flash Next (MTP)",
-             "inkling2_loop": "Inkling 2 Mini (MTP)"},
+             "qwen4_moe": "Qwen4 35B A3B (oMLX 0.8.5 on)", "inkling2_loop": "Inkling 2 Mini (MTP)"},
     "ds4": {"qwen4": "Qwen3.8 Flash Next", "deepseek41": "DeepSeek V4.1 Flash"},
+    "llama": {"qwen35": "Qwen3.5 2B", "qwen35moe": "Qwen3.6 35B (on llama.cpp 918fe46 only)",
+              "qwen4": "Qwen3.8 Flash Next, Qwen4 35B A3B"},
 }
 
 
@@ -348,7 +350,7 @@ def check_shape(served: str, shape: dict) -> dict:
 
 
 FINDER = ".DS_Store"
-KEPT = (RECORD, LOCK, "experts-tally.npz", "experts-tally.lock", FINDER)   # not data: the record, the tally (link moves it)
+KEPT = (RECORD, LOCK, "experts-tally.npz", "experts-tally.lock", "experts-tally.cleared", FINDER)   # not data: the record, the tally (link moves it)
 
 
 def _holds_data(ckpt: str) -> list[str]:

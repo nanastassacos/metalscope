@@ -30,7 +30,8 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 
 from metalscope import adapters
 from metalscope.adapters import generic, inkling2
-from metalscope.capture import CaptureConfig, CaptureSession
+from metalscope.capture import CaptureSession
+from metalscope.config import CaptureConfig
 from metalscope.mtp import window_starts
 
 D, V, E, K = 32, 64, 16, 4
@@ -680,7 +681,7 @@ def test_the_fit_forward_switches_the_kernels_only_while_it_runs(served, monkeyp
     lookup = NS(_nax_host=None)
     monkeypatch.setitem(sys.modules, "omlx.patches.m5_gather_qmm", lookup)
     now = lambda: (me._unit_rms, me.kernels.mx, me._COMPILED_MAX_TOKENS, me.kernels.nax_attention,  # noqa: E731
-                   *(getattr(me, m).mx for m in ("fused", "verify_experts", "expert_mma")))
+                   *(getattr(me, m).mx for m in ("fused", "verify_experts", "expert_mma")), me.mx)
     real = now()
     served_now = lambda: now() == real and lookup._nax_host is None  # noqa: E731
     seen = []
@@ -690,12 +691,13 @@ def test_the_fit_forward_switches_the_kernels_only_while_it_runs(served, monkeyp
         me.kernels.mx is mx, None if me.kernels.mx is mx else me.kernels.mx.default_device() == mx.cpu,
         me._COMPILED_MAX_TOKENS, me._unit_rms is real[0], lookup._nax_host,
         all(isinstance(getattr(me, m).mx, inkling2._PlainMx) for m in ("fused", "verify_experts", "expert_mma")),
-        None if me.kernels.mx is mx else me.kernels.nax_attention.nax_banded_sink_attention(1, k=2))))
+        None if me.kernels.mx is mx else me.kernels.nax_attention.nax_banded_sink_attention(1, k=2),
+        isinstance(me.mx, inkling2._PlainMx) and me.mx.default_device() == me.mx.cpu)))
     try:
         with inkling2.differentiable(served) as (probes, forward):
             assert served_now()                                      # entering switches nothing
             x = forward(LONG)
-            assert seen == [(False, True, 0, False, False, True, None)] * 3      # layer 3's three visits, each switched
+            assert seen == [(False, True, 0, False, False, True, None, True)] * 3    # layer 3's three visits, each switched
             assert served_now()
             assert probes.shapes == {v: (n * D, mx.float32) for v, n in enumerate(SOURCES)}
             seen.clear()
@@ -703,7 +705,7 @@ def test_the_fit_forward_switches_the_kernels_only_while_it_runs(served, monkeyp
                 forward(LONG, cache=[])                              # raises reading its visits' caches
             assert served_now()
             own(tm, LONG)                                            # the model's own call between passes: as served
-            assert seen == [(True, None, 16, True, None, False, None)] * 3
+            assert seen == [(True, None, 16, True, None, False, None, False)] * 3
     finally:
         remove()
     # The model's own values to the bit (a frozen unit-RMS's value is the real one's; LONG runs the halves plain).
@@ -1015,7 +1017,7 @@ def test_inkling_writes_and_reads_reach_the_trace_and_the_live_stream_under_mtp(
     from metalscope import config
     from metalscope.live import TraceManager
     from metalscope.store import Trace
-    from tests.helpers import drain, wait_saved
+    from tests.hosted_helpers import drain, wait_saved
     three_queries(served)
     config.save_settings(mode="on")
     served._omlx_mtp_decode_enabled = True

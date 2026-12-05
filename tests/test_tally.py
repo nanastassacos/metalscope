@@ -228,8 +228,8 @@ def test_a_served_copys_own_tally_moves_into_its_checkpoint_on_link_and_clear_ma
     assert not (models.models_dir() / "Copy-4bit").exists()
     assert not tally.clear("Nobody") and not (models.models_dir() / "Nobody").exists()
     (models.models_dir() / "Ckpt" / ".experts-tally.npz.x.tmp").write_text("")
-    assert tally.clear("Ckpt") and sorted(p.name for p in (models.models_dir() / "Ckpt").iterdir()) == ["checkpoint.json",
-                                                                                                    "checkpoint.lock"]
+    assert tally.clear("Ckpt") and sorted(p.name for p in (models.models_dir() / "Ckpt").iterdir()) == [
+        "checkpoint.json", "checkpoint.lock", tally.CLEARED]                 # its traces remain: the clear's time
 
 
 @pytest.mark.parametrize("k", [1, 2])
@@ -338,7 +338,9 @@ def test_a_session_keeps_its_replies_merged_and_scores_as_it_did_a_reply_each(ho
     assert s.fresh == {} and s.held.N == sum(a.N for a in replies(home, mine).values())
     for li in range(L):
         same_layer(tally.score_session(s, li, None), old_score_session(replies(home, mine), li, None))
-    tally.clear("Toy-MoE")                                                        # `experts tally --clear` elsewhere
+    with monkeypatch.context() as m:                                              # `experts tally --clear` elsewhere,
+        m.setattr(tally.time, "time", lambda: max(e["time"] for e in mine))       # on save()'s clock (a trace count)
+        tally.clear("Toy-MoE")
     tally._SCORED.clear()
     check(mine, None)
     for e in planted(home, n_traces=3, client="pi-new", start=300):               # it grows again without them
@@ -394,6 +396,44 @@ def test_catch_up_queues_the_newest_untallied_traces_once(home, monkeypatch):
     tally.catch_up("Toy-MoE", u)                                           # once a process
     u.drain()
     assert tally.Stored(tally.tally_path("Toy-MoE")).ids == {"C1", "C2", "C3"}
+
+
+def test_a_clear_stays_cleared_at_the_next_catch_up_until_a_rebuild(home, monkeypatch):
+    """`experts tally --clear` with the saved traces left: the next server's catch_up does not count them back; a
+    trace saved after the clear is counted, and one from before it still queued by a running server is not; --rebuild
+    counts them all again and the clear is forgotten."""
+    rng = np.random.default_rng(11)
+    old = [save(home, f"C{i}", [10 * i + j + 1 for j in range(8)], 4, rng)[0] for i in range(3)]
+    for e in old[:2]:
+        tally.add(e)
+    with monkeypatch.context() as m:
+        m.setattr(tally.time, "time", lambda: 3.5)                         # save() times traces 1, 2, 3, then 4
+        assert tally.clear("Toy-MoE") and tally.cleared_at("Toy-MoE") == 3.5
+    assert not tally.add(old[2]) and not tally.tally_path("Toy-MoE").exists()   # queued before the clear
+    later = save(home, "C3", [40 + j for j in range(8)], 4, rng)[0]
+    u = tally.Updater()
+    tally.catch_up("Toy-MoE", u)                                           # a server started after the clear
+    u.drain()
+    assert tally.Stored(tally.tally_path("Toy-MoE")).ids == {later["id"]}
+    assert tally.rebuild("Toy-MoE")["traces"] == 4 and tally.cleared_at("Toy-MoE") == 0.0
+
+
+def test_a_cleared_served_copy_still_links_and_its_clear_holds_in_the_checkpoint(home):
+    """A served copy's tally cleared (its traces left) does not block `model link`; the clear moves with it, so the
+    checkpoint's catch_up does not count the copy's old traces; a clear makes no folder where there was none."""
+    models.write_record(dict(name="Ckpt", shape=None, served=["Ckpt"]))
+    models.write_record(dict(name="Copy-4bit", shape=None, served=["Copy-4bit"]))
+    rng = np.random.default_rng(12)
+    tally.add(save(home, "own", [1, 2, 3, 4], 2, rng, model="Copy-4bit")[0])
+    assert tally.clear("Copy-4bit") and tally.cleared_at("Copy-4bit") > 0
+    models.link("Copy-4bit", "Ckpt")
+    assert not (models.models_dir() / "Copy-4bit").exists() and tally.cleared_at("Ckpt") > 0
+    u = tally.Updater()
+    tally.catch_up("Ckpt", u)
+    u.drain()
+    assert not tally.tally_path("Ckpt").exists()
+    save(home, "bare", [5, 6, 7, 8], 2, rng, model="Bare")
+    assert not tally.clear("Bare") and not (models.models_dir() / "Bare").exists()
 
 
 def test_a_pass_over_the_index_reads_the_checkpoint_records_once_a_name(home, monkeypatch):

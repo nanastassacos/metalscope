@@ -1,9 +1,9 @@
 {
   "name": "metalscope-pi",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
-  "description": "Watch a local model's internals live from Pi (oMLX or ds4)",
+  "description": "Watch a local model's internals live from Pi (oMLX, ds4 or llama.cpp)",
   "license": "MIT",
   "keywords": ["pi-package"],
   "scripts": {
@@ -13,8 +13,8 @@
     "extensions": ["./index.ts"]
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@earendil-works/pi-tui": "1.6.1",
     "@types/node": "26.6.5",
     "esbuild": "0.28.2",
     "typescript": "7.0.2"

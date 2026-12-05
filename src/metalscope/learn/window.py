@@ -1,5 +1,5 @@
 """The GPU window a job's child runs in: on oMLX (``OmlxWindow``) the served model gives way to the child's own copy
-and comes back after; on ds4 (``Ds4Window``) the child measures the model ds4-server serves.
+and comes back after; on a hosted engine (``ServedWindow``: ds4, llama) the child measures the model its server serves.
 
 The oMLX window's steps:
 
@@ -10,8 +10,8 @@ The oMLX window's steps:
   state.
 - release: wait for the child's memory to come back, release the lock, reload the model if it was loaded before.
 
-On ds4: the same lock (the ds4 proxy then refuses chat with its message), the child on ``--engine ds4``, nothing
-unloaded or reloaded.
+On a hosted engine: the same lock (its proxy then refuses chat with its message), the child on ``--engine NAME``
+(ds4, llama), nothing unloaded or reloaded.
 """
 from __future__ import annotations
 
@@ -25,9 +25,9 @@ from typing import TYPE_CHECKING, Optional
 
 from .. import client, gpulock
 from ..omlx import admin as omlx_admin, install as omlx_install
-from ..engines.mlx import local_mlx_lm, pick_loader
 
 if TYPE_CHECKING:                        # for the annotations only: job.py imports this module
+    from ..hosted import Host
     from .job import GpuJob
 
 
@@ -36,6 +36,14 @@ UNLOAD = ("unload", "unload", ("locking", "unloading", "waiting for memory"))
 LOAD = ("load", "load model", ("loading the model",))
 RELOAD = ("reload", "reload", ("releasing", "reloading"))
 _sleep = time.sleep          # the reload's wait, for tests to replace: time.sleep itself is every thread's
+
+
+def trusted(entries: list[dict], model_path: str) -> bool:
+    """Whether oMLX lets the checkpoint at ``model_path`` run its own Python: an entry of its admin API's model list
+    (``entries``) for that very path has Trust Remote Code on."""
+    real = os.path.realpath(os.path.expanduser(model_path))
+    return any((m.get("settings") or {}).get("trust_remote_code") is True and m.get("model_path")
+               and os.path.realpath(os.path.expanduser(m["model_path"])) == real for m in entries)
 
 
 class OmlxWindow:
@@ -52,6 +60,7 @@ class OmlxWindow:
         self.lock: Optional[gpulock.GpuLock] = None
         self.unloaded = False
         self.reloaded = False
+        self.trust_remote_code = False
 
     def layout(self, kind) -> tuple[tuple, dict]:
         """The kind's steps and weights in this window."""
@@ -71,8 +80,9 @@ class OmlxWindow:
     def take(self, job: "GpuJob") -> None:
         job.phase("locking")
         self.lock = gpulock.GpuLock(gpulock.Holder(job.holder(), stage="starting")).acquire(wait=10)
-        served ={m.get("id"): m for m in self.admin.admin_models()}
-        st = served.get(job.model_name) or {}
+        entries = self.admin.admin_models()
+        st = next((m for m in entries if m.get("id") == job.model_name), {})
+        self.trust_remote_code = trusted(entries, self.model_path)
         job.state["served_was_loaded"] = bool(st.get("loaded") or st.get("is_loading"))
         if job.state["served_was_loaded"]:
             # Unloading is only safe if oMLX will refuse to load it back while the run holds the lock.
@@ -99,10 +109,11 @@ class OmlxWindow:
     def child_args(self, job: "GpuJob", loader: str, limit_gb: float) -> list[str]:
         """The child's arguments after ``-m CHILD``: every child's (``gpu.child_parser``), then the kind's."""
         return [job.model_name, "--model", self.model_path, "--loader", loader, "--memory-limit-gb", f"{limit_gb:.0f}",
-                *job.extra_args()]
+                *(["--trust-remote-code"] if self.trust_remote_code else []), *job.extra_args()]
 
     def command(self, job: "GpuJob") -> tuple[list[str], dict]:
         """The child's command line and environment."""
+        from ..engines.mlx import local_mlx_lm, pick_loader
         job.phase("loading the model")
         self.memory_ready(job)                    # again, right before the child starts
         avail = gpulock.available() or 0
@@ -114,7 +125,7 @@ class OmlxWindow:
         python, env = omlx_install.bundled_command() if bundled else ([sys.executable], dict(os.environ))
         cmd = python + ["-m", job.CHILD, *self.child_args(job, loader, limit)]
         job.log(f"starting the GPU run: {job.model_name} from {self.model_path} with the {loader} loader "
-                f"(memory limit {limit:.0f} GB)")
+                f"(memory limit {limit:.0f} GB{', its own Python trusted as on oMLX' if self.trust_remote_code else ''})")
         # METALSCOPE_DISABLE: a plain model copy. oMLX's Python runs metalscope's boot hook at startup, which would
         # otherwise patch the copy's engine like the server's (the CLI's --loader omlx sets it too, but later).
         env.update(PYTHONUNBUFFERED="1", METALSCOPE_DISABLE="1")
@@ -172,35 +183,36 @@ class OmlxWindow:
                 job.summarize("reload", "could not reload; the next chat loads it")
 
 
-# The ds4 window's steps (a kind's ``DS4_STEPS``).
-HOLD = ("hold", "hold ds4", ("locking", "connecting"))
+# The served window's steps (a kind's ``SERVED_STEPS``). A label's {engine} is the window's engine ("hold llama"); Pi's
+# jobs.ts knows "hold " labels.
+HOLD = ("hold", "hold {engine}", ("locking", "connecting"))
 FREE = ("release", "release", ("releasing",))
 
 
-class Ds4Window:
-    """The window on ds4: the child measures on the model ds4-server serves, so nothing is unloaded, loaded or
-    reloaded, and no memory is waited for.
+class ServedWindow:
+    """The window on a hosted engine (its ``measure_served`` cap: ds4, llama): the child measures on the model the
+    host's server serves, so nothing is unloaded, loaded or reloaded, and no memory is waited for.
 
-    - lock: the GPU lock; while it is held the ds4 proxy refuses chat with its message (ds4-server answers one request
-      at a time, and the run's requests go to it directly, past the proxy); a reply in flight finishes first.
+    - lock: the GPU lock; while it is held the host's proxy refuses chat with its message (the server answers one
+      request at a time, and the run's requests go to it directly, past the proxy); a reply in flight finishes first.
     - connecting: the proxy at ``url`` serves the job's model.
-    - gpu: the child (``--engine ds4``) inherits the lock.
+    - gpu: the child (``--engine NAME``) inherits the lock.
     - release: the lock.
 
-    Its steps are the kind's ``DS4_STEPS`` (with ``HOLD`` and ``FREE``) and ``DS4_WEIGHTS``."""
-    name = "ds4"
+    Its steps are the kind's ``SERVED_STEPS`` (with ``HOLD`` and ``FREE``) and ``SERVED_WEIGHTS``."""
 
-    def __init__(self, url: Optional[str] = None):
-        self.url = (url or client.DS4_URL).rstrip("/")
+    def __init__(self, host: "Host", url: Optional[str] = None):
+        self.host, self.name, self.timed = host, host.name, host.timed_jobs
+        self.url = (url or host.url()).rstrip("/")
         self.lock: Optional[gpulock.GpuLock] = None
 
     def layout(self, kind) -> tuple[tuple, dict]:
-        if not getattr(kind, "DS4_STEPS", None):
-            raise ValueError(f"a {kind.KIND} job does not run on ds4")
-        return kind.DS4_STEPS, kind.DS4_WEIGHTS
+        if not getattr(kind, "SERVED_STEPS", None):
+            raise ValueError(f"a {kind.KIND} job does not run on {self.name}")
+        return tuple((k, label.format(engine=self.name), p) for k, label, p in kind.SERVED_STEPS), kind.SERVED_WEIGHTS
 
     def fields(self) -> dict:
-        return dict(window="ds4")
+        return dict(window=self.name)
 
     def server(self) -> client.Client:
         return client.Client(self.url)
@@ -209,28 +221,28 @@ class Ds4Window:
         """The proxy at ``url`` serves the job's model (RuntimeError else): before anything is written, and again
         under the lock (a switch is refused only from then on)."""
         try:
-            info = self.server().get("/scope/api/ds4", timeout=10)
+            info = self.server().get(self.host.info_route, timeout=10)
         except client.ServerError as exc:
-            raise RuntimeError(f"no metalscope ds4 proxy at {self.url} ({exc})") from None
+            raise RuntimeError(f"no metalscope {self.name} proxy at {self.url} ({exc})") from None
         if info.get("name") != job.model_name:
-            raise RuntimeError(f"the ds4 proxy at {self.url} serves {info.get('name')}, not {job.model_name}")
+            raise RuntimeError(f"the {self.name} proxy at {self.url} serves {info.get('name')}, not {job.model_name}")
 
     def take(self, job: "GpuJob") -> None:
         job.phase("locking")
         self.lock = gpulock.GpuLock(gpulock.Holder(job.holder(), stage="starting")).acquire(wait=10)
         job.phase("connecting")
         self.check(job)
-        job.summarize("hold", f"ds4 keeps serving {job.model_name} · chat refused while it is measured")
+        job.summarize("hold", f"{self.name} keeps serving {job.model_name} · chat refused while it is measured")
 
     def child_args(self, job: "GpuJob") -> list[str]:
-        return [job.model_name, "--engine", "ds4", "--url", self.url, *job.extra_args()]
+        return [job.model_name, "--engine", self.name, "--url", self.url, *job.extra_args()]
 
     def command(self, job: "GpuJob") -> tuple[list[str], dict]:
-        job.log(f"starting the GPU run on the model ds4 serves: {job.model_name} at {self.url}")
+        job.log(f"starting the GPU run on the model {self.name} serves: {job.model_name} at {self.url}")
         return [sys.executable, "-m", job.CHILD, *self.child_args(job)], dict(os.environ, PYTHONUNBUFFERED="1")
 
     def guard(self, job: "GpuJob", child: subprocess.Popen) -> None:
-        """None: the memory is ds4-server's, which this run does not change."""
+        """None: the memory is the server's, which this run does not change."""
 
     def release(self, job: "GpuJob", ran: bool) -> None:
         if self.lock is not None and self.lock.fd is not None:

@@ -1,6 +1,6 @@
 # Backends
 
-Installing metalscope in detail, what works on each model, the two backends, where each model's data lives, and updating the engines.
+Installing metalscope in detail, what works on each model, the backends, where each model's data lives, and updating the engines.
 
 ## Install in detail
 
@@ -14,6 +14,10 @@ metalscope doctor                       # check every piece
 # the ds4 backend: its proxy's dependencies, then ds4 itself, fetched at the commit the patch is for and built
 uv tool install --reinstall "metalscope[ds4]"
 metalscope ds4 install
+
+# the llama.cpp backend: the same for llama-server (git and cmake)
+uv tool install --reinstall "metalscope[llama]"
+metalscope llama install
 
 # concept pull from Hugging Face (huggingface_hub)
 uv tool install --reinstall "metalscope[share]"
@@ -55,18 +59,20 @@ Left behind on purpose: your data in `~/.metalscope`, the ds4 build and its mode
 
 What works on each, from `metalscope doctor --live` run on every one:
 
-| | Qwen3.5 2B, oMLX | Qwen3.8 27B, oMLX | Qwen3.6 35B, oMLX | Flash Next, oMLX | Flash Next, ds4 | DeepSeek V4.1 Flash, ds4 | Inkling 2 Mini, oMLX |
-|---|---|---|---|---|---|---|---|
-| A reply traced token by token | yes | yes | yes | yes | yes | yes | yes |
-| How sure the model was at each token | yes | yes | yes | yes | yes | yes | yes |
-| Logit lens | yes | yes | yes | yes | yes | yes | yes |
-| Jacobian lens | yes | no (none fitted) | yes | yes | yes | no | yes (fitted with `/jlens learn`; none ships) |
-| More or fewer layers read | yes | yes | yes | yes | yes | yes | yes |
-| The experts each token used | no experts | no experts | yes | yes | yes | yes | yes |
-| Residual stream views | spikes, largest | spikes, largest | spikes, largest | spikes and largest, each (hc) and (layers) | spikes and largest, each (hc) and (layers) | spikes and largest, each (hc) and (layers) | spikes (writes), spikes (reads) |
-| Engram inspection | no engram | no engram | no engram | yes | yes | yes (disk streaming only) | no engram |
-| Steering with a concept | yes | yes | yes | yes | yes | yes | yes |
-| One word of a reply changed (experimental) | yes | no (needs the Jacobian lens) | yes | yes | yes | no (needs the Jacobian lens) | yes (with a fitted Jacobian lens) |
+| | Qwen3.5 2B, oMLX | Qwen3.8 27B, oMLX | Qwen3.6 35B, oMLX | Flash Next, oMLX | Qwen4 35B, oMLX | Flash Next, ds4 | Flash Next, llama* | Qwen4 35B, llama | DeepSeek V4.1 Flash, ds4 | Inkling 2 Mini, oMLX |
+|---|---|---|---|---|---|---|---|---|---|---|
+| A reply traced token by token | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| How sure the model was at each token | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| Logit lens | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| Jacobian lens | yes | no (none fitted) | yes | yes | yes (fitted with `/jlens learn`; none ships) | yes | yes | yes (one fitted on oMLX, by `model link`; none ships) | no | yes (fitted with `/jlens learn`; none ships) |
+| More or fewer layers read | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| The experts each token used | no experts | no experts | yes | yes | yes | yes | yes | yes (the EXPERTS pages' tally not checked live yet) | yes | yes |
+| Residual stream views | spikes, largest | spikes, largest | spikes, largest | spikes and largest, each (hc) and (layers) | spikes and largest, each (hc) and (layers) | spikes and largest, each (hc) and (layers) | spikes and largest, each (hc) and (layers) | spikes and largest, each (hc) and (layers) | spikes and largest, each (hc) and (layers) | spikes (writes), spikes (reads) |
+| Engram inspection | no engram | no engram | no engram | yes | yes | yes | yes | yes | yes (disk streaming only) | no engram |
+| Steering with a concept | yes | yes | yes | yes | yes (pirate calibrated in chat on oQ8e: 0.3 at layer 16) | yes | yes | yes (oMLX's concepts by `model link`; angry at 0.3, layer 8 applied, not calibrated here) | yes | yes |
+| One word of a reply changed (experimental) | yes | no (needs the Jacobian lens) | yes | yes | yes (with the oQ6e lens) | yes | yes | yes (with oMLX's lens) | no (needs the Jacobian lens) | yes (with a fitted Jacobian lens) |
+
+\* With a GGUF made by llama.cpp's converter (ggml-org's IQ4_NL); ds4's Flash Next file is refused.
 
 The dock's one-token edit is refused on oMLX for models oMLX reads through its own output parser (DeepSeek V4/V4.1
 among them); the dock then hides its key. Expert routing is recorded with each model family's own rule
@@ -93,12 +99,31 @@ and expert routing at every layer; the top 10 next tokens and the lens readings 
 while it is on) go to the live feed. A prompt reads the lenses on its last 64 rows only. What it costs is the [bench table](measurements.md#what-it-costs). A traced or steered request
 reuses no prefix cache: oMLX prefills its whole prompt on its own.
 
+Qwen4 35B A3B (`mlx-community/Qwen4-35B-A3B-oQ8e-mtp`, 62 GB; oQ4e and oQ6e-mtp measured too:
+`experiments/reports/qwen4-builds.md`) needs oMLX 0.8.5, which runs it on its Flash Next code, and
+Trust Remote Code for that model alone: its tokenizer and chat rendering are Python shipped with the checkpoint
+(`metalscope omlx settings Qwen4-35B-A3B-oQ8e-mtp trust_remote_code=true`). Read the checkpoint's `*.py` files first.
+metalscope's GPU jobs (`concept learn`, `jlens learn`) run that Python too only when oMLX's admin API has Trust
+Remote Code on for the very path the job loads. Its thinking switch is
+`enable_thinking`. Text only: images are not checked on it yet. With MTP on, tracing costs about what it costs with
+MTP off (oQ8e: 131 tok/s untraced, 92 at 20 layers read; MTP off 120 and 87; `experiments/reports/mtp-tracing.md`),
+so run it with MTP on (`mtp_enabled=true`). Its J-lens was
+fitted by `metalscope jlens learn NAME --windows 12` on oQ4e (held-out hit@10 0.360 against the logit lens's 0.279;
+7-9 min a window, peak 72 GB) and on oQ6e-mtp (0.364; peak 85.5 GB) (2026-12-04). The builds share one checkpoint
+home, its concepts and lenses (it keeps the name of the first build loaded, here oQ4e): link a new build to it
+before its first load (`metalscope model link Qwen4-35B-A3B-oQ8e-mtp Qwen4-35B-A3B-oQ4e`).
+
 ## MTP models
 
 Models that oMLX loads with Lightning MTP (multi-token prediction; e.g.
 `Jundot/Qwen3.8-Flash-Next-oQ4e-mtp` with `mtp_enabled` in its model settings)
 are traced on their own path (`mtp.py`): records are filed by position, so a rejected draft's are overwritten by
-the tokens actually emitted. The MTP head's own drafts are not recorded. On a 128 GB Mac this model needs oMLX's
+the tokens actually emitted. The MTP head's own drafts are not recorded, and its forward is not steered: every
+emitted token is checked against the steered model's verify forward. On Qwen4 (row-exact verify; oQ4e and oQ6e)
+greedy replies, the word edit's too, were the same tokens as with MTP off; oMLX's fast verify routes (Qwen3.5
+family) can diverge. Tracing reads every row of a verify window, rejected drafts too, so it takes a slightly larger
+share of the speed than with MTP off (-30% at 20 layers against -28% on Qwen4; the tracing fix is measured on Qwen4
+only). On a 128 GB Mac Flash Next needs oMLX's
 expert offload on (`moe_expert_offload_resident_fraction` 0.75 here); without it oMLX rejects every prompt.
 
 ## The ds4 backend
@@ -158,6 +183,114 @@ Sharing a model's data with its oMLX copy:
 - The proxy checks the GGUF's shape against the checkpoint's when it starts; restart it after a link.
 - `/concept learn` works on ds4: it measures the model ds4 serves while the proxy refuses chat. `/jlens learn`
   needs oMLX, as it loads its own MLX copy of the model.
+
+## The llama.cpp backend
+
+llama.cpp's `llama-server` serves Qwen3.5 (`qwen35`), Qwen3.6 (`qwen35moe`), Qwen3.8 Flash Next and Qwen4 35B A3B
+(both `qwen4exp`) GGUFs
+behind the same proxy as ds4:
+traces, the live stream and steering. Its patch (`src/metalscope/llama/metalscope.patch`, on llama.cpp 59b7165, build b12973) reads
+each layer's input through llama.cpp's own API and steers with its control vector. The logit lens and the J-lens (one
+from `jlens pull` or a checkpoint linked with `metalscope model link`) are read in llama-server through the model's own
+final norm and head: on the 2B they match MLX's (`experiments/reports/llama-lenses.md`). `/concept learn` measures the
+model it serves, as on ds4: on the 2B its vector matches MLX's (`experiments/reports/llama-concept-learn.md`). On
+Qwen3.6 a trace holds each layer's expert routing, read from the decode's own graph: on the 35B the capture equals a
+reference program's bit for bit, and a traced reply runs at 105.6 of 116.3 tok/s untraced (91%)
+(`experiments/reports/llama-experts.md`). The one-token edit works as on ds4, on a Mac only for now (the word vector
+is made with MLX). Flash Next is traced on its 4 streams, as on ds4, its lenses read through its head mixer, steered on
+every stream, and its n-gram lookup inspected (`experiments/reports/llama-flash-next.md`); Qwen4 35B A3B, the same
+architecture, the same way (`experiments/reports/llama-qwen4-pin.md`). The Qwen3.6 35B was checked on llama.cpp
+918fe46, not on the current pin (59b7165).
+
+```bash
+uv tool install --reinstall "metalscope[llama]"   # once: the extra
+metalscope llama install                     # once: llama.cpp at 59b7165 with the patch, built (--cuda on Linux)
+metalscope llama ~/models/Qwen3.5-2B-Q4_K_M.gguf -- -ngl 99
+metalscope llama stop
+```
+
+- `metalscope llama MODEL`, `llama serve GGUF`, `--name`, `--ctx` and `--` work as ds4's. The proxy is on 8011,
+  llama-server on 8012 (`--llama-port`). `METALSCOPE_LLAMA_DIR` names a build (your own checkout of 59b7165 with the
+  patch: doctor says how it differs), `METALSCOPE_LLAMA_GGUF` folders of GGUFs to list.
+- llama-server's options go after `--`: its environment keeps no `LLAMA_ARG_*`, and your
+  `~/.config/llama.cpp/config.ini` is not read (`/etc/llama.cpp/config.ini` is refused: it cannot be turned off).
+- metalscope passes first `-b 512` (a trace's layer inputs are held in a buffer of width x batch x 4 bytes a layer,
+  kept for the server's life: 0.4 GB on the 2B at llama-server's default 2048); your own `-b` wins, and a `-ub` without
+  a `-b` gets a `-b` as large. On a model that routes (Qwen3.6) a decode must be one ubatch (the routing is read from
+  its last): a `-b` without a `-ub` gets a `-ub` as large, and a `-b` above the `-ub` is refused. So a `-b` alone there
+  also raises the ubatch, which grows llama-server's compute buffer. It passes last: one slot and no prompt cache
+  (`-np 1 --cache-ram 0`: a prompt read under one steer is never reused under another), no projector, and no web page
+  of another site (`--cors-origins localhost --no-webui --no-slots`). Refused, each with why: `-np`, `--cache-ram`,
+  `--kv-unified`, `--slot-save-path`, `--context-shift`, speculative decoding (`--spec-type`, `--spec-default`, `-md`,
+  `--spec-draft-hf`, the `--fim-*-spec` presets), `--control-vector*`, `-bs`, `--sleep-idle-seconds`, another model
+  source (`-hf`, `-mu`, `-dr`) and a projector (`-mm`, `-mmu`; images are not traced yet). Started, `/props` must show
+  one slot, no speculation, no backend sampling, no projector and the GGUF given.
+- The proxy drops `scope` and `backend_sampling` from every request (and from `extra_params`) and refuses several
+  prompts in one completion.
+- The last layer's output is not read (its norms are empty), and its experts only on the rows the head reads (every
+  reply token, a prompt's last row): its other prompt rows have none. With `positions=decode` the prompt's last row is
+  read in a decode of its own and steered, as on ds4. A steer is added after layers 1 up: one at layer 0 is refused
+  (400, naming the layer), a concept learned elsewhere at layer 0 included (`model link` shares a checkpoint's
+  concepts, as on ds4).
+- Flash Next: a GGUF made by llama.cpp's own converter (ds4's file is refused by name: llama.cpp does not load it; a
+  split GGUF is given by its first file). Measured on ggml-org's IQ4_NL (95 GiB; 71 GB resident, so oMLX and ds4 hold
+  nothing while it serves). After a `concept learn` llama-server's own footprint (macOS `footprint`, which leaves out
+  the mapped model file; 1.4 GB when loaded) was about 10 GB, on top of the 71 GB resident (`flash_learn.json`,
+  read once at the job's end). Its MTP block is not loaded (speculative decoding is refused), and images are not traced. The lookup inspection's first run lets llama-server output every prompt row
+  for its life (one reserve: 0.65 GB more footprint after a 699-row pass at `-b 512`; at most 1.02 GB, the logits
+  buffer and the head's output in the compute buffer).
+- Qwen4 35B A3B: measured on ggml-org's Q4_K_M (36 GB) and Q8_0 (59 GB); its `mtp-*.gguf` is not used and its vision
+  tower not loaded. Its J-lens is one fitted on oMLX: `metalscope model link <the GGUF's served name> <the oMLX
+  checkpoint>` shares it and the concepts, and `doctor --live` passes with the linked lens on both files (none ships;
+  how the two files compare: `experiments/reports/qwen4-precision.md`).
+- The edit: the word vector reads the GGUF's output head (`output.weight`, or the tied `token_embd.weight`; F32, F16,
+  BF16, Q8_0, Q6_K or IQ4_NL; from the split that holds it) and its final norm's gain (none on Flash Next, whose head
+  reads its mixer's output); a head with a bias, scales or Hadamard folding gives none (400). A head of another type
+  still shows the edit, and its word vector is a 400 naming the ggml type. The removal is
+  projected out in llama.cpp's control vector before its add. The rest of the reply asks llama-server for its tokens'
+  bytes, so a character split at the edit reaches the client whole; that sorts the candidates left after sampling each
+  token (greedy, it asks `top_k` 1: one; with `top_k`, `top_p` and `min_p` all off, the whole vocabulary).
+- `/concept learn` and `/concept calibrate` work as on ds4: learn measures the served model while the proxy refuses
+  chat. Its vector has every layer but the last, and its steer layer is picked from every 4th layer from 4
+  (`--sweep-layers` from 1 to the last but one). Measured with its calibration: Qwen3.5 2B 20 min, Qwen3.6 35B 51 min,
+  Flash Next 54 min (Pi's confirm and help say these); the job's widget shows no time left, as its phases' shares
+  were not measured on llama.
+- Pi's thinking level reaches the chat template as `reasoning_effort` where the template has effort levels
+  (llama-server's `/props`): the level of the same name, else the nearest (Flash Next's low, medium and xhigh: minimal
+  and low go as low, high as xhigh). Without it Flash Next thought at xhigh whatever Pi asked.
+- llama-server's log is `~/.metalscope/llama/llama-server.log`; it opens scope files only in
+  `~/.metalscope/llama/scope/` (`METALSCOPE_SCOPE_DIR`).
+
+### Left out on llama.cpp, and why
+
+Left out on purpose (the trace or the steer would be wrong with it):
+
+| Left out | Why |
+|---|---|
+| Speculative decoding, Flash Next's MTP block included | It turns on the layer inputs a trace reads, and a rejected draft would be recorded as sampled. So Flash Next runs without MTP here (54 tok/s from rest; ds4 with MTP: 78). |
+| The saved-prompt cache (`--cache-ram`), more than one slot, slot files, context shift | A prompt read under one steer must never be reused under another. The patch keys the one slot by its steer; these keep or move prompt states outside that key. A conversation still reuses its own prefix turn to turn. |
+| Backend sampling | Sampling on the GPU skips the logits the trace reads each token's top 10 from. |
+| ds4's own Flash Next GGUF | llama.cpp does not load it (it lacks metadata the converter writes), and reading it would mean patching llama.cpp's loader for one file. A GGUF from llama.cpp's converter works. |
+
+Not possible through llama.cpp's API as it is:
+
+| Left out | Why |
+|---|---|
+| A steer at layer 0 | A control vector is added after layers 1 and up. |
+| The last layer's residual | The layer-input API has no entry for the last layer's output. Its logit lens is the model's real output, which is in the trace. |
+| Experts on the last layer's prompt rows | Read only on the rows the head reads (every reply token, a prompt's last row). |
+
+Not built or not measured yet:
+
+| Left out | Why |
+|---|---|
+| Images | Image chunks decode at a second site in llama-server that the patch does not cover: a projector is refused. |
+| DeepSeek V4.1 and Inkling 2 | Not in the first release on this backend: neither was run, and their steering needs its own work in llama.cpp. |
+| Time left in the job widget | The phases' shares of a `concept learn` were not measured on llama; the totals are shown. |
+| The one-word edit off a Mac | Its word vector is computed with MLX. |
+| A head stored in another quantisation | The reader covers F32, F16, BF16, Q8_0, Q6_K and IQ4_NL; others are refused by name. |
+| Linux and CUDA | Not run. `llama install --cuda` exists and is untested; every number here is from a Mac. |
+| Long contexts beyond a read | Flash Next runs at its full 262,144 context (9 GB beside the model; a 250k-token conversation read, traced and inspected). Steering, a concept job or a long agent session at that depth: not run. |
 
 ## Checkpoints
 
@@ -219,8 +352,12 @@ prints both pins and whether what is installed matches:
 
 | | pinned in | on another version |
 |---|---|---|
-| oMLX | `TESTED_OMLX` in `omlx/install.py` (0.8.0, 0.8.2, 0.8.3, 0.8.4) | oMLX runs untraced and loads nothing of metalscope but the hook; `omlx install`, `omlx status` and doctor say so: install a tested oMLX, or update metalscope once it supports yours |
+| oMLX | `TESTED_OMLX` in `omlx/install.py` (0.8.0, 0.8.2, 0.8.3, 0.8.4, 0.8.5) | oMLX runs untraced and loads nothing of metalscope but the hook; `omlx install`, `omlx status` and doctor say so: install a tested oMLX, or update metalscope once it supports yours |
 | ds4 | `DS4_COMMIT` in `ds4/build.py` (b3f5018) and `ds4/metalscope.patch` | `ds4 install` builds the pin; doctor fails when the build is not the pin and patch |
+| llama.cpp | `LLAMA_COMMIT` in `llama/build.py` (59b7165, b12973) and `llama/metalscope.patch` | the same as ds4; a build of your own (no stamp) is compared by its git HEAD and warned about |
+
+The stamp names the patch file's hash, so any change to `llama/metalscope.patch`, its message alone included, makes a
+build `llama install` made stale: starting llama refuses it and doctor fails until `llama install` builds again.
 
 Moving to a newer version:
 

@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-import mlx.core as mx
 import numpy as np
 
 from . import config, models
@@ -64,6 +63,74 @@ class Vector:
         return np.linalg.norm(self.vectors[layer].reshape(self.hc_count, -1), axis=-1)
 
 
+NUMPY_TYPES = {"F64": "<f8", "F32": "<f4", "F16": "<f2", "I64": "<i8", "I32": "<i4", "I16": "<i2", "I8": "i1",
+               "U8": "u1", "BOOL": "?"}
+
+
+def safetensors_header(p) -> tuple[int, dict[str, tuple[str, list, tuple[int, int]]]]:
+    """A safetensors file's header (8 bytes of its length, then JSON; no tensor read): that length and ``{key: (dtype,
+    shape, (start, end))}``, the offsets into the data after it, each checked to lie within the file. ValueError when
+    it is not one."""
+    p = Path(p)
+    size = p.stat().st_size
+    with p.open("rb") as f:
+        n = int.from_bytes(f.read(8), "little")
+        if size < 10 or not 2 <= n <= min(size - 8, 100 << 20):
+            raise ValueError("no safetensors header")
+        try:
+            head = json.loads(f.read(n))
+        except ValueError:
+            raise ValueError("its header is not JSON") from None
+    if not isinstance(head, dict):
+        raise ValueError("its header is not a table of tensors")
+    out, body = {}, size - 8 - n
+    for k, t in head.items():
+        if k == "__metadata__":
+            continue
+        t = t if isinstance(t, dict) else {}
+        off, dims = t.get("data_offsets"), t.get("shape")
+        if not (isinstance(t.get("dtype"), str) and isinstance(dims, list) and all(isinstance(x, int) and x >= 0 for x in dims)
+                and isinstance(off, list) and len(off) == 2 and all(isinstance(x, int) for x in off)
+                and 0 <= off[0] <= off[1] <= body):
+            raise ValueError(f"its tensor {k!r} is not described as safetensors describes one")
+        out[k] = (t["dtype"], t["shape"], (off[0], off[1]))
+    return n, out
+
+
+def read_tensors(path) -> dict[str, np.ndarray]:
+    """A safetensors file's tensors as numpy arrays (``safetensors_header``'s), read whole (read-only views of it);
+    BF16, which numpy lacks, widened to float32 (exactly). ValueError for a file that is not one, or a type there is
+    no numpy array of."""
+    n, table = safetensors_header(path)
+    body = memoryview(Path(path).read_bytes())[8 + n:]
+    out = {}
+    for k, (dtype, dims, (start, end)) in table.items():
+        raw = body[start:end]
+        if dtype == "BF16":
+            a = (np.frombuffer(raw, "<u2").astype(np.uint32) << 16).view(np.float32)
+        elif dtype in NUMPY_TYPES:
+            a = np.frombuffer(raw, NUMPY_TYPES[dtype])
+        else:
+            raise ValueError(f"{path}: tensor {k} is {dtype}, which metalscope does not read")
+        out[k] = a.reshape(dims)
+    return out
+
+
+def write_f32(path, tensors: dict[str, np.ndarray]) -> None:
+    """Tensors as a float32 safetensors file (its header padded to 8 bytes, as the format asks)."""
+    arrays = {k: np.ascontiguousarray(v, "<f4") for k, v in tensors.items()}
+    head, off = {}, 0
+    for k, a in arrays.items():
+        head[k] = dict(dtype="F32", shape=list(a.shape), data_offsets=[off, off + a.nbytes])
+        off += a.nbytes
+    h = json.dumps(head, separators=(",", ":")).encode()
+    h += b" " * (-len(h) % 8)
+    with open(path, "wb") as f:
+        f.write(len(h).to_bytes(8, "little") + h)
+        for a in arrays.values():
+            f.write(a.tobytes())
+
+
 def save_vector(model_name: str, vec: Vector) -> Path:
     """Store a vector under its name (letters, digits, _ . - only: the name is
     a file name and arrives in the steering header). The sidecar first, then the
@@ -74,14 +141,13 @@ def save_vector(model_name: str, vec: Vector) -> Path:
     path = models.vector_path(model_name, vec.name)
     d = path.parent
     d.mkdir(parents=True, exist_ok=True)
-    # A unique temp name ending in .safetensors (mx.save_safetensors insists on the extension).
     meta = dict(vec.meta, name=vec.name, layers=vec.layers, width=vec.width, unit=True,
                 made=vec.meta.get("made") or time.strftime("%Y-%m-%dT%H:%M:%S"))
     config.atomic_write(path.with_suffix(".json"), json.dumps(meta, indent=1))
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".vector.", suffix=".safetensors")
     os.close(fd)
     try:
-        mx.save_safetensors(tmp, {f"v.{l}": mx.array(v.astype(np.float32)) for l, v in vec.vectors.items()})
+        write_f32(tmp, {f"v.{l}": v for l, v in vec.vectors.items()})
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -103,11 +169,10 @@ def load_vector(model_name: str, name: str) -> Vector:
     path = find_vector(model_name, name)
     if path is None:
         raise ValueError(f"no steering vector {name!r} for {model_name} at {models.vector_path(model_name, name)}")
-    tensors = mx.load(str(path))
     vecs = {}
-    for k, v in tensors.items():
+    for k, v in read_tensors(path).items():
         if k.startswith("v."):
-            a = np.array(v.astype(mx.float32))
+            a = v.astype(np.float32)
             vecs[int(k.split(".", 1)[1])] = a / max(float(np.linalg.norm(a)), 1e-12)
     meta_path = path.with_suffix(".json")
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}

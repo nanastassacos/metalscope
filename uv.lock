@@ -271,7 +271,7 @@ wheels = [
 
 [[package]]
 name = "metalscope"
-version = "0.1.2"
+version = "0.1.3"
 source = { editable = "." }
 dependencies = [
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
@@ -294,6 +294,12 @@ ds4 = [
     { name = "tokenizers" },
     { name = "uvicorn" },
 ]
+llama = [
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "tokenizers" },
+    { name = "uvicorn" },
+]
 share = [
     { name = "huggingface-hub" },
 ]
@@ -302,8 +308,10 @@ share = [
 requires-dist = [
     { name = "fastapi", marker = "extra == 'dev'" },
     { name = "fastapi", marker = "extra == 'ds4'" },
+    { name = "fastapi", marker = "extra == 'llama'" },
     { name = "httpx", marker = "extra == 'dev'" },
     { name = "httpx", marker = "extra == 'ds4'" },
+    { name = "httpx", marker = "extra == 'llama'" },
     { name = "huggingface-hub", marker = "extra == 'share'" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32" },
     { name = "mlx-lm", marker = "sys_platform == 'darwin' and extra == 'dev'" },
@@ -311,10 +319,12 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "tokenizers", marker = "extra == 'dev'" },
     { name = "tokenizers", marker = "extra == 'ds4'" },
+    { name = "tokenizers", marker = "extra == 'llama'" },
     { name = "uvicorn", marker = "extra == 'dev'" },
     { name = "uvicorn", marker = "extra == 'ds4'" },
+    { name = "uvicorn", marker = "extra == 'llama'" },
 ]
-provides-extras = ["ds4", "share", "dev"]
+provides-extras = ["ds4", "llama", "share", "dev"]
 
 [[package]]
 name = "mlx"

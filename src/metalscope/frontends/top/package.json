@@ -1,0 +1,17 @@
+{
+  "name": "metalscope-top",
+  "version": "0.1.3",
+  "private": true,
+  "type": "module",
+  "description": "metalscope top: a local model's internals live in a terminal of its own (oMLX or ds4)",
+  "license": "MIT",
+  "scripts": {
+    "test": "./test.sh"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-tui": "1.6.1",
+    "@types/node": "26.6.5",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

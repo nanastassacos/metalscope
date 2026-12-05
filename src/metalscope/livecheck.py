@@ -7,7 +7,8 @@ lists ``edit_at``, and the plain reply's n-gram lookup measured (the tokens it h
 They show the trace saved whole (no ``meta.partial``), what the dock draws from it (both lenses' rows, the MAP's
 per-token probabilities, the expert routing on the feed and from the saved trace, RESIDUAL STREAM's layer writes),
 LENS's steps and the EXPERTS pages' tally routes, every steer applied (not FAILED or PARTIAL), and the edit's one
-stream and two traces. These are the parts an engine update breaks first, oMLX's patched internals or ds4's capture,
+stream and two traces. These are the parts an engine update breaks first, oMLX's patched internals or a hosted
+engine's capture (ds4, llama-server),
 so this is the check after either moves (docs/backends.md, "Updating the engines"). Each backend ends with a summary
 line; two backends add a feature-by-engine table.
 """
@@ -167,9 +168,12 @@ def check(server: client.Client, log=print, found: Optional[dict] = None) -> boo
     log("  " + config.mark("info", f"{server.url} · caps: {', '.join(server.caps()) or 'none'}"))
     srv = client.Session(server, CLIENT, experts=True, lens=True, writes=True)
     set_step, off = lambda k: server.post("/scope/api/lens/layers", dict(step=k, model=model)), False
+    lensless = False                                  # the server reads no lens (LENS lists no step: Host.max_lens 0)
     try:
         try:   # the lenses off on this server: checked at the default step, then off again (restore)
-            if server.get(f"/scope/api/lens/layers?model={q}").get("at") == config.LENS_OFF:
+            layers = server.get(f"/scope/api/lens/layers?model={q}")
+            lensless = layers.get("steps") == []
+            if layers.get("at") == config.LENS_OFF and not lensless:
                 set_step(config.LENS_STEP_DEFAULT)
                 off = True
                 say(None, f"the lenses are off here: checked at {config.lens_name(config.LENS_STEP_DEFAULT)}, then off again")
@@ -196,7 +200,10 @@ def check(server: client.Client, log=print, found: Optional[dict] = None) -> boo
 
         # What the dock draws: both lenses' rows and top 10s, the MAP's probabilities, the routing (feed and trace).
         jlens = any(e.get("lens_by") == "jlens" for e in evs)
-        if jlens:
+        if lensless:
+            say(None, "this server reads no lens: the lens rows not checked", "lens rows")
+            lenses = ()
+        elif jlens:
             lenses = (("J-lens", "lens", "lens10"), ("logit lens", "lens_logit", "lens10_logit"))
         else:
             say(None, "no J-lens on this model: its rows not checked", "lens rows")
@@ -216,6 +223,8 @@ def check(server: client.Client, log=print, found: Optional[dict] = None) -> boo
         except client.ServerError as exc:
             lens = say(False, f"lens layers: {exc}", "lens layers") or {}
         steps, band = lens.get("steps") or [], lens.get("edit_band")
+        if lensless:
+            say(None, "this server reads no lens: LENS's steps not checked", "lens layers")
         if steps:
             sizes = ", ".join(f"{s.get('name')} {s.get('n')}" for s in steps)
             say(all(s.get("layers") for s in steps), f"lens layers: {sizes}", "lens layers")
@@ -258,7 +267,8 @@ def _routing(server, evs: list, entry: Optional[dict], say) -> int:
         return say(False, f"routing from the saved trace: {exc}", "expert routing") or 0
     L, k, m = r.get("L") or 0, r.get("k") or 0, r.get("n") or 0
     if not L and not live:
-        return say(None, "no experts (a dense model): routing and the EXPERTS pages not checked", "expert routing") or 0
+        return say(None, "no expert routing (a dense model, or a server that reads none): routing and the EXPERTS "
+                   "pages not checked", "expert routing") or 0
     whole = m > 0 and len(base64.b64decode(r.get("ids") or "")) == m * L * k * 2
     # A token the feed sent without routing is not a failure: the dock reads its routing from the trace.
     say(live > 0 and whole, f"routing on {live}/{len(evs)} tokens of the feed; {m} tokens x {L} layers x top "
@@ -391,7 +401,8 @@ def run(log=print, results: Optional[list] = None) -> bool:
     if not found:
         log("")
         log(config.paint("Live", "1"))
-        log("  " + config.mark("info", "no backend serves a model: start oMLX with one, or metalscope ds4 serve MODEL.gguf"))
+        log("  " + config.mark("info", "no backend serves a model: start oMLX with one, or metalscope ds4|llama serve "
+                                       "MODEL.gguf"))
         return True
     ok, results = True, [] if results is None else results
     for server in found:

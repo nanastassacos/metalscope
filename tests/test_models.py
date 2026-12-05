@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from metalscope import cli, engines, models, steer
+from metalscope.ds4 import host as ds4_host
 from metalscope.engines import Shape
+from metalscope.hosted import vocab
 
 FLASH = models.shape_of(48, 4, 2560)
 
@@ -408,13 +410,13 @@ def test_an_engine_opens_only_on_its_checkpoints_shape():
 
 
 def test_the_ds4_proxy_refuses_a_gguf_of_another_shape_before_it_loads(monkeypatch):
-    from metalscope.ds4 import proxy
+    from metalscope.hosted import proxy
     models.check_shape("Flash-ds4", FLASH)
-    monkeypatch.setattr(proxy, "model_shape", lambda gguf: dict(family="deepseek41", n_layer=43, n_hc=4, n_embd=4096,
+    monkeypatch.setattr(ds4_host, "model_shape", lambda gguf: dict(family="deepseek41", n_layer=43, n_hc=4, n_embd=4096,
                                                                  k=6, n_expert=384))
-    monkeypatch.setattr(proxy, "Ds4Tracer", lambda *a, **k: pytest.fail("the tracer must not be made"))
+    monkeypatch.setattr(proxy, "HostedTracer", lambda *a, **k: pytest.fail("the tracer must not be made"))
     with pytest.raises(SystemExit, match="Flash-ds4 is 43 layers x 4 x 4096"):
-        proxy.make_served(Path("/m/V4.gguf"), "Flash-ds4", "http://127.0.0.1:8010")
+        proxy.make_served(ds4_host.HOST, Path("/m/V4.gguf"), "Flash-ds4", "http://127.0.0.1:8010")
 
 
 @pytest.fixture
@@ -462,17 +464,17 @@ def test_a_served_model_of_another_shape_is_logged_and_served(served_on_omlx, ca
 
 
 def test_a_ds4_build_is_offered_the_omlx_learned_model_of_its_shape(monkeypatch):
-    from metalscope.ds4 import proxy
+    from metalscope.hosted import proxy
     e = engines.checked(_Engine("Flash-oQ4e", Shape(48, 10240, 4, 2560, 151936)))   # a learn job's load on oMLX
     models.concept_dir("Flash-oQ4e", "calm").mkdir(parents=True)
     models.profile_path("Flash-oQ4e", "calm").write_text("{}")
     assert not e.closed
-    monkeypatch.setattr(proxy, "model_shape", lambda gguf: dict(family="qwen4", n_layer=48, n_hc=4, n_embd=2560, k=8,
+    monkeypatch.setattr(ds4_host, "model_shape", lambda gguf: dict(family="qwen4", n_layer=48, n_hc=4, n_embd=2560, k=8,
                                                                  n_expert=256))
-    monkeypatch.setattr(proxy, "tokenizer_for", lambda gguf: None)
-    monkeypatch.setattr(proxy, "Ds4Tracer", lambda *a, **k: (_ for _ in ()).throw(KeyError("stop here")))
+    monkeypatch.setattr(vocab, "tokenizer_for", lambda gguf, cache: None)
+    monkeypatch.setattr(proxy, "HostedTracer", lambda *a, **k: (_ for _ in ()).throw(KeyError("stop here")))
     with pytest.raises(KeyError):
-        proxy.make_served(Path("/m/Flash.gguf"), "Flash-ds4", "http://127.0.0.1:8010")   # records its shape first
+        proxy.make_served(ds4_host.HOST, Path("/m/Flash.gguf"), "Flash-ds4", "http://127.0.0.1:8010")   # records its shape first
     assert models.link_offer("Flash-ds4")["candidates"] == [dict(name="Flash-oQ4e", concepts=1, lenses=0)]
 
 
@@ -538,13 +540,18 @@ def test_the_model_command_says_an_os_error_in_one_line(monkeypatch):
 
 def test_the_tested_table_is_the_readmes_and_names_families_the_engines_report():
     """models.TESTED is the one list of what metalscope has been run on: the README's Backends table is it, row for
-    row; a ds4 family is one a GGUF architecture maps to (ds4/vocab.py FAMILIES), so no row is unmatchable."""
-    from metalscope.ds4.vocab import FAMILIES
+    row; a ds4 or llama family is one a GGUF architecture maps to (ds4/host.py, llama/host.py FAMILIES), so no row is
+    unmatchable."""
+    from metalscope.ds4.host import FAMILIES
+    from metalscope.llama.host import FAMILIES as LLAMA_FAMILIES
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
-    label = {"omlx": "oMLX", "ds4": "ds4"}
+    label = {"omlx": "oMLX", "ds4": "ds4", "llama": "llama.cpp"}
     rows = [f"| {label[e]} | {', '.join(names.values())} |" for e, names in models.TESTED.items()]
     assert "\n".join(["| backend | run on |", "|---|---|", *rows]) + "\n" in readme
     assert set(models.TESTED["ds4"]) <= set(FAMILIES.values())
+    assert set(models.TESTED["llama"]) <= set(LLAMA_FAMILIES.values())
+    assert models.tested("llama", "qwen35") and models.tested("llama", "qwen35moe") and models.tested("llama", "qwen4")
+    assert not models.tested("llama", "qwen3_5")
     assert models.tested("omlx", "qwen3_5_moe") and models.tested("ds4", "deepseek41")
     assert not models.tested("omlx", "deepseek41") and not models.tested("omlx", None) and not models.tested("vllm", "qwen3_5")
 

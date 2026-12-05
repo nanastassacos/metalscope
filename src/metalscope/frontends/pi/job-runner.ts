@@ -5,7 +5,7 @@
  *
  * Starting a learn job or a lens fit asks first: the server's `concept learn` and `jlens learn` unload the served
  * model for their GPU part (a lens fit until its deadline), so chat pauses; on
- * ds4 `concept learn` measures the served model instead, and the ds4 proxy refuses chat meanwhile. A calibrate job
+ * ds4 and llama `concept learn` measures the served model instead, and the engine's proxy refuses chat meanwhile. A calibrate job
  * only sends chat requests and starts at once.
  * While a job runs, a widget above the editor shows its steps, a progress bar and the time left, polled from GET
  * /scope/api/jobs every 3 seconds on the selected model's server (every server reads the same job store, so picking
@@ -23,7 +23,7 @@ import { flat, oneIn } from "./draw.ts";
 import { type LensLearnPlan, lensLearnConfirmText, resolveLensPath } from "./jlens.ts";
 import { type JobLook, type LearnState, SPIN, STOP_ASK, STOP_LABEL, confirmText, doing, isStopKey, jobName, jobOutcome, jobsView, learnStatus,
 	learnWidgetLines, nextStep, startupAction, startupNotice, trimJob } from "./jobs.ts";
-import { type Ext, modelShort, requestFailed } from "./provider.ts";
+import { type Ext, engineOf, modelShort, requestFailed } from "./provider.ts";
 
 const POLL_MS = 3000;
 /** The widget's spinner: a frame, and a render of Pi asked for, this often while a job runs. */
@@ -198,8 +198,8 @@ export function registerJobs({ pi, live, api }: Ext, shown?: (ctx: any) => void)
 	const jobs: Jobs = {
 		learn: (ctx, name, description, flags = {}) => guarded(ctx, "learn", async (ask) => {
 			const model = modelShort(ctx);
-			// The selected model's server runs the job: on ds4 it measures the served model, on oMLX its own copy.
-			const backend = backendOf(ctx);
+			// The selected model's server runs the job: on ds4 and llama it measures the served model, on oMLX its own
+			// copy; one that can do neither refuses it in the plan (`taken`).
 			const corpus = flags.corpus ? resolveLensPath(flags.corpus, ctx.cwd ?? process.cwd()) : undefined;
 			// The server says whose texts it uses (LearnPlan source), or why not here (`taken`, read first: a plan refused
 			// early still says "write"). Written ones need a description: typed, else the saved one.
@@ -207,7 +207,7 @@ export function registerJobs({ pi, live, api }: Ext, shown?: (ctx: any) => void)
 				(corpus ? `&corpus=${encodeURIComponent(corpus)}` : ""));
 			if (plan.taken) return ctx.ui.notify(`/concept learn ${name}: ${plan.taken}`, "error");
 			if (plan.source === "write" && !description && !plan.description) return ctx.ui.notify(sayWhatText(name), "error");
-			const ok = await ctx.ui.confirm(`/concept learn ${name}`, confirmText(name, description, model || "the served model", backend, plan, corpus));
+			const ok = await ctx.ui.confirm(`/concept learn ${name}`, confirmText(name, description, model || "the served model", engineOf(ctx) ?? "omlx", plan, corpus));
 			if (!ok) return ctx.ui.notify("not started", "info");
 			// As typed: the server fills in the saved description.
 			const res = await ask("/api/concept/learn", { method: "POST", body: JSON.stringify({ name, description, model, corpus }) });
@@ -216,7 +216,8 @@ export function registerJobs({ pi, live, api }: Ext, shown?: (ctx: any) => void)
 		}),
 		calibrate: (ctx, name) => guarded(ctx, "calibrate", async (ask) => {
 			const res = await ask("/api/concept/calibrate", { method: "POST", body: JSON.stringify({ name, model: modelShort(ctx) }) });
-			ctx.ui.notify(`calibrating ${name} (job ${res.job}): conversations graded by the model, chat requests only, about ${calibrateTime(backendOf(ctx), modelShort(ctx))}; ` +
+			const backend = backendOf(ctx);
+			ctx.ui.notify(`calibrating ${name} (job ${res.job}): conversations graded by the model, chat requests only${backend ? `, about ${calibrateTime(backend, modelShort(ctx))}` : ""}; ` +
 				"chat works meanwhile. The widget above the editor shows progress; the result arrives here", "info");
 			watch();
 		}),

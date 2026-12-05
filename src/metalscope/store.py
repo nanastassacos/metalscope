@@ -1,8 +1,9 @@
 """Traces on disk: one directory per request.
 
-    <dir>/meta.json     tokens, decoded token strings, prompt length, model, config; read_from: the first
-                        position the request fed (0 unless it reused an earlier request's prompt prefix);
-                        capped: the tokens kept when the trace reached its cap (live.TRACE_MAX_BYTES)
+    <dir>/meta.json     tokens (the fed ones; last_token: the reply's last, never fed), decoded token strings, prompt
+                        length, model, config; read_from: the first position the request fed (0 unless it reused an
+                        earlier request's prompt prefix); capped: the tokens kept when the trace reached its cap
+                        (live.TRACE_MAX_BYTES)
     <dir>/arrays.npz    "<kind>/<layer>" -> array with the token axis concatenated
                         across steps (prefill contributes T_prompt, decode 1 each); rows before
                         read_from are empty (-1 / NaN)
@@ -60,10 +61,13 @@ def index_entry(path: Path, meta: dict) -> dict:
     st, started = meta.get("steer"), meta.get("started")
     try:
         with zipfile.ZipFile(path / "arrays.npz") as z:
-            experts = any(n.startswith("router_ids/") for n in z.namelist())    # whether it routed (the expert tally)
+            names = z.namelist()
     except (OSError, zipfile.BadZipFile):
-        experts = False
-    return dict(id=path.name, path=str(path),
+        names = []
+    experts = any(n.startswith("router_ids/") for n in names)       # whether it routed (the expert tally)
+    # Whether its live events can be rebuilt (livestream.replay): the read-outs saved, and the last token (never fed).
+    replay = "logit_ids/-1.npy" in names and meta.get("last_token") is not None
+    return dict(id=path.name, rid=meta.get("request_id"), path=str(path),
                 time=started if isinstance(started, (int, float)) else (path / "meta.json").stat().st_mtime,
                 model=meta.get("model"), level=meta.get("level"), conversation=meta.get("conversation"),
                 turn=meta.get("turn"), client=meta.get("client"), title=meta.get("title"),
@@ -71,7 +75,7 @@ def index_entry(path: Path, meta: dict) -> dict:
                 steer=f"{st.get('label')}{' FAILED' if st.get('failed') else ''}{' PARTIAL' if st.get('partial') else ''}"
                 if isinstance(st, dict) else None,
                 lens_step=meta.get("lens_step"), lens_layers=meta.get("lens_layers"), decode_tps=meta.get("decode_tps"), experts=experts,
-                bytes=folder_bytes(path))       # the running total against the budget reads it
+                replay=replay, bytes=folder_bytes(path))       # the running total against the budget reads it
 
 
 def named(entries: list[dict]) -> set[tuple[str, ...]]:
@@ -229,3 +233,13 @@ class Trace:
             arrays = {k: z[k] for k in z.files}
         return cls(arrays, meta.pop("tokens"), meta.pop("token_text"),
                    meta.pop("prompt_len"), meta)
+
+    @classmethod
+    @contextlib.contextmanager
+    def opened(cls, path: str | Path):
+        """The trace with its arrays read as they are asked for, each one at each ask (the npz's lazy mapping), while
+        the context lasts: a reader of a few kinds and rows (livestream.replay) holds no more of a long trace."""
+        path = Path(path)
+        meta = json.loads((path / "meta.json").read_text())
+        with np.load(path / "arrays.npz") as z:
+            yield cls(z, meta.pop("tokens"), meta.pop("token_text"), meta.pop("prompt_len"), meta)

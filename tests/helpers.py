@@ -1,17 +1,16 @@
-"""Helpers several test files share: tiny MLX models, a stand-in tokenizer, waiting for saved traces, a fake GPU
-child, a fake profile, synthetic expert traces, and the steering tests' vectors, norms and middleware runs."""
+"""Helpers several test files share: tiny MLX models, a stand-in tokenizer, a fake GPU
+child, a fake profile, synthetic expert traces, and the steering tests' vectors and middleware runs."""
 
 import asyncio
 import json
 import sys
-import time
 from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx_lm.models import llama, qwen3_moe
-from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.base import create_attention_mask, scaled_dot_product_attention
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -58,6 +57,50 @@ def tiny_llama(layers=3):
     mx.random.seed(0)
     model = llama.Model(args)
     mx.eval(model.parameters())
+    return model
+
+
+class ProjectedAttention(llama.Attention):
+    """mlx-lm's llama attention computing its queries as mlx-vlm's Qwen3.5 attention does, in
+    ``_prepare_projected_qkv`` (which returns them with the keys after the cache's update): what the attention capture
+    reads (adapters.generic.install_attention)."""
+
+    def __call__(self, x, mask=None, cache=None):
+        return self.attend(x, mask, cache)
+
+    def attend(self, x, mask=None, cache=None):
+        """The call's output, computed without calling the module (a verifier's ``_attention``: Qwen35Verifier)."""
+        B, L, _ = x.shape
+        q, k, v, _, mask = self._prepare_projected_qkv(self.q_proj(x), self.k_proj(x), self.v_proj(x), cache, None,
+                                                       None, mask)
+        out = scaled_dot_product_attention(q, k, v, cache=cache, scale=self.scale, mask=mask)  # a quantized one too
+        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+
+    def _prepare_projected_qkv(self, q, k, v, cache, position_ids, position_embeddings, mask):
+        B, L, _ = q.shape
+        q, k, v = (a.reshape(B, L, n, -1).transpose(0, 2, 1, 3)
+                   for a, n in ((q, self.n_heads), (k, self.n_kv_heads), (v, self.n_kv_heads)))
+        off = cache.offset if cache is not None else 0
+        q, k = self.rope(q, offset=off), self.rope(k, offset=off)
+        if cache is not None:
+            k, v = cache.update_and_fetch(k, v)
+        return q, k, v, None, mask
+
+
+def projected_llama(layers=3, heads=8, kv_heads=2):
+    """tiny_llama with ProjectedAttention (8 query heads on 2 KV heads), in bfloat16 as served models are: attention
+    the capture records. Fewer heads make them wider (2 on 1: 32, as a quantized cache's groups need)."""
+    args = llama.ModelArgs(
+        model_type="llama", hidden_size=64, num_hidden_layers=layers,
+        intermediate_size=128, num_attention_heads=heads, num_key_value_heads=kv_heads,
+        rms_norm_eps=1e-5, vocab_size=100, tie_word_embeddings=False,
+    )
+    mx.random.seed(0)
+    model = llama.Model(args)
+    mx.eval(model.parameters())
+    model.set_dtype(mx.bfloat16)
+    for layer in model.model.layers:
+        layer.self_attn.__class__ = ProjectedAttention
     return model
 
 
@@ -149,22 +192,6 @@ def flash_next_writes(model, ids, sizes=False):
         out.append(per_stream(hc_write(*r) - before))
         size.append(per_stream(hc_write(*r)))
     return (np.stack(out), np.stack(size)) if sizes else np.stack(out)
-
-
-def drain(loop, q):
-    import asyncio
-    loop.run_until_complete(asyncio.sleep(0))
-    out = []
-    while not q.empty():
-        out.append(q.get_nowait())
-    return out
-
-
-def wait_saved(mgr, n, timeout=5):
-    end = time.time() + timeout
-    while mgr.saved < n and time.time() < end:
-        time.sleep(0.02)
-    assert mgr.saved >= n
 
 
 def fake_child(monkeypatch, lines, seen, rc=0, interrupt=False):
@@ -311,14 +338,6 @@ def learn_job(name, description, model_path, model_name, engine="mlx", corpus=No
     if plan["taken"]:
         raise ValueError(plan["taken"])
     return J.LearnJob(plan, model_path, model_name, **kw)
-
-
-def write_norms(model, layers, value=10.0, streams=None):
-    p = models.norms_path(model)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(dict(
-        model=model, traces=["t"], layers={str(l): value for l in layers},
-        streams={str(l): streams for l in layers} if streams else {}, hc_count=len(streams) if streams else 1)))
 
 
 def rand_vec(name, layers, width=D, seed=1):

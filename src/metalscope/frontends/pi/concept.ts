@@ -65,7 +65,7 @@ export function defaultDose(info: ConceptInfo): number | null {
 	return info.steer?.strength ?? null;
 }
 
-export type LearnBackend = "omlx" | "ds4";
+export type LearnBackend = "omlx" | "ds4" | "llama";
 type Span = readonly [number, number];
 
 /** How long /concept learn and /concept calibrate take, in minutes: the one table Pi's times come from. A row with a
@@ -75,13 +75,21 @@ type Span = readonly [number, number];
  *   (Qwen3.6 the low end, Flash Next the high); on ds4 the corpus and the measuring.
  * - `calibrate`: the chat calibration, after learn or alone (Flash Next 5-15 min a dose, 5-7 doses and the grading).
  * - `whole`: learn's whole job, the two together (their sum when not given).
- * ds4's range is V4.1's, the only runs measured there. */
+ * ds4's range is V4.1's, the only runs measured there; llama's spans its three measured models (December 2026 runs,
+ * the job's own log: learn until "calibrating", then the calibration). */
 export const JOB_MINUTES: { backend: LearnBackend; model?: string; name?: string; learn: Span; calibrate: Span; whole?: Span }[] = [
 	{ backend: "omlx", model: "Qwen3.6-35B-A3B", name: "Qwen3.6", learn: [5, 5], calibrate: [20, 20], whole: [26, 26] },
 	{ backend: "ds4", model: "DeepSeek-V4.1-Flash", name: "DeepSeek V4.1", learn: [60, 90], calibrate: [180, 360] },
 	{ backend: "omlx", learn: [5, 35], calibrate: [20, 120] },
 	{ backend: "ds4", learn: [60, 90], calibrate: [180, 360] },
+	{ backend: "llama", model: "Qwen3.5-2B", name: "Qwen3.5 2B", learn: [2, 2], calibrate: [18, 18], whole: [20, 20] },
+	{ backend: "llama", model: "Qwen3.6-35B-A3B", name: "Qwen3.6 35B", learn: [6, 6], calibrate: [44, 44], whole: [51, 51] },
+	{ backend: "llama", model: "Qwen3.8-Flash-Next", name: "Flash Next", learn: [19, 19], calibrate: [35, 35], whole: [54, 54] },
+	{ backend: "llama", learn: [2, 19], calibrate: [18, 44] },
 ];
+
+/** Whether the table has times for this engine. */
+export const timed = (engine: string | undefined): engine is LearnBackend => JOB_MINUTES.some((r) => r.backend === engine);
 
 /** The times for `model` on `backend`: its measured row, else the backend's range. `measured`: the model's name when
  * measured. */
@@ -93,7 +101,7 @@ export function jobMinutes(backend: LearnBackend, model?: string): { learn: Span
 
 /** A time as Pi says it: "26 min (measured on Qwen3.6)", or the range and the backend, "25 min to 2.5 h on oMLX". */
 function timeOn(span: Span, backend: LearnBackend, measured: string | undefined, sep?: string): string {
-	return `${timeSpan(span, sep)}${measured ? ` (measured on ${measured})` : ` on ${backend === "ds4" ? "ds4" : "oMLX"}`}`;
+	return `${timeSpan(span, sep)}${measured ? ` (measured on ${measured})` : ` on ${backend === "omlx" ? "oMLX" : backend}`}`;
 }
 
 /** /concept learn's whole job, learn and its calibration, for `model` on `backend` (jobMinutes, timeOn). */
@@ -223,17 +231,18 @@ export function doseRow(cal: Calibration): Part[] {
 /** /concept NAME in the transcript (the "scope-concept" entry, entries.ts), in `width` columns, the job widget's look:
  * a head line (its name bold, then its chat score and its `rank` among the concepts, or why it has none, dim), what it
  * is, whose texts, its doses in chat (doseRow; made at another layer, calibrationTag), what /concept learn found, then
- * the commands that go further (`backend`: the selected model's, whose calibration time they give: jobMinutes). */
-export function overviewLines(c: ConceptInfo, rank: { rank: number; of: number } | null, backend: LearnBackend, width: number, th: Ink): string[] {
+ * the commands that go further (`backend`: the selected model's, whose calibration time they give: jobMinutes; none
+ * without one). */
+export function overviewLines(c: ConceptInfo, rank: { rank: number; of: number } | null, backend: LearnBackend | undefined, width: number, th: Ink): string[] {
 	const head = (said: string) => lineOf([{ t: c.name, c: "bold" }, { t: ` · ${said}`, c: "dim" }], width, th);
 	if (c.error) return [head(`its profile could not be read (${c.error})`)];
-	const cal = fittingCalibration(c), r = c.reader, dose = defaultDose(c), time = `about ${timeSpan(jobMinutes(backend, c.model).calibrate)}`;
+	const cal = fittingCalibration(c), r = c.reader, dose = defaultDose(c), time = backend ? ` (about ${timeSpan(jobMinutes(backend, c.model).calibrate)})` : "";
 	const row = (label: string, value: Part[]) => lineOf([{ t: `  ${label.padEnd(11)} ` }, ...value], width, th);
 	const dim = (t: string): Part[] => [{ t, c: "dim" }];
 	const chat = cal ? doseRow(cal) : r && c.calibration ? dim(calibrationTag(c).replace(/^ · /, "")) : null;
 	const next = !r ? [`metalscope concept show ${c.name}${c.model ? ` ${c.model}` : ""}`, " has what was measured"]
-		: !c.calibration ? [`/concept calibrate ${c.name}`, ` (${time}) tests it in chat and sets the dose `, `/steer ${c.name}`, " uses"]
-		: [`/steer ${c.name}${dose === null ? " DOSE" : ""}`, `${dose === null ? "" : ` uses dose ${sig3(dose)}`} · `, `/concept calibrate ${c.name}`, ` (${time})`];
+		: !c.calibration ? [`/concept calibrate ${c.name}`, `${time} tests it in chat and sets the dose `, `/steer ${c.name}`, " uses"]
+		: [`/steer ${c.name}${dose === null ? " DOSE" : ""}`, `${dose === null ? "" : ` uses dose ${sig3(dose)}`} · `, `/concept calibrate ${c.name}`, time];
 	return [
 		head(cal ? `${chatTag(cal)}${rank ? ` · ranked ${rank.rank} of ${rank.of}` : ""}` : !r ? "no steer layer" : !c.calibration ? "not calibrated" : "out of date"),
 		row("what", dim(firstSentence(c.description) || "no description")),
@@ -292,30 +301,30 @@ export function libraryLines(lib: LibraryConcept[], width = 80): string[] {
 
 /** What /concept says of a concept that is not learned on this model. One in the library: how to learn it and how
  * long that takes for the model on `backend` ("joyful is not learned on M yet: /concept learn joyful, about 25 min to
- * 2.5 h on oMLX", learnTime);
+ * 2.5 h on oMLX", learnTime; no time without a backend);
  * else that it is neither, with the concepts learned here. */
-export function notLearnedText(name: string, list: Pick<ConceptList, "model" | "concepts" | "library">, backend: LearnBackend = "omlx"): string {
-	if (list.library?.some((c) => c.name === name)) return `${name} is not learned on ${list.model} yet: /concept learn ${name}, about ${learnTime(backend, list.model)}`;
+export function notLearnedText(name: string, list: Pick<ConceptList, "model" | "concepts" | "library">, backend?: LearnBackend): string {
+	if (list.library?.some((c) => c.name === name)) return `${name} is not learned on ${list.model} yet: /concept learn ${name}${backend ? `, about ${learnTime(backend, list.model)}` : ""}`;
 	const learned = list.concepts.map((c) => c.name);
 	return `${name} is not learned on ${list.model} and is not in the library (learned here: ${learned.join(", ") || "none"}) · ${seeHelp("concept")}`;
 }
 
 /** /concept's "Ready to learn" section: the library's concepts not learned on this model (libraryLines), how to learn
  * one (no description needed: `/concept learn joyful`, the README's, when it is there) and how long it takes for the
- * model on `backend`. None when the library has nothing left to learn. */
-export function readyToLearnLines(list: Pick<ConceptList, "library"> & { model?: string }, backend: LearnBackend): string[] {
+ * model on `backend` (none without one). None when the library has nothing left to learn. */
+export function readyToLearnLines(list: Pick<ConceptList, "library"> & { model?: string }, backend: LearnBackend | undefined): string[] {
 	const lib = list.library ?? [];
 	if (!lib.length) return [];
 	const eg = lib.some((c) => c.name === "joyful") ? "joyful" : lib[0].name;
 	return [`Ready to learn: ${lib.length} in the library`, ...libraryLines(lib),
 		`Learn one, no description needed: /concept learn ${eg}`,
-		`Each is learned then calibrated in chat: about ${learnTime(backend, list.model)}.`];
+		`Each is learned then calibrated in chat${backend ? `: about ${learnTime(backend, list.model)}` : ""}.`];
 }
 
 /** What /concept list says: the concepts learned on this model, their table and its notes under a head line
  * (steerListLines, steerListNotes); then the library's not learned yet (readyToLearnLines, for `backend`); then what is
  * on (`on`: the steer's tag, steer.ts steerTag; undefined: nothing). With nothing learned, the library leads. */
-export function conceptListText(list: ConceptList, on: string | undefined, backend: LearnBackend = "omlx"): string {
+export function conceptListText(list: ConceptList, on: string | undefined, backend?: LearnBackend): string {
 	const now = `On now: ${on ?? "nothing"}.`;
 	const ready = readyToLearnLines(list, backend);
 	if (!list.concepts.length) {

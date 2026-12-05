@@ -2,12 +2,13 @@
 dose, from graded conversations on the served model.
 
 - Context: a built-in system prompt (SYSTEM), no tools, thinking on, in the served model's own chat format
-  (``context``: OPENINGS, by the checkpoint's name), so no trace or front end is needed. Qwen3.8 at reasoning effort
-  low; DeepSeek V4.1 at the "Reasoning Effort: 75" Pi's traces show (ds4 renders "low" as no effort line at all and
-  V4.1's template takes a number, so there is no low to set); Inkling 2 at its template's low ("Thinking effort level:
-  0.2"), the prompt ending where its template's does (the model opens its own message). oMLX hands an Inkling 2 reply
-  back through its output parser: the thinking as ``<think>...</think>``, the answer after it, the channel markers
-  and any tool call's JSON left out (``opened``).
+  (``context``: OPENINGS, by the checkpoint's name), so no trace or front end is needed. Qwen3.8 and Qwen4 at reasoning
+  effort low (Qwen4's in a system turn of its own, as its renderer puts it); DeepSeek V4.1 at the "Reasoning Effort:
+  75" Pi's traces show (ds4 renders "low" as no effort line at all and V4.1's template takes a number, so there is no
+  low to set); Inkling 2 at its template's low ("Thinking effort level: 0.2"), the prompt ending where its
+  template's does (the model opens its own message). oMLX hands an Inkling 2 reply back through its output parser:
+  the thinking as ``<think>...</think>``, the answer after it, the channel markers and any tool call's JSON left out
+  (``opened``).
 - Conversations: ARCS (casual, dinner, explain), TURNS user messages each, earlier turns in the history as each
   template renders them (``render_chat``), steered at every token (thinking included) through ``client.Session``,
   MAX_TOKENS per reply. A reply that fails (``failed``: a tool call, no answer, under SHORT characters) is asked again,
@@ -49,6 +50,7 @@ from contextlib import contextmanager
 from typing import Callable, Optional
 
 from .. import config, models
+from ..hosted import host as hosted_host
 
 # The first TURNS user messages of the dose-ladder research's 12-turn arcs: 6 turns picked the same best dose as all
 # 12 on 8 of 8 graded runs.
@@ -101,21 +103,31 @@ VERSION = models.CALIBRATION_VERSION
 # chat, not in one agent's.
 SYSTEM = "You are a helpful assistant."
 
-# The chat formats calibration renders, by how the opening starts: how a user turn opens, and what follows the user's
-# text up to the reply with thinking on (Inkling 2: the user's message closed; the model opens its own, thinking first).
-FORMATS = {
-    "<|im_start|>system": ("<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n<think>\n"),       # Qwen
-    "<｜begin▁of▁sentence｜>": ("<｜User｜>", "<｜Assistant｜><think>"),                                    # DeepSeek V4
-    "<|message_system|>": ("<|message_user|><|content_text|>", "<|end_message|>"),                       # Inkling 2
-}
-
 # Reasoning effort as each template words it with thinking on. Qwen3.8's puts its sentence before the system text
-# (xhigh unless asked; calibration asks for low); Qwen3.5's and Qwen3.6's have none. DeepSeek V4.1's is a
-# number, not a named level (ds4 renders "low" as no line at all): 75, as Pi's own V4.1 traces show.
+# (xhigh unless asked; calibration asks for low); Qwen3.5's and Qwen3.6's have none. Qwen4's renderer (Python shipped
+# with the checkpoint, encoding_qwen4.py) puts "low" in a system turn of its own, first (high unless asked). DeepSeek
+# V4.1's is a number, not a named level (ds4 renders "low" as no line at all): 75, as Pi's own V4.1 traces show.
 QWEN_LOW = ("Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion "
             "without unnecessary elaboration.")
+QWEN4_LOW = "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
 V4_EFFORT = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
 INKLING_LOW = "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>"   # its template's "low"
+
+DS_EOS = "<｜end▁of▁sentence｜>"
+INKLING_END = "<|end_message|>"  # Inkling 2: the end of a message
+
+# The chat formats calibration renders, by how the opening starts (first match): how a user turn opens; what follows
+# the user's text up to the reply with thinking on; how an earlier reply's thinking and the reply end. Inkling 2's turn
+# closes the user's message and the model opens its own, thinking first (its earlier replies: render_chat).
+# Qwen4's opening always starts with its low-effort turn (context writes low), so that turn is its key.
+FORMATS = {
+    QWEN4_LOW: ("<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n<think>", "</think>",
+                "<|im_end|>\n"),                                                                               # Qwen4
+    "<|im_start|>system": ("<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n<think>\n", "\n</think>\n\n",
+                           "<|im_end|>\n"),                                                                    # Qwen3
+    "<｜begin▁of▁sentence｜>": ("<｜User｜>", "<｜Assistant｜><think>", "</think>", DS_EOS),                    # DeepSeek V4
+    "<|message_system|>": ("<|message_user|><|content_text|>", INKLING_END, None, None),                     # Inkling 2
+}
 
 # The opening by the checkpoint's name, first match (the template comes with the weights, so every served copy of a
 # checkpoint has the same): each template's own framing of a system message without tools.
@@ -123,12 +135,13 @@ OPENINGS = (
     ("deepseek-v4.1", "<｜begin▁of▁sentence｜><｜System｜>" + V4_EFFORT + "{system}"),
     ("qwen3.8", "<|im_start|>system\n" + QWEN_LOW + "\n\n{system}<|im_end|>\n"),
     ("qwen3", "<|im_start|>system\n{system}<|im_end|>\n"),
+    ("qwen4", QWEN4_LOW + "<|im_start|>system\n{system}<|im_end|>\n"),
     ("inkling-2", "<|message_system|><|content_text|>{system}<|end_message|>" + INKLING_LOW),
 )
 
 
-def turn_markers(prefix: str) -> tuple[str, str]:
-    """``(user turn opening, reply start)`` of the context ``prefix`` is in."""
+def turn_markers(prefix: str) -> tuple[str, str, Optional[str], Optional[str]]:
+    """The FORMATS entry of the context ``prefix`` is in."""
     for start, fmt in FORMATS.items():
         if prefix.startswith(start):
             return fmt
@@ -142,34 +155,31 @@ def context(model_name: str) -> str:
     for start, opening in OPENINGS:
         if ckpt.lower().startswith(start):
             return opening.format(system=SYSTEM)
-    raise RuntimeError(f"calibration knows the chat formats of Qwen3, DeepSeek V4.1 and Inkling 2, and {ckpt} is none of them "
-                       f"(a served copy of one: metalscope model link {config.short_name(model_name)} CHECKPOINT)")
+    raise RuntimeError(f"calibration knows the chat formats of Qwen3, Qwen4, DeepSeek V4.1 and Inkling 2, and {ckpt} "
+                       f"is none of them (a served copy of one: metalscope model link "
+                       f"{config.short_name(model_name)} CHECKPOINT)")
 
 
-DS_EOS = "<｜end▁of▁sentence｜>"
 # Tool calls: Qwen's, DeepSeek V4's (ds4's DSML), Inkling 2's raw one (oMLX's parser leaves it out of the text).
 INKLING_TOOL = "<|content_invoke_tool_json|>"
 TOOL_MARKS = ("<tool_call>", "<function=", "<｜DSML｜", INKLING_TOOL)
-INKLING_END = "<|end_message|>"  # Inkling 2: the end of a message
 
 RENDER = 2                       # how render_chat writes the history (2: Qwen keeps earlier thinking); in plain_key
 
 
 def render_chat(prefix: str, past: list[tuple[str, str, str]], user: str) -> str:
     """The opening, earlier turns (user, thinking, answer) as Pi sends them, then ``user`` and the reply's thinking
-    start. Every format keeps earlier thinking, as Pi's traces show (Qwen3.6, Flash Next, V4.1); Inkling 2's as its
-    template renders a message's ``reasoning_content`` (none when the turn had no thinking)."""
-    opening, reply = turn_markers(prefix)
-    if opening.startswith("<|im_start|>"):
-        body = "".join(f"{opening}{u}<|im_end|>\n<|im_start|>assistant\n<think>\n{th}\n</think>\n\n{a}<|im_end|>\n"
-                       for u, th, a in past)
-    elif opening.startswith("<|message_user|>"):
-        body = "".join(f"{opening}{u}{INKLING_END}"
+    start. Every format keeps earlier thinking, as Pi's traces show (Qwen3.6, Flash Next, V4.1) and Qwen4's renderer
+    does by default; Inkling 2's as its template renders a message's ``reasoning_content`` (none when the turn had no
+    thinking)."""
+    opening, reply, thought, end = turn_markers(prefix)
+    if thought is None:                                                                   # Inkling 2
+        body = "".join(f"{opening}{u}{reply}"
                        + (f"<|message_model|><|content_thinking|>{th}{INKLING_END}" if th else "")
                        + f"<|message_model|><|content_text|>{a}{INKLING_END}<|content_model_end_sampling|>"
                        for u, th, a in past)
     else:
-        body = "".join(f"{opening}{u}<｜Assistant｜><think>{th}</think>{a}{DS_EOS}" for u, th, a in past)
+        body = "".join(f"{opening}{u}{reply}{th}{thought}{a}{end}" for u, th, a in past)
     return f"{prefix}{body}{opening}{user}{reply}"
 
 
@@ -450,7 +460,8 @@ def grade_file(ask: Callable[[str], str], text: str, arc: str, versions: dict[st
         got = None
         for attempt in range(1, GRADE_ATTEMPTS + 1):
             try:
-                got = parse_chat_grades(asked(ask, prompt if attempt == 1 else prompt + RETRY, log), expected, label)
+                reply = asked(ask, prompt if attempt == 1 else prompt + RETRY, log)
+                got = parse_chat_grades(reply, expected, label)
             except Dropped as exc:
                 log(f"grading {arc} {label}: {exc}; left ungraded")
                 break
@@ -459,7 +470,9 @@ def grade_file(ask: Callable[[str], str], text: str, arc: str, versions: dict[st
                 continue
             if got is not None:
                 break
-            log(f"grading {arc} {label}: attempt {attempt}, no usable grades in the reply")
+            said = getattr(ask, "said", {})             # server_ask's: how the reply ended
+            log(f"grading {arc} {label}: attempt {attempt}, no usable grades in the reply (finish "
+                f"{said.get('finish')}, {said.get('tokens')} tokens): {reply[:200]!r}")
         out[label] = got
         if on_request:
             on_request()
@@ -898,9 +911,10 @@ def calibrate(name: str, model_name: str, server=None, max_tokens: int = MAX_TOK
             config.atomic_write(path, json.dumps(cal, indent=1))
             finished = True
     except Dropped as exc:
-        engine_log = (f"ds4-server's log says why: {config.home() / 'ds4' / 'ds4-server.log'}"
-                      if (server.status() or {}).get("engine") == "ds4" else
-                      f"oMLX's log says why: {omlx_admin.OMLX_LOG}")
+        engine = (server.status() or {}).get("engine")
+        engine_log = (f"oMLX's log says why: {omlx_admin.OMLX_LOG}" if engine in (None, "omlx") else
+                      f"{hosted_host(engine).server}'s log says why: "
+                      f"{hosted_host(engine).home() / (hosted_host(engine).server + '.log')}")
         raise RuntimeError(f"{exc}; out of memory? {engine_log}; run it again: "
                            f"metalscope concept calibrate {name} {config.short_name(model_name)}") from exc
     finally:

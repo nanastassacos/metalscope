@@ -1,4 +1,4 @@
-"""The ds4 engine (engines/ds4.py) against a stand-in ds4-server that answers as the patched build does: token-id
+"""The hosted engine (hosted/engine.py) on ds4 against a stand-in ds4-server that answers as the patched build does: token-id
 prompts recorded as sent, residual sums, the output at the logit ids, the reply, the tokenize route."""
 
 import json
@@ -12,8 +12,11 @@ import numpy as np
 import pytest
 
 from metalscope import engines
-from metalscope.ds4.frames import VERSION, ScopeReader
-from metalscope.engines import ds4 as ds4_engine
+from metalscope.ds4 import host as ds4_host
+from metalscope.ds4.host import HOST
+from metalscope.hosted import vocab
+from metalscope.hosted.frames import VERSION, ScopeReader
+from metalscope.hosted import engine as ds4_engine
 from tests.test_ds4 import E, HC, L, V, ScopeWriter
 
 W = HC * E
@@ -101,14 +104,14 @@ def make_engine(monkeypatch, tmp_path):
         def __len__(self):
             return V
 
-    monkeypatch.setattr(ds4_engine, "model_shape", lambda _g: dict(family="qwen4", n_layer=L, n_hc=HC, n_embd=E,
+    monkeypatch.setattr(ds4_host, "model_shape", lambda _g: dict(family="qwen4", n_layer=L, n_hc=HC, n_embd=E,
                                                                     k=2, n_expert=16))
-    monkeypatch.setattr(ds4_engine, "tokenizer_for", lambda _g: Vocab())
+    monkeypatch.setattr(vocab, "tokenizer_for", lambda _g, _cache: Vocab())
     monkeypatch.setattr(ds4_engine, "read_gguf_meta", lambda _g: {"tokenizer.ggml.eos_token_id": 0})
 
     def make(finish: str = "stop"):
         fake = FakeDs4(finish)
-        return ds4_engine.Ds4Engine("tiny-ds4", tmp_path / "m.gguf", "http://ds4", transport=httpx.MockTransport(fake)), fake
+        return ds4_engine.HostedEngine(HOST, "tiny-ds4", tmp_path / "m.gguf", "http://ds4", transport=httpx.MockTransport(fake)), fake
     return make
 
 
@@ -298,7 +301,7 @@ def test_open_finds_ds4_server_through_the_proxy(monkeypatch, make_engine):
                               request=httpx.Request("GET", url))
     monkeypatch.setattr(ds4_engine.httpx, "get", get)
     with pytest.raises(RuntimeError, match="serves other-ds4"):
-        ds4_engine.Ds4Engine.open("tiny-ds4")
+        ds4_engine.HostedEngine.open(HOST, "tiny-ds4")
     assert seen["url"] == "http://127.0.0.1:8009/scope/api/ds4"
 
 

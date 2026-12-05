@@ -79,7 +79,7 @@ export const commands = (served?: Served): Command[] => [
 		["/concept learn NAME --corpus DIR", "from texts written elsewhere: concept.json, pos/neg.txt, task.json"],
 		["/concept calibrate NAME", `find its chat dose in graded chats: ${calibrateRow(served)}`],
 	], notes: [
-		"learn asks first (oMLX: the model unloaded meanwhile; ds4: chat refused while it measures). One job at a time: /scope jobs follows it, /scope jobs cancel stops it.",
+		"learn asks first (oMLX: the model unloaded meanwhile; ds4, llama: chat refused while it measures). One job at a time: /scope jobs follows it, /scope jobs cancel stops it.",
 		"What learn and calibrate measure: /scope help concepts.",
 	] },
 	{ cmd: "jlens", what: "the model's Jacobian lens: check, switch, fit", forms: [
@@ -157,8 +157,8 @@ export const TOPICS: Topic[] = [
 	{ name: "concepts", title: "Concepts: learn, calibrate, profiles", items: [
 		["/concept learn", [`The served model writes a corpus for the concept; a GPU job measures how cleanly the direction separates it, picks the layer to steer at, how far steering moves the model's choices against a random push, both ways, and where replies break. Then it is calibrated in conversation. It stops early only when it can't be steered: no item had room to move, or no layer to steer at.`,
 			`On oMLX: ${timeSpan(jobMinutes("omlx").learn)} on its own copy, the served model unloaded; then the chat calibration (${timeSpan(jobMinutes("omlx").calibrate)}), chat working.${measuredOn("omlx")}`,
-			`On ds4: ${timeSpan(jobMinutes("ds4").learn)} for the corpus and the measuring, chat refused while it measures the served model; then the chat calibration (${timeSpan(jobMinutes("ds4").calibrate)}), chat working.${measuredOn("ds4")}`]],
-		["/concept calibrate", [`3 conversations of 6 messages behind a plain system prompt (reasoning effort low), steered at every token at doses 0.2, 0.4, 0.6, 0.8, then 0.1 either side of the best; the model grades every dose and the unsteered conversations side by side, blind. ${timeSpan(jobMinutes("omlx").calibrate)} of chat requests on oMLX, ${timeSpan(jobMinutes("ds4").calibrate)} on ds4; chat works meanwhile.`,
+			`On ds4 and llama: chat refused while it measures the served model; then the chat calibration, chat working. ds4: ${timeSpan(jobMinutes("ds4").learn)}, then ${timeSpan(jobMinutes("ds4").calibrate)}.${measuredOn("ds4")} llama: ${timeSpan(jobMinutes("llama").learn)}, then ${timeSpan(jobMinutes("llama").calibrate)}.${measuredOn("llama")}`]],
+		["/concept calibrate", [`3 conversations of 6 messages behind a plain system prompt (reasoning effort low), steered at every token at doses 0.2, 0.4, 0.6, 0.8, then 0.1 either side of the best; the model grades every dose and the unsteered conversations side by side, blind. ${timeSpan(jobMinutes("omlx").calibrate)} of chat requests on oMLX, ${timeSpan(jobMinutes("ds4").calibrate)} on ds4, ${timeSpan(jobMinutes("llama").calibrate)} on llama; chat works meanwhile.`,
 			"Good reply: style, coherence and usefulness 2 or more (of 3), on its first try, before the conversation breaks. A failed reply (tool call, no answer, too short) is asked again and never counts.",
 			"The dose with the most good replies (the lower on a tie) is /steer's default; its good replies rank /concept list."]],
 		["profile terms", ["presence: how well the direction separates concept from contrast sentences per layer (held-out d′, against 200 scrambled labellings).",
@@ -166,7 +166,7 @@ export const TOPICS: Topic[] = [
 			"generation: every task item unsteered, steered at the test dose and with a control; the dose where fluency breaks. The test dose is not /steer's default: the chat calibration sets that."]],
 	] },
 	{ name: "jobs", title: "GPU jobs", items: [
-		["one at a time", ["/jlens learn unloads the model while it runs (oMLX); /concept learn does on oMLX, and on ds4 refuses chat instead; /concept calibrate is chat requests. Each asks first. The widget above the editor shows the steps and the time left.",
+		["one at a time", ["/jlens learn unloads the model while it runs (oMLX); /concept learn does on oMLX, and on ds4 and llama refuses chat instead; /concept calibrate is chat requests. Each asks first. The widget above the editor shows the steps and the time left.",
 			`/scope jobs: the running one, or the last, then the last ten. /scope jobs cancel (or ${STOP_LABEL}) stops it; a model it unloaded is loaded again.`]],
 	] },
 ];
@@ -181,7 +181,7 @@ export function overviewHelp(served?: Served): string[] {
 		row(["/model", "pick a model marked (metalscope); Pi starts it"]),
 		row(["ctrl+\\", "the dock; again: step in; again: close"]),
 		note("Replies are traced from the start (/scope off stops it); chat a little first: doses are sized from them."),
-		note("Not set up? In a terminal: metalscope omlx install (or ds4 install), metalscope pi install, then metalscope doctor."),
+		note("Not set up? In a terminal: metalscope omlx install (or ds4 or llama install), metalscope pi install, then metalscope doctor."),
 		"## The dock, stepped in",
 		row(["←/→ · u/U", "a token · the next or previous unsure one"]),
 		row(["tab · 1-5 · ?", "the next panel · open one · what it shows"]),

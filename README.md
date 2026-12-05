@@ -4,7 +4,8 @@ metalscope lets you look inside the language models you run on your own Mac, whi
 the local model server itself and records every reply: which experts each token went to, what the model was about to
 say at each layer, how sure it was. It can also steer a reply, adding a style such as "joyful" to the model's
 inner state on every token, learned from a few dozen example texts and checked in real conversations. You watch it
-in the [Pi](https://github.com/earendil-works/pi) coding agent or from the command line.
+in the [Pi](https://github.com/earendil-works/pi) coding agent, in a terminal of its own (`metalscope top`) or from the
+command line.
 
 ## What it looks like
 
@@ -23,7 +24,7 @@ narrow column beside the chat.
 - [uv](https://docs.astral.sh/uv/) to install metalscope (`brew install uv`).
 - Python 3.11 or newer (`uv tool install` fetches one; macOS's own `python3` is older).
 - A server for the model, one of:
-  - [oMLX](https://github.com/jundot/omlx) 0.8.0, 0.8.2, 0.8.3 or 0.8.4 (the versions metalscope is tested with: on
+  - [oMLX](https://github.com/jundot/omlx) 0.8.0, 0.8.2, 0.8.3, 0.8.4 or 0.8.5 (the versions metalscope is tested with: on
     another, oMLX runs untraced; Inkling 2 needs 0.8.3 or newer). Open oMLX.app once and set an **API key** on its admin page, http://127.0.0.1:8008/admin.
     It serves MLX models, Qwen3.6 among them.
   - [ds4](https://github.com/antirez/ds4) at commit b3f5018, for Qwen3.8 Flash Next and DeepSeek V4.1 Flash from
@@ -31,8 +32,16 @@ narrow column beside the chat.
     command line tools: `xcode-select --install`).
     Disk for its models: Qwen3.8 Flash Next Q4 is 165 GiB (about 177 GB), DeepSeek V4.1 Flash Q2 341 GiB (Q4 483 GiB).
     ds4's `download_model.sh` fetches them with Hugging Face's `hf` CLI (`uv tool install huggingface_hub`).
+  - [llama.cpp](https://github.com/ggml-org/llama.cpp) at commit 59b7165 (llama-server), for Qwen3.5, Qwen3.6,
+    Qwen3.8 Flash Next and Qwen4 35B A3B GGUF files: `metalscope llama install` builds it with metalscope's patch (git
+    and cmake), then `metalscope llama FILE.gguf` serves one (a split GGUF by its first file). Flash Next needs a GGUF
+    made by llama.cpp's converter (ggml-org's IQ4_NL, 95 GiB, is the one measured), not ds4's file. What ds4 has works
+    there too: the lenses, experts, steering, `/concept learn`, the word edit and the engram inspection. Qwen4 35B A3B
+    (ggml-org's Q4_K_M, 36 GB, or Q8_0, 59 GB) reads a J-lens fitted on oMLX (`/jlens learn` there, then
+    `metalscope model link`; none ships), which gives it the word edit too.
 - [Pi](https://github.com/earendil-works/pi), optional but recommended: a live dock beside the chat and
   the `/scope`, `/steer`, `/concept` and `/jlens` commands. It needs [Node.js](https://nodejs.org) (`brew install node`).
+- For `metalscope top`, the dock in a terminal of its own: Node.js 22.19 or newer.
 
 ## Features
 
@@ -59,10 +68,14 @@ What each one shows, and roughly how. Which model each runs on: [What works on e
   thinking included. A concept is a direction learned on your model from pairs of example sentences, then tried at
   several doses in short chats the model grades itself; the best dose becomes its default. 33 concepts ship, and
   `/concept learn NAME` makes a new one.
+- **Attention.** Where each reply token read from: each attention layer's attention averaged over its heads, the
+  heaviest sources kept. Recorded on all three backends (on oMLX for the Qwen3.5 family and Flash Next; on ds4's
+  V4.1 for reply tokens only) and shown on `metalscope top`'s attention screen.
 - **Sharing.** `concept pack` writes a model's concepts to a folder to upload, like a LoRA adapter; `concept pull`
   places one on a model you serve.
 
-Everything shows live in Pi's dock; the same data is on the command line and over HTTP.
+Everything shows live in Pi's dock and in `metalscope top` (attention only there); the same data is on the command
+line and over HTTP.
 
 ## Quickstart: Qwen3.6 35B on oMLX
 
@@ -91,6 +104,9 @@ The example steers with `joyful`, a concept that ships with its texts. On our Ma
    widget above the editor shows the steps.
 5. `/steer joyful`: every reply from now on is steered at the calibrated dose. After a reply, `/steer replay` shows
    it beside the same message answered unsteered. `/steer off` stops it.
+
+**In a terminal of its own**, `metalscope top` shows the same dock full-screen and follows every client's traced
+replies (it only watches: steer from Pi or by header). `v` switches to the attention screen.
 
 **Without Pi**, the same from the command line:
 
@@ -125,36 +141,40 @@ details: metalscope concept show joyful Qwen3.6-35B-A3B-MLX-4bit
 
 On oMLX, metalscope loads into oMLX's own Python through a small hook file and records
 inside the real server, with its batching, prefix cache, speculative decoding and quantisation as they are. On ds4, a
-patch to ds4's C and Metal code takes the same readings inside each step, and a proxy in front of it saves them. One
-backend serves a model at a time: starting one's model frees the other's. `metalscope on` traces every request, the
+patch to ds4's C and Metal code takes the same readings inside each step, and a proxy in front of it saves them;
+llama.cpp's llama-server the same with a small C++ patch. One backend serves a model at a time: starting one's model
+frees the others'. `metalscope on` traces every request, the
 `X-Scope-Trace: on` header one request; traces are saved under `~/.metalscope/traces/`.
 
 ## Backends
 
 Models metalscope has been run on, per backend (`TESTED` in `models.py`; a test keeps this table the same). A model
-counts by its family: on oMLX the checkpoint's config.json `model_type` (as oMLX reads it), on ds4 its GGUF's
-architecture (ds4 serves only these). Nothing gates on this list: Pi offers every chat model oMLX reports; one outside
+counts by its family: on oMLX the checkpoint's config.json `model_type` (as oMLX reads it), on ds4 and llama.cpp its
+GGUF's architecture (they serve only these). Nothing gates on this list: Pi offers every chat model oMLX reports; one outside
 it is marked `untested` in the dock's header (`no` in `metalscope doctor`'s table, `tested: false` in
 `/scope/api/status`) and may trace, steer or edit
 less well.
 
 | backend | run on |
 |---|---|
-| oMLX | Qwen3.5 2B, Qwen3.8 27B (MTP), Qwen3.6 35B, Qwen3.8 Flash Next (MTP), Inkling 2 Mini (MTP) |
+| oMLX | Qwen3.5 2B, Qwen3.8 27B (MTP), Qwen3.6 35B, Qwen3.8 Flash Next (MTP), Qwen4 35B A3B (oMLX 0.8.5 on), Inkling 2 Mini (MTP) |
 | ds4 | Qwen3.8 Flash Next, DeepSeek V4.1 Flash |
+| llama.cpp | Qwen3.5 2B, Qwen3.6 35B (on llama.cpp 918fe46 only), Qwen3.8 Flash Next, Qwen4 35B A3B |
 
 ## Documentation
 
-- [Backends](https://github.com/nanastassacos/metalscope/blob/main/docs/backends.md): install in detail, upgrade and uninstall, who can reach it, oMLX, MTP models, ds4, checkpoints, updating the engines.
-- [Front ends](https://github.com/nanastassacos/metalscope/blob/main/docs/dock.md): the live stream, the Jacobian lens, Pi and its dock, traces and their size budget.
+- [Backends](https://github.com/nanastassacos/metalscope/blob/main/docs/backends.md): install in detail, upgrade and uninstall, who can reach it, oMLX, MTP models, ds4, llama.cpp, checkpoints, updating the engines.
+- [Front ends](https://github.com/nanastassacos/metalscope/blob/main/docs/dock.md): the live stream, the Jacobian lens, Pi and its dock, `metalscope top`, traces and their size budget.
 - [Steering and concepts](https://github.com/nanastassacos/metalscope/blob/main/docs/steering.md): Pi's `/steer` and `/concept`, the `X-Scope-Steer` header, concept profiles, sharing.
 - [Command reference](https://github.com/nanastassacos/metalscope/blob/main/docs/commands.md): the command line, Pi and the dock's keys.
 - [Measurements](https://github.com/nanastassacos/metalscope/blob/main/docs/measurements.md): Inkling 2, what tracing costs, the jobs' times, lens fits.
 - [Design and development](https://github.com/nanastassacos/metalscope/blob/main/docs/development.md): design rules, layout, development.
+- [The capture contract](https://github.com/nanastassacos/metalscope/blob/main/docs/capture-format.md): the scope object, the capture and steering files an engine's patch writes and reads, the routes and the live stream.
 
 ## Acknowledgements
 
 - [ds4](https://github.com/antirez/ds4) by antirez (MIT): metalscope's patch modifies it and carries its code.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors (MIT): the same for llama-server.
 - [oMLX](https://github.com/jundot/omlx) (Apache-2.0): the server metalscope hooks into.
 - Anthropic's Jacobian lens ("Verbalizable Representations Form a Global Workspace in Language Models", 2026, and
   [anthropics/jacobian-lens](https://github.com/anthropics/jacobian-lens)): `jlens/fit.py` reimplements its estimator.
@@ -164,7 +184,8 @@ less well.
 
 - metalscope is MIT ([LICENSE](https://github.com/nanastassacos/metalscope/blob/main/LICENSE)).
 - The ds4 patch applies to antirez's ds4, which is MIT. The patch carries ds4's code, so ds4's licence is copied
-  beside it: `src/metalscope/ds4/LICENSE.ds4`. metalscope's own changes in the patch are MIT.
+  beside it: `src/metalscope/ds4/LICENSE.ds4`. metalscope's own changes in the patch are MIT. The llama.cpp patch
+  likewise: `src/metalscope/llama/LICENSE.llama.cpp`.
 - The concept texts in `src/metalscope/data/concepts` were written by models: Claude (Fable 5.1, Opus 5.5), Qwen3.6
   35B-A3B, Qwen3.8 Flash Next and DeepSeek V4.1 Flash. Each concept's `concept.json` (and `writing.json`, when it
   has one) names its writer. They ship under metalscope's MIT licence.

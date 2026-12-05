@@ -3,7 +3,8 @@ METALSCOPE_HOME).
 
     settings.json   {"mode": "off" | "on", "steer": true | false, "trace_budget": bytes, "trace_auto": true | false
                      (retention.py), "lens_step": "small" | "medium" | "large" (how many layers the lenses read,
-                     lens_reads, tracer.lens_steps) | "off"}
+                     lens_reads, jlens.lens_steps) | "off", "attn": true | false (attention captured where the engine
+                     records it; on unless false)}
                     (settings.lock orders its writers)
     traces/         one directory per traced response
     index.jsonl     one line per saved trace (index.lock orders its writers)
@@ -15,7 +16,7 @@ Modes:
     on     every request traced: residual norms, MoE routing, final-token
            predictions, and both lenses (the logit
            lens, the J-lens beside it while one is on) at the lens size's
-           layers (tracer.lens_steps). Replies decode slower than
+           layers (jlens.lens_steps). Replies decode slower than
            untraced and a long prompt's first token comes later;
            `metalscope bench` measures the decode speed on the served model.
 """
@@ -28,7 +29,9 @@ import json
 import os
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 PI_PACKAGE = Path(__file__).resolve().parent / "frontends" / "pi"   # the Pi front end, shipped inside the package
 MODES = ("off", "on")
@@ -42,7 +45,7 @@ STEER_RESPONSE_HEADER = "x-scope-steer-accepted"
 NO_STEERING = "metalscope could not set up steering"
 # An earlier reply answered again from one token, with a steer at that token only (steer.parse_edit; the ds4 proxy).
 EDIT_HEADER = "x-scope-edit"
-# How many layers a trace reads the lenses at: one of LENS_SIZES, fewest first (tracer.lens_steps), by its index (a
+# How many layers a trace reads the lenses at: one of LENS_SIZES, fewest first (jlens.lens_steps), by its index (a
 # step: the dock's - +), each lens lens_reads layers spread over the depth; the default medium. LENS_OFF: none (a
 # trace without the lenses: probabilities, routing and steering only). Settings and traces keep the step's name
 # (lens_name).
@@ -235,8 +238,9 @@ def save_settings(**changes) -> dict:
         n = data.get("trace_budget")
         if n is not None and (not isinstance(n, int) or isinstance(n, bool) or n <= 0):
             raise ValueError("trace_budget must be a number of bytes above 0")
-        if not isinstance(data.get("trace_auto", True), bool):
-            raise ValueError("trace_auto must be true or false")
+        for key in ("trace_auto", "attn"):
+            if not isinstance(data.get(key, True), bool):
+                raise ValueError(f"{key} must be true or false")
         step = data.get("lens_step", lens_name(LENS_STEP_DEFAULT))
         if lens_index(step) is None:
             if "lens_step" in changes:
@@ -244,3 +248,57 @@ def save_settings(**changes) -> dict:
             data["lens_step"] = stored_lens(step)
         atomic_write(settings_path(), json.dumps(data, indent=1))
         return data
+
+
+# ---------------------------------------------------------------- what a traced request records (capture.py)
+
+@dataclass
+class CaptureConfig:
+    # Decoder layer indices to record residual reductions for; None = all.
+    layers: Optional[list[int]] = None
+    residual_norm: bool = True
+    # MoE router: the experts each token went to and the weights they were
+    # mixed with, by the model's own rule and k (routing.py; the adapter sets
+    # ``session.routing``).
+    router: bool = False
+    # Final logits: top-k token ids and log-probs, plus entropy.
+    logits_topk: int = 0
+    # Logit lens: read each recorded residual out through the adapter's
+    # readout (final norm + LM head); records the top-k per layer.
+    logit_lens_topk: int = 0
+    # Restrict the (expensive) lens to every Nth layer plus the last K, or to
+    # ``logit_lens_layers`` when given (``reads_lens``).
+    lens_every: int = 1
+    lens_last: int = 0
+    logit_lens_layers: Optional[list[int]] = None
+    # Jacobian lens (jlens.py): layer -> J_l [d, d]; full top-k readout at
+    # ``jlens_layers`` (default: every layer with a J).
+    jlens: Optional[dict] = None
+    jlens_topk: int = 0
+    jlens_layers: Optional[list[int]] = None
+    # A step longer than this (a prompt chunk) reads both lenses on its last
+    # ``lens_tail`` rows only, the rows before recorded empty; 0 reads every row.
+    lens_tail: int = 0
+    # Attention (hosted engines that record it, Host.max_attn; oMLX, capture.record_attention; settings ``attn``): each
+    # attention layer's heaviest ``attn`` sources at the head rows of a forward (a hosted engine's: its last).
+    attn: int = 0
+
+    def reads_lens(self, i: int, n_layers: Optional[int]) -> bool:
+        """Whether the logit lens reads layer ``i``: one of ``logit_lens_layers`` when given, else every
+        ``lens_every``-th and the last ``lens_last``."""
+        if self.logit_lens_layers is not None:
+            return i in self.logit_lens_layers
+        return i % self.lens_every == 0 or (n_layers is not None and i >= n_layers - self.lens_last)
+
+
+LENS_PROMPT_TAIL = 64
+
+
+def capture_config() -> CaptureConfig:
+    """What a traced request records."""
+    # router: each MoE layer's experts by the model's own rule and k (routing.py).
+    # The logit lens's top 10, beside the J-lens when the model has one (live.py).
+    # lens_tail: a prompt chunk reads both lenses on its last 64 rows only; every prompt row cost ~2.7 ms per lens
+    # per token (Flash Next, LM head alone).
+    # The layers the lenses read: the lens step's (jlens.lens_steps), set by the tracer.
+    return CaptureConfig(router=True, logits_topk=10, logit_lens_topk=10, lens_tail=LENS_PROMPT_TAIL, attn=25)

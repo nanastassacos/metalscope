@@ -1,4 +1,5 @@
-"""``metalscope doctor``: is every piece wired up (oMLX's hook and key, each server, the ds4 build, Pi, traces);
+"""``metalscope doctor``: is every piece wired up (oMLX's hook and key, each server, the ds4 and llama.cpp builds, Pi,
+traces);
 ``--live`` adds livecheck.py's end-to-end run on each backend serving a model."""
 
 from __future__ import annotations
@@ -7,10 +8,12 @@ import subprocess
 from pathlib import Path
 
 from . import client, config
+from .hosted import hosts
 from .omlx import admin as omlx_admin, install as omlx_install
 
-SECTIONS = ("oMLX", "ds4", "Pi", "Models", "Traces")
-ENGINES = dict(omlx="oMLX", ds4="ds4")      # a server's engine: its section
+SECTIONS = ("oMLX", *hosts(), "Pi", "Models", "Traces")
+ENGINES = dict(omlx="oMLX", **{e: e for e in hosts()})      # a server's engine: its section
+HOSTED_URLS = {h.url(): e for e, h in hosts().items()}      # a proxy's default URL: its section
 LABEL = 10                                  # the label column
 
 
@@ -27,20 +30,39 @@ def pi_listed() -> bool | None:
         return None
 
 
+def _build(engine: str, B, add) -> None:
+    """A hosted engine's build: the pin (its commit and the patch's hash) and whether the build is it. install's build
+    is current by its stamp; a hand-made one (no stamp: METALSCOPE_<ENGINE>_DIR at one's own checkout) is compared
+    by its git HEAD (B.drift) and only warned about."""
+    from .hosted.build import STAMP
+    d, pin = B.build_dir(), B.pin()
+    if not B.built(d):
+        add(engine, "info", "build", f"not built: metalscope {engine} install builds {pin}")
+    elif (d / STAMP).exists():
+        add(engine, "ok" if B.current(d) else "fail", "build",
+            f"{d} · " + (pin if B.current(d) else f"not {pin}: metalscope {engine} install --force rebuilds it"))
+    else:
+        why = B.drift(d)
+        add(engine, "warn" if why else "ok", "build", f"{d} · built by hand · " + (f"{why}, not {pin}" if why else pin))
+
+
 def cmd_doctor(args) -> None:
     """One screen answering "is everything wired up?": a section per piece, a line per check marked passed, failed,
     warning or information (config.MARKS), then their count. Exits 1 when a check fails (--live's too); warnings and
     information leave it at 0, so a script or CI can run it."""
     from . import backends, jlens, retention as R
-    from .ds4 import build as B
+    from .hosted import host
     rows: list = []                 # (section, mark, label, text); no mark: a line as it is (the models' table)
     add = lambda section, kind, label, text: rows.append((section, kind, label, text))
     ok = lambda good: "ok" if good else "fail"
     app = Path(args.app)
     version = omlx_install.omlx_version(app)
     hooked = False              # oMLX runs this metalscope's current hook
-    if version is None and (B.build_dir() / "ds4-server").exists():
-        add("oMLX", "info", "app", f"none at {app}: fine with ds4 alone (metalscope omlx install, once oMLX is installed)")
+    builds = {e: host(e).build() for e in backends.hosted()}
+    alone = [e for e, B in builds.items() if B.exe(B.build_dir()).exists()]
+    if version is None and alone:
+        add("oMLX", "info", "app", f"none at {app}: fine with {' or '.join(alone)} alone (metalscope omlx install, once "
+            "oMLX is installed)")
     else:
         add("oMLX", ok(version is not None), "app",
             f"{app} · {version or 'not found'} (tested on {', '.join(sorted(omlx_install.TESTED_OMLX))})")
@@ -63,17 +85,12 @@ def cmd_doctor(args) -> None:
                     "/admin and set one (metalscope loads and unloads models with it)")
         except (OSError, subprocess.CalledProcessError):
             add("oMLX", "fail", "hook", "could not run oMLX's bundled Python")
-    pin = f"ds4 {B.DS4_COMMIT[:7]} + {B.PATCH.name} {B.patch_id()}"
-    d = B.build_dir()
-    if not B.built(d):
-        add("ds4", "info", "build", f"not built: metalscope ds4 install builds {pin}")
-    else:
-        add("ds4", ok(B.current(d)), "build",
-            f"{d} · " + (pin if B.current(d) else f"not {pin}: metalscope ds4 install --force rebuilds it"))
+    for e, B in builds.items():
+        _build(e, B, add)
     for url in client.candidates():
         c = client.Client(url)
         s = c.status(timeout=2)
-        sec = ENGINES.get((s or {}).get("engine"), "ds4" if url == client.DS4_URL else "oMLX")
+        sec = ENGINES.get((s or {}).get("engine"), HOSTED_URLS.get(url, "oMLX"))
         if s is None and c.status_error is not None and c.status_error.status == 401:
             add(sec, "fail", "server", omlx_admin.key_refused(url))
             continue

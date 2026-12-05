@@ -25,15 +25,15 @@ from .store import Trace
 # ---------------------------------------------------------------- routing data
 
 def routing(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
-    """(ids [L, T, k], valid [T]) for a trace's MoE layers. Positions without a routing record (front padding from
-    live.assemble: id -1 / NaN weight) are marked invalid rather than dropped, so indices stay aligned with
-    trace.tokens."""
+    """(ids [L, T, k], valid [L, T]) for a trace's MoE layers. A row without a routing record at a layer (front padding
+    from live.assemble; llama.cpp's last layer on prompt rows the head did not read: id -1 / NaN weight) is marked
+    invalid there rather than dropped, so indices stay aligned with trace.tokens."""
     layers = trace.layers("router_ids")
     ids = np.stack([trace.get("router_ids", i) for i in layers]).astype(np.int32)
-    valid = (ids >= 0).all(axis=(0, 2))
-    for i in layers:
+    valid = (ids >= 0).all(-1)
+    for li, i in enumerate(layers):
         if f"router_probs/{i}" in trace.arrays:
-            valid &= np.isfinite(trace.get("router_probs", i)).all(-1)
+            valid[li] &= np.isfinite(trace.get("router_probs", i)).all(-1)
     return ids, valid
 
 
@@ -71,7 +71,7 @@ def _npz_has_router(path: Path) -> bool:
 @dataclass
 class Corpus:
     """Routed tokens pooled across traces, one row per unique context."""
-    ids: np.ndarray          # [L, N, k] expert ids
+    ids: np.ndarray          # [L, N, k] expert ids; -1 at a layer that row has no routing at
     layers: list[int]
     num_experts: int
     total_positions: int     # before deduplication
@@ -86,37 +86,42 @@ class Corpus:
 
 
 def build_corpus(traces: Iterable[Trace], dedupe: bool = True) -> Corpus:
-    """Pool routing over traces. With ``dedupe``, a position whose whole prefix
-    (tokens 0..t) was already seen is skipped: identical contexts route
-    identically, so repeats would only inflate counts."""
-    seen: set[int] = set()
+    """Pool routing over traces, a row for each position routed at some layer (-1 at the layers it was not). With
+    ``dedupe``, a position whose whole prefix (tokens 0..t) was already seen is skipped: identical contexts route
+    identically, so repeats would only inflate counts. The kept row takes the repeat's routing at the layers it had
+    none at (llama.cpp's last layer: a newer turn's prompt row holds -1 where the older turn's reply row is routed)."""
+    seen: dict[int, tuple[int, int]] = {}                   # prefix hash -> (index in ids_l, column)
     ids_l = []
     layers, n_exp, total = None, 0, 0
     for tr in (t for t in traces if has_routing(t)):
-        ids, valid = routing(tr)
+        ids, ok = routing(tr)
+        ids = np.where(ok[..., None], ids, -1)
+        valid = ok.any(0)
         if layers is None:
             layers = tr.layers("router_ids")
         elif tr.layers("router_ids") != layers:
             raise ValueError("traces have different MoE layers; pool one model at a time")
+        if ids_l and ids.shape[2] != ids_l[0].shape[2]:
+            raise ValueError("traces of different models (each records its model's own k experts a token)")
         n_exp = max(n_exp, int(tr.meta.get("num_experts") or 0), int(ids.max()) + 1)
         T = ids.shape[1]
         toks = tr.tokens[-T:]                               # records are right-aligned to tokens
         keep, h = [], 0
         for t in range(T):
             h = hash((h, int(toks[t])))
-            if not valid[t] or (dedupe and h in seen):
+            if not valid[t]:
                 continue
-            seen.add(h)
+            if dedupe and h in seen:
+                i, j = seen[h]
+                ids_l[i][:, j] = np.where(ids_l[i][:, j] == -1, ids[:, t], ids_l[i][:, j])
+                continue
+            seen[h] = (len(ids_l), len(keep))
             keep.append(t)
         total += int(valid.sum())
-        if not keep:
-            continue
-        keep = np.array(keep)
-        ids_l.append(ids[:, keep])
+        if keep:
+            ids_l.append(ids[:, np.array(keep)])
     if layers is None:
         raise ValueError("no traces with routing records")
-    if len({a.shape[2] for a in ids_l}) > 1:
-        raise ValueError("traces of different models (each records its model's own k experts a token)")
     return Corpus(np.concatenate(ids_l, 1), layers, n_exp, total)
 
 
@@ -132,13 +137,16 @@ def coactivation_embedding(ids: np.ndarray, num_experts: int, min_uses: int = 3,
     but, on sparse data, a crushed cloud with a few outliers. "tsne" refines
     the MDS layout with exact t-SNE (numpy, deterministic): local
     neighbourhoods are trustworthy, global distances are not.
-    Experts used fewer than ``min_uses`` times get NaN.
+    Experts used fewer than ``min_uses`` times get NaN; rows not routed at this layer (-1) are left out.
     Returns (xy [E, 2], share of variance in the 2 MDS components).
     """
+    ids = ids[(ids >= 0).all(1)]
     N = ids.shape[0]
     X = np.zeros((N, num_experts), np.float32)
     X[np.repeat(np.arange(N), ids.shape[1]), ids.ravel()] = 1
     used = X.sum(0) >= min_uses
+    if not used.any():                                  # no expert used often enough (a layer with few rows routed)
+        return np.full((num_experts, 2), np.nan), 0.0
     Xs = X[:, used]
     Xs = (Xs - Xs.mean(0)) / (Xs.std(0) + 1e-6)
     R = Xs.T @ Xs / N                                   # correlation, D^2 = 2 - 2R

@@ -996,6 +996,20 @@ def test_a_dropped_reply_is_asked_again_after_a_pause_and_a_refusal_is_not(monke
                                           "(last: POST /v1/completions: HTTP 500: ); left ungraded")
 
 
+def test_a_grading_reply_without_grades_is_logged_with_how_it_ended():
+    """A grader reply with no usable grades: its finish, its token count (server_ask's ``said``) and its start."""
+    from metalscope.learn import calibrate as K
+    said = []
+
+    def ask(prompt):
+        return "Let me compare the versions. " * 20
+    ask.said = dict(finish="length", tokens=4096)
+    assert K.grade_file(ask, "text", "casual", {"V1": [(1, "turn")]}, log=said.append) == {"V1": None}
+    assert len(said) == K.GRADE_ATTEMPTS
+    assert said[0] == ("grading casual V1: attempt 1, no usable grades in the reply (finish length, 4096 tokens): "
+                       + repr(("Let me compare the versions. " * 20)[:200]))
+
+
 def test_a_calibration_whose_replies_are_dropped_every_time_says_what_happened_and_what_to_do(monkeypatch):
     import http.client
 
@@ -1073,6 +1087,36 @@ def test_inkling_2_converses_in_its_channels_at_low_effort_and_its_parsed_replie
     assert K.history_turn("u", K.opened(prompt, "Sure.")) == ("u", "", "Sure.")
     assert K.opened("<|im_start|>system\nS<|im_end|>\n", "hm</think>Hi") == "hm</think>Hi"   # other formats: as is
     assert K._shown(K.opened(prompt, answer)) == "<think></think>" + answer
+
+
+def test_qwen4_converses_as_its_own_renderer_writes_it():
+    """Qwen4 (on oMLX or llama.cpp; not Flash Next, a Qwen3.8) renders in Python shipped with the checkpoint
+    (encoding_qwen4.py). The expected strings are its ``render_string`` output, pasted (thinking on, effort low): the
+    effort in a system turn of its own, first; the reply opened with <think> and no newline; earlier thinking kept
+    in a tight <think></think> block. oMLX hands a raw completion back as is: thinking, </think>, the answer."""
+    from metalscope.learn import calibrate as K
+    q4 = ("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
+          "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n")
+    assert K.context("Qwen4-35B-A3B-oQ4e") == K.context("Qwen4-35B-A3B-Q4_K_M-llama") == q4
+    assert K.context("Qwen3.8-Flash-Next-oQ4e-mtp") != q4 and K.context("Qwen3.6-35B-A3B-MLX-4bit") != q4
+    assert K.render_chat(q4, [], "Hey!") == (
+        "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nYou are a helpful "
+        "assistant.<|im_end|>\n<|im_start|>user\nHey!<|im_end|>\n<|im_start|>assistant\n<think>")
+    assert K.render_chat(q4, [("hi", "hm", "Hello!"), ("and?", "", "Yes.")], "more") == (
+        "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nYou are a helpful "
+        "assistant.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>hm</think>Hello!"
+        "<|im_end|>\n<|im_start|>user\nand?<|im_end|>\n<|im_start|>assistant\n<think></think>Yes.<|im_end|>\n"
+        "<|im_start|>user\nmore<|im_end|>\n<|im_start|>assistant\n<think>")
+    r = lambda text: dict(text=text, answer=K.answer_text(text), tool=K.is_tool(text))
+    reply = "The user is greeting me. Keep it brief.</think>Hey! Doing well, thanks for asking. What's on your mind?"
+    assert K.opened(K.render_chat(q4, [], "Hey!"), reply) == reply
+    assert K.answer_text(reply) == "Hey! Doing well, thanks for asking. What's on your mind?" and K.failed(r(reply)) is None
+    assert K.history_turn("Hey!", reply) == ("Hey!", "The user is greeting me. Keep it brief.",
+                                             "Hey! Doing well, thanks for asking. What's on your mind?")
+    # Its tool call, as its renderer writes one after the thinking.
+    call = "hm</think><tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
+    assert K.failed(r(call)) == "tool" and K.history_turn("ls", call) == ("ls", "hm", "(no answer)")
+    assert K.failed(r("still thinking")) == "thinking"
 
 
 def test_conversations_render_each_template_and_fail_as_a_user_sees_it():
@@ -1374,7 +1418,7 @@ def test_a_calibration_is_of_the_dose_units_it_was_made_in(monkeypatch):
     from metalscope import cli, steer
     from metalscope.concepts import calibration_of
     from metalscope.learn import calibrate as K
-    from .helpers import write_norms
+    from .hosted_helpers import write_norms
     server, _ = _calibration_setup(monkeypatch, lambda dose, turn: 2 if dose >= 0.2 else 0)
     write_norms("m", [5])
     norms = models.norms_path("m")
@@ -2036,22 +2080,38 @@ def test_each_served_copy_has_its_own_calibration_and_a_rewrite_voids_it():
     assert calibration_of("Flash-oQ4e", "toy") is None
 
 
-# ---------------------------------------------------------------- learn on ds4 (Ds4Window)
+# ---------------------------------------------------------------- learn on ds4 (ServedWindow)
 
 PROXY = "http://127.0.0.1:8009"
 
 
-def _ds4_setup(monkeypatch, proxy_name="m"):
-    """A learn job's surroundings on ds4: the proxy answers /scope/api/ds4 as serving ``proxy_name`` (a list: one
-    per ask, the last from then on); the corpus writer, the result and the calibration are faked; oMLX's admin must
-    never be asked. Returns what went where."""
+def test_a_job_on_an_engine_its_phases_were_never_timed_on_shows_no_time_left():
+    """llama's learn job (Host.timed_jobs False): progress, but no ETA in its state (the widget) or on the GPU lock
+    (the 409 text): SERVED_WEIGHTS were measured on ds4."""
+    from metalscope.hosted import host
+
+    class Probe(J.GpuJob):
+        KIND, SERVED_STEPS, SERVED_WEIGHTS = "learn", J.LearnJob.SERVED_STEPS, J.LearnJob.SERVED_WEIGHTS
+    for engine, timed in (("ds4", True), ("llama", False)):
+        job = Probe(f"probe-{engine}", "m", Win.ServedWindow(host(engine)))
+        job.state["started"] -= 600
+        job.phase("fluency ladder", 1, 2)
+        assert job.state["progress"] > J.Job.ETA_FROM and (job.state["eta"] is not None) == timed, engine
+        job.live.release()
+
+
+def _ds4_setup(monkeypatch, proxy_name="m", route="/scope/api/ds4"):
+    """A learn job's surroundings on ds4 (or the hosted engine whose info ``route`` it is): the proxy answers
+    ``route`` as serving ``proxy_name`` (a list: one per ask, the last from then on); the corpus writer, the result
+    and the calibration are faked; oMLX's admin must never be asked. Returns what went where."""
     from metalscope import client
     from metalscope.learn import calibrate as K, job as J
     asked, names = [], list(proxy_name) if isinstance(proxy_name, list) else [proxy_name]
 
     def get(self, path, timeout=60):
+        if path != route:                     # another engine's info route: not this proxy's (404)
+            raise client.ServerError(f"404 {path}", 404)
         asked.append((self.url, path))
-        assert path == "/scope/api/ds4", path
         return dict(name=names.pop(0) if len(names) > 1 else names[0], gguf="/m.gguf", upstream="http://127.0.0.1:8010")
     monkeypatch.setattr(client.Client, "get", get)
 
@@ -2148,8 +2208,26 @@ def test_a_learn_job_on_ds4_holds_the_lock_and_measures_the_served_model(monkeyp
     assert st["corpus"]["source"] == "write"
     assert st["result"]["steer"] is None                          # the faked profile path holds no profile
     # Its stages are the ds4 weights' (the child's own included), and they add up.
-    assert {json.loads(l[2:])["stage"] for l in CHILD_LINES if '"stage"' in l} - {"done"} <= set(J.LearnJob.DS4_WEIGHTS)
-    assert sum(J.LearnJob.DS4_WEIGHTS.values()) == pytest.approx(1.0)
+    assert {json.loads(l[2:])["stage"] for l in CHILD_LINES if '"stage"' in l} - {"done"} <= set(J.LearnJob.SERVED_WEIGHTS)
+    assert sum(J.LearnJob.SERVED_WEIGHTS.values()) == pytest.approx(1.0)
+
+
+def test_a_learn_job_on_llama_runs_as_on_ds4_its_steps_naming_llama(monkeypatch):
+    """The same served window on llama.cpp: its proxy's info route asked, the child on --engine llama, the hold step
+    named for it."""
+    import sys
+    asked, killed = _ds4_setup(monkeypatch, route="/scope/api/llama")
+    seen = _ds4_child(monkeypatch, CHILD_LINES)
+    url = "http://127.0.0.1:8011"
+    st = learn_job("toasty", "Toasty things.", None, "m", engine="llama", url=url, job="toasty-llama").run()
+    assert st["outcome"] == "done", st["error"]
+    assert st["window"] == "llama" and seen["holder"].what == "learning toasty" and not killed
+    assert seen["cmd"] == [sys.executable, "-m", "metalscope.learn.gpu", "m", "--engine", "llama", "--url", url,
+                           "toasty", "--seed", "0"]
+    steps = {s["key"]: s for s in st["steps"]}
+    assert steps["hold"]["label"] == "hold llama" and steps["release"]["label"] == "release"
+    assert steps["hold"]["summary"] == "llama keeps serving m · chat refused while it is measured"
+    assert asked == [(url, "/scope/api/llama"), (url, "writer", "m"), (url, "/scope/api/llama"), (url, "calibrate")]
 
 
 def test_a_learn_job_on_ds4_that_fails_releases_the_lock_and_reloads_nothing(monkeypatch):
@@ -2311,6 +2389,9 @@ def test_the_engine_is_picked_by_what_the_ds4_proxy_serves(monkeypatch):
     from metalscope.learn import command as Cmd, plan as P
     _ds4_setup(monkeypatch)
     assert P.pick_engine("m") == "ds4" and P.pick_engine("other") == "mlx"
+    _ds4_setup(monkeypatch, route="/scope/api/llama")                 # llama's proxy serves it
+    assert P.pick_engine("m") == "llama" and P.pick_engine("other") == "mlx"
+    _ds4_setup(monkeypatch)
 
     def down(self, path, timeout=60):
         raise client.ServerError("no metalscope server")
@@ -2828,7 +2909,7 @@ def test_a_failed_learn_removes_only_what_its_gpu_run_wrote(monkeypatch):
     def switched(self, job):
         vec.write_text("theirs")
         raise RuntimeError(f"the ds4 proxy at {PROXY} serves other, not m")
-    monkeypatch.setattr(Win.Ds4Window, "check", switched)
+    monkeypatch.setattr(Win.ServedWindow, "check", switched)
     st = learn_job("humorous", None, None, "m", engine="ds4", url=PROXY, job="humorous-switched").run()
     assert st["outcome"] == "failed" and "serves other" in st["error"]
     assert cal.exists() and vec.read_text() == "theirs"
@@ -2836,7 +2917,7 @@ def test_a_failed_learn_removes_only_what_its_gpu_run_wrote(monkeypatch):
 
 def test_learning_without_traced_chats_is_refused_before_anything_is_unloaded(monkeypatch):
     from metalscope import cli, steer
-    from .helpers import write_norms
+    from .hosted_helpers import write_norms
     monkeypatch.setattr(P, "no_dose_units", NO_DOSE_UNITS)
     why = NO_DOSE_UNITS("m")
     assert why == (f"m has no traced replies yet, and a concept's doses are sized from them (about {steer.NORM_MIN_TOKENS} "

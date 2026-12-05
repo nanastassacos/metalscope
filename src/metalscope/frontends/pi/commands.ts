@@ -17,8 +17,12 @@ import { parseScopeArgs, scopeCompletions, scopeStatusText } from "./scope.ts";
 import { type SteerPart, type SteerState, type WordIds, parseSteerArgs, steerCompletions, steerFromProfile, steerFromWordOp, steerReplyText, steerState, steerStatusText, steerTag, WORD_EDIT_ONLY, wordBody } from "./steer.ts";
 import { type Ui, dockStep } from "./widget.ts";
 
-/** The selected model and its backend, whose job times the help gives. */
-const servedOf = (ctx: any): Served => ({ backend: backendOf(ctx), model: modelShort(ctx) || undefined });
+/** The selected model and its backend, whose job times the help gives; undefined for a backend without job times
+ * (the help gives every backend's then). */
+function servedOf(ctx: any): Served | undefined {
+	const backend = backendOf(ctx);
+	return backend && { backend, model: modelShort(ctx) || undefined };
+}
 
 /** One command's forms as a guide entry in the transcript (never sent to the model); the job times `ctx`'s model's. */
 function appendHelp(pi: Ext["pi"], ctx: any, cmd: Cmd, sub?: string) {

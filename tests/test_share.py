@@ -11,7 +11,8 @@ from metalscope import cli, config, models, share, steer
 from metalscope import concepts as C
 from metalscope.concepts.corpus import DATA_DIR
 
-from .helpers import fake_profile, write_norms
+from .helpers import fake_profile
+from .hosted_helpers import write_norms
 
 SHAPE = models.shape_of(3, 1, 64)           # fake_profile's: layers 0-2, width 64, one stream
 

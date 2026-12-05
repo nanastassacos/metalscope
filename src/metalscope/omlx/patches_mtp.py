@@ -45,7 +45,8 @@ def patch_mtp_next() -> None:
             for rid in rids:
                 req = sched.requests.get(rid) if MANAGER.is_traced(rid) else None
                 if req is not None:
-                    MANAGER.note_prompt(rid, len(req.prompt_token_ids or ()))
+                    ids = req.prompt_token_ids or ()
+                    MANAGER.note_prompt(rid, len(ids), prompt=ids if getattr(tracer, "records_attn", bool)() else None, tracer=tracer)
         _safe(prompts)
         # Verify windows count as decode for steer.py's positions. A window can
         # carry a prefilled prompt tail, which is then steered as decode too.
@@ -62,22 +63,82 @@ def patch_mtp_next() -> None:
 
 
 def patch_mtp_verify(cls=None) -> None:
-    """Qwen3_5BatchInvariantForward._layer (mlx-vlm), for the Qwen3.5 family (``qwen3_5``, ``qwen3_5_moe``; e.g.
-    Qwen3.8 27B, dense). Its MTP verify windows compute each decoder layer's output in ``_layer`` without calling
-    the layer, so the layer's hooks (capture, steering) never run. This runs them on what ``_layer`` returns, as the
-    layer's own call would. oMLX wraps ``_layer`` before the model loads and this wraps it at attach, so oMLX's fused
-    path is covered too. Flash Next's verify windows call their layers and do not need it."""
+    """Qwen3_5BatchInvariantForward._layer and ``_attention`` (mlx-vlm), for the Qwen3.5 family (``qwen3_5``,
+    ``qwen3_5_moe``; e.g. Qwen3.8 27B, dense). Its MTP verify windows compute each decoder layer's output in
+    ``_layer``, and its attention's in ``_attention``, without calling either module, so their hooks (capture,
+    steering; the attention capture's) never run. This runs them on what those return, as the modules' own calls
+    would. oMLX wraps ``_layer`` before the model loads and this wraps it at attach, so oMLX's fused path (which
+    calls ``_attention`` too) is covered. Flash Next's verify windows call their layers and do not need it; its
+    attention calls ``_attention`` from inside its own call, whose hooks then find nothing left to do."""
     if cls is None:
         from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward as cls
     if _patched(cls, "patch_mtp_verify"):
         return
-    orig = cls._layer
+    orig, orig_attention = cls._layer, cls._attention
 
     @functools.wraps(orig)
     def _layer(self, layer, hidden, *a, **k):
         return run_hooks(layer, (hidden, *a), k, orig(self, layer, hidden, *a, **k))
 
-    _apply("patch_mtp_verify", (cls, dict(_layer=_layer)))
+    @functools.wraps(orig_attention)
+    def _attention(self, attention, x, *a, **k):         # (x, mask, cache, position_ids, position_embeddings)
+        return run_hooks(attention, (x, *a), k, orig_attention(self, attention, x, *a, **k))
+
+    _apply("patch_mtp_verify", (cls, dict(_layer=_layer, _attention=_attention)))
+
+
+def patch_mtp_readout(qmm=None) -> None:
+    """CaptureSession._lens_reads runs with oMLX's verify routing off. A verify forward arms it for its own
+    ``nn.QuantizedLinear`` calls (qwen35_verify_qmm.set_verify_qmm_armed), and the lens reads run inside that forward
+    (the step closer hooks the model's call). Armed row-exact (Qwen4) turns a call of more than 16 rows into one call
+    per row, so a read batched over the LM head (capture.LENS_BATCH_ROWS) read the whole head once per row: 20 layers
+    read took a parked MTP step from ~11 to ~48 ms on Qwen4 35B, and oMLX then kept that as its loop tax, holding MTP
+    back after tracing stopped (experiments/reports/mtp-tracing.md)."""
+    from ..capture import CaptureSession
+    if qmm is None:
+        from omlx.patches import qwen35_verify_qmm as qmm
+    if _patched(CaptureSession, "patch_mtp_readout"):
+        return
+    orig, _ = CaptureSession._lens_reads, qmm._ROUTE_ARMED     # read now: a name oMLX dropped fails the attach
+
+    @functools.wraps(orig)
+    def _lens_reads(self, reads):
+        state = qmm._ROUTE_ARMED
+        armed = getattr(state, "value", False), getattr(state, "row_exact", False)
+        state.value = state.row_exact = False
+        try:
+            return orig(self, reads)
+        finally:
+            state.value, state.row_exact = armed
+
+    _apply("patch_mtp_readout", (CaptureSession, dict(_lens_reads=_lens_reads)))
+
+
+def patch_mtp_tax(bg=None) -> None:
+    """batch_generator._arm_std_tax_probe (oMLX's MTP patch). When MTP parks, oMLX times the standard steps that follow
+    against the parked MTP step and keeps the ratio on the model as its loop tax (10 min to fade), the margin every
+    later request's MTP must beat. A tracked request's steps carry the hooks' cost, more so in the MTP loop, which
+    does not overlap host work with the GPU, so its ratio held MTP back for the untraced requests after it (parked
+    after ~125 of 300 tokens on Qwen4 oQ4e, against none parked before). A tracked request's park measures nothing;
+    it still parks, by the tax measured without it (experiments/reports/mtp-tracing.md)."""
+    if bg is None:
+        from omlx.patches.mlx_lm_mtp import batch_generator as bg
+    if _patched(bg, "patch_mtp_tax"):
+        return
+    orig = bg._arm_std_tax_probe
+
+    def tracked(gen_batch, uid):
+        sched = getattr(_current, "scheduler", None)
+        uids = getattr(gen_batch, "uids", None) or () if uid is None else (uid,)
+        return sched is not None and any(MANAGER.is_traced(sched.uid_to_request_id.get(u)) for u in uids)
+
+    @functools.wraps(orig)
+    def _arm_std_tax_probe(gen_batch, t0_ms, uid=None, *a, **k):
+        if MANAGER.requests and _safe(tracked, gen_batch, uid):
+            return None
+        return orig(gen_batch, t0_ms, uid, *a, **k)
+
+    _apply("patch_mtp_tax", (bg, dict(_arm_std_tax_probe=_arm_std_tax_probe)))
 
 
 def patch_mtp_priming(pp=None) -> None:

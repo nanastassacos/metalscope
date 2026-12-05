@@ -3,7 +3,7 @@ in the ds4 proxy too), the ASGI middleware that reads a request's trace and stee
 ending the live streams when uvicorn shuts down.
 
 oMLX's app gets the middleware inside its own (omlx/patches.py patch_server) and its EngineCore patch reads
-``REQUEST_CTX``; the ds4 proxy wraps its app in it (ds4/proxy.py) and reads it in its relay.
+``REQUEST_CTX``; the ds4 proxy wraps its app in it (hosted/proxy.py) and reads it in its relay.
 """
 
 from __future__ import annotations

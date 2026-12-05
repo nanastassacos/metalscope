@@ -12,7 +12,8 @@ import pytest
 pytest.importorskip("omlx.patches")
 
 from metalscope import routing  # noqa: E402
-from metalscope.capture import CaptureConfig, CaptureSession  # noqa: E402
+from metalscope.capture import CaptureSession  # noqa: E402
+from metalscope.config import CaptureConfig  # noqa: E402
 from metalscope.hooks import add_hook  # noqa: E402
 from metalscope.adapters import install  # noqa: E402
 from metalscope.adapters.generic import text_model  # noqa: E402
@@ -492,3 +493,119 @@ def test_both_lenses_on_hyper_connection_streams(build, monkeypatch):
                 ok = np.isfinite(a)
                 np.testing.assert_array_equal(ok, np.isfinite(b))
                 np.testing.assert_allclose(a[ok], b[ok], rtol=0, atol=5e-2, err_msg=f"{build} {kind} L{l} T={T}")
+
+
+def _attn_steps(model, steps, make_cache):
+    """The attention records (attn_*) of each forward ``steps`` runs on one cache: [(kind, layer) -> array]."""
+    s = CaptureSession(CaptureConfig(logits_topk=5, attn=8))
+    install(s, model)
+    s.set_rows([0])
+    cache, out = make_cache(), []
+    for step in steps:
+        step(cache)
+        mx.eval(s.pending_arrays())
+        s.end_step()
+        out.append({(r.kind, r.layer): np.array(r.value) for r in s.drain() if r.kind.startswith("attn")})
+    s.close()
+    return out
+
+
+def test_qwen35_verify_window_records_the_attention_of_its_rows():
+    """Qwen3.8 27B (qwen3_5) under MTP: a verify window computes each attention in the verifier's ``_attention``
+    (oMLX's armed _layer too), never calling the module, so the hook that scores the rows never ran and no window
+    row had attention. With patch_mtp_verify every row is scored, as the plain forward over the same tokens scores it
+    (up to the verifier's own projections' rounding)."""
+    from mlx_vlm.models.qwen3_5 import language as L
+    from mlx_vlm.models.qwen3_5.config import ModelConfig, TextConfig, VisionConfig
+    from omlx.patches import qwen35_verify_qmm as Q
+    from metalscope.omlx import patches_mtp
+    Q.apply_verify_qmm_patch()
+    patches_mtp.patch_mtp_verify()
+    cfg = TextConfig(model_type="qwen3_5", hidden_size=64, intermediate_size=128, num_hidden_layers=4,
+                     num_attention_heads=4, linear_num_value_heads=2, linear_num_key_heads=2, linear_key_head_dim=16,
+                     linear_value_head_dim=16, linear_conv_kernel_dim=4, rms_norm_eps=1e-6, vocab_size=64,
+                     num_key_value_heads=2, max_position_embeddings=256, head_dim=16, full_attention_interval=2,
+                     rope_parameters={"type": "default", "mrope_section": [2, 1, 1], "rope_theta": 10000,
+                                      "partial_rotary_factor": 0.5})
+    mx.random.seed(0)
+    lm = L.LanguageModel(cfg, ModelConfig(text_config=cfg, vision_config=VisionConfig(), model_type="qwen3_5"))
+    mx.eval(lm.parameters())
+    prompt, window = mx.array([[3, 17, 5, 42, 9, 11]]), mx.array([[8, 21, 30]])
+
+    def verify(cache):
+        Q.set_verify_qmm_armed(True)
+        try:
+            lm(window, cache=cache, capture_layer_ids=[], speculative_verify=True)
+        finally:
+            Q.set_verify_qmm_armed(False)
+    verified = _attn_steps(lm, [lambda c: lm(prompt, cache=c), verify], lm.make_cache)[-1]
+    plain = _attn_steps(lm, [lambda c: lm(prompt, cache=c), lambda c: lm(window, cache=c)], lm.make_cache)[-1]
+    layers = [i for i, l in enumerate(lm.model.layers) if not l.is_linear]
+    assert layers and sorted(verified) == sorted(plain)
+    for l in layers:
+        assert (verified[("attn_src", l)][..., 0] >= 0).all(), "every window row scored"
+        np.testing.assert_array_equal(verified[("attn_src", l)][..., 0], plain[("attn_src", l)][..., 0])
+        np.testing.assert_allclose(verified[("attn_w", l)], plain[("attn_w", l)], atol=1e-2)
+
+
+def test_flash_next_row_exact_window_selects_each_rows_keys_as_its_decode_step(monkeypatch):
+    """Flash Next's MTP verify windows run row-exact (oMLX arms it for the forward): each row attends the keys QSA
+    selects for it as a decode step would (its one-row head scores against its own completed blocks, the decode
+    selection kernel), not the multi-row mask's (whose products round otherwise: a block near the cut-off can flip;
+    none does in this tiny model, so the test also checks the mask is not what the window's rows are read from). A
+    window's attention records equal the same tokens' decode steps'."""
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+    from omlx.patches import qwen35_verify_qmm as Q
+    model = tiny_flash_next()
+    ix = next(l.self_attn.indexer for l in text_model(model).layers if "self_attn" in l)
+    prompt, tokens = mx.array([[(5 * i + 2) % 64 for i in range(14)]]), [9, 33, 12]
+    assert (prompt.shape[1] + 1) // ix.compress_ratio > ix.block_topk, "past QSA's budget: sparse"
+    masks, orig = [], type(ix)._pooled_selection_mask
+    monkeypatch.setattr(type(ix), "_pooled_selection_mask",
+                        lambda self, q, *a: masks.append(q.shape[2]) or orig(self, q, *a))
+
+    def window(cache):
+        tx = start_speculative_cache(cache, len(tokens))
+        Q.set_verify_qmm_armed(True, row_exact=True)
+        try:
+            model(mx.array([tokens]), cache=cache)
+        finally:
+            Q.set_verify_qmm_armed(False)
+        tx.commit(len(tokens))
+        masks.clear()               # what the step's end builds, below
+    serial = _attn_steps(model, [lambda c: model(prompt, cache=c)] +
+                         [lambda c, t=t: model(mx.array([[t]]), cache=c) for t in tokens], model.make_cache)[1:]
+    win = _attn_steps(model, [lambda c: model(prompt, cache=c), window], model.make_cache)[-1]
+    layers = [k[1] for k in win if k[0] == "attn_src"]
+    assert layers and masks == [], "the window's rows each selected as a decode step, no multi-row mask"
+    for l in layers:
+        for r, step in enumerate(serial):
+            got, want = win[("attn_src", l)][0, r], step[("attn_src", l)][0, 0]
+            assert sorted(got[got >= 0].tolist()) == sorted(want[want >= 0].tolist()), f"layer {l} row {r}"
+            np.testing.assert_allclose(np.sort(win[("attn_w", l)][0, r]), np.sort(step[("attn_w", l)][0, 0]),
+                                       atol=1e-3, err_msg=f"layer {l} row {r}")
+
+
+@pytest.mark.parametrize("gone", ["_pooled_selection_mask", "decode_block_selection_tokens", "pooled_indexer_keys"])
+def test_flash_next_records_no_attention_when_its_qsa_lacks_a_piece_the_capture_reads(monkeypatch, caplog, gone):
+    """The QSA selection the attention capture repeats reads Flash Next's private pieces (adapters/qwen4_exp._qsa_select):
+    one an oMLX update renamed leaves the model without attention, said once at install, not a hook failure on every
+    long step (each trace partial). With them all there, its attention layers are hooked."""
+    import sys
+    from metalscope.adapters import qwen4_exp
+    model = tiny_flash_next()
+    session = CaptureSession(CaptureConfig(logits_topk=5, attn=4))
+    assert install(session, model) == "qwen4_exp" and session.attn_layers
+    session.close()
+    ix = next(l.self_attn.indexer for l in text_model(model).layers if "self_attn" in l)
+    lang = sys.modules[type(ix).__module__]
+    owner = {"_pooled_selection_mask": type(ix), "pooled_indexer_keys": lang._QSAIndexerCache,
+             "decode_block_selection_tokens": sys.modules[type(ix).__module__.rsplit(".", 1)[0] + ".qsa_fast"]}[gone]
+    monkeypatch.delattr(owner, gone)
+    assert qwen4_exp._qsa_missing(text_model(model)) == [gone]
+    session = CaptureSession(CaptureConfig(logits_topk=5, attn=4))
+    errors = []
+    session.on_error = errors.append
+    assert install(session, model) == "qwen4_exp" and session.attn_layers == [] and not errors
+    assert f"lacks {gone}" in caplog.text
+    session.close()

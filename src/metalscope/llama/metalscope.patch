@@ -1,0 +1,2802 @@
+From b14148bf3d7a0e615082fb62e90b7c46925a4cb1 Mon Sep 17 00:00:00 2001
+From: Nicolas Anastassacos <32364276+nanastassacos@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:15:28 +0700
+Subject: [PATCH] server: metalscope's scope hooks (capture, lenses, expert
+ routing, steering and Flash Next per request)
+
+A request's "scope" object (read only under METALSCOPE_SCOPE_DIR) traces it into a capture file (metalscope's
+format 6) through the layer-input API, enabled only while a request is traced, and steers it with the context's
+control vector, at once or (steer_decode_only) from the prompt's last row on. A slot keeps its prompt only for a
+request under the steering it was read under. The new file pair is tools/server/ms-scope.{h,cpp}; the server's
+upstream sites are one line each, the batch split's a three-line if.
+
+The logit lens and the J-lens are read on the head rows in a graph of their own (a scheduler on the device that holds
+the output head; the decode's graph is unchanged): a layer's residual (the J-lens: its J times it) through the model's
+final norm and head, top k. The final norm's kind is listed by architecture (MS_ARCHS); a model whose head cannot be
+repeated is traced without lenses. ms-scope.cpp includes src/llama-model.h for output_norm and output. A graph reads
+at most 64 lens rows: more layers than that are read a few graphs a row.
+
+A traced request on a MoE model records each layer's routing: llama_set_moe_routing (on with the layer inputs when the
+header's k is not 0, one reserve for both) adds two ggml_cont nodes a MoE layer in build_moe_ffn, after the fused
+top-k group (which stays whole), flagged as graph outputs; llama_get_moe_routing reads layer il's selected experts
+(likeliest first) and weights from the last ubatch's graph, so the capture reads them only when -b is at most -ub
+(else k is 0, logged once). The last layer runs its FFN on the output rows only: its other rows are written -1 / NaN.
+A layer whose rows are neither the decode's nor (the last layer) its output rows, or no layer read, stops the trace.
+
+A decode-only steer starts at the prompt's last row, the row that picks the first reply token, as ds4 steers it: the
+batch loop ends a batch before that row when the slot already has rows in it (ms_scope_split, behind ms_scope_any();
+keyed on the request's steer not yet set, the slot able to split), and the control vector is set just before the row
+is added, so it is read in a decode of its own, steered, and every row after it too. That row's batch makes no prompt
+checkpoint (the steer rule drops a decode-only prompt, so it would go unused); the prompt's checkpointed tail becomes
+3 rows + 1. A slot that cannot split its prompt (none metalscope runs) is served unsteered and its trace says so.
+
+The control vector can project directions out of the residual before it adds: llama_set_adapter_cvec_proj sets, per
+layer from 1, up to LLAMA_CVEC_PROJ_MAX (8) orthonormal directions (len checked as llama_set_adapter_cvec's), and
+llama_adapter_cvec::apply_to takes x -= sum_j (x . q_j) q_j first, every dot from the row as it came, in elementwise
+f32 ops (mul, sum_rows, repeat, mul, sub; no mul_mat, which rounds rows to f16 on Metal). Each layer's directions live
+in a fixed [n_embd, 8] tensor made beside its vector by init (the same buffers); a row count per layer says how many
+are on. With none on, apply_to builds the graph as before. The setter sets sched_need_reserve; graph_max_nodes counts
+the nodes the projections add and each layer's leaf. ms-scope reads a steering file's removals (DS4STEER version 2 as
+ds4 reads it: per layer k orthonormal directions, layers 1 up and increasing, k at most 8) and sets them with the
+vector. A file with removals only is steering. A vector or projection that cannot be set turns the control vector off
+and the request is served unsteered, its trace saying so.
+
+Qwen3.8 Flash Next (qwen4exp: hc 4 hyper-connection streams of n_embd) is traced at full width:
+llama_set_embeddings_layer_inp_full makes the host layer inputs the whole residual, n_embd_out() a row (qwen4exp gives
+every stream, a ggml_cont of the streams where it took their mean; the device buffer keeps the mean); the context
+sizes the host buffers and checks the rows by that width, output_reorder swaps a layer input's rows at it, and the
+setter reserves only when the flag changes. ms-scope writes it as family 1 (ds4's qwen4): n_hc 4 in the header, each
+stream's norm and write norm [L][T][hc], the residual sums and last row hc x n_embd wide; the routing (k 10 of 512)
+is read as on qwen35moe. Qwen4 35B A3B is the same architecture (hc 4 streams of 2048, k 8 of 256) and is
+traced the same way.
+
+qwen4exp has no final norm: its head reads the streams through a mixer (hc_head_*). MS_NORM_HC lists that: the lens
+graph repeats the mixer as qwen4exp builds it before the output (each stream RMS-normed times hc_head_norm, down,
+/ hc, SiLU, up, a sigmoid gate, the streams' mean; ms_hc_mix) and puts the logit lens's layers through the head with
+no norm. The J-lens reads every stream (J is n_embd x (hc x n_embd), a DS4JLENS file's in and out widths); its rows go
+straight into the head, as ds4's. resid_norm on a hyper-connection model is the mixer's output norm. ms_mm multiplies
+a weight as build_lora_mm does (scales, NVFP4, precision policy), for the head and the mixer alike.
+
+The control vector is llama_model_n_embd_cvec wide, the one predicate the adapter and ms-scope's streams read
+(qwen4exp: every stream, hc x n_embd), added to every stream after the layer's feed-forward (build_cvec on the
+streams flattened, only at a layer where it acts, the projection first), so a direction learned on the streams
+(DS4STEER version 2 is that wide, as ds4's) steers as on ds4. ms-scope checks a steering file's width against it.
+
+scope next_lp makes every prompt row from next_lp - 1 on an output (the batch loop asks ms_scope_out_row); ms-scope
+writes those rows' next-token log-probability and top 10 after each STEP (NXLP, NXTK, as ds4 writes them). The server
+allows one output a slot: the first next_lp request raises the outputs a ubatch may have for the context's life
+(llama_set_outputs_all; the per-sequence limit, which backend samplers size their chains by, is left as it was).
+scope lookup false leaves qwen4exp's PLE add out for the request (llama_set_ple_off) and is part of the steer rule's
+key, kept when a decode-only steer resets the key: a prompt read with the lookup is not reused without it.
+
+Its state goes with the context (ms_scope_shutdown, from server_context_impl::destroy, at exit and when the server
+sleeps): the lens scheduler, its backends and the J-lens are freed, so Metal's device finds no buffer left at exit.
+
+A traced request with "attn": A records the attention of each STEP's last head row (STEP flag 128, NR = 1):
+llama_set_attn_rows(ctx, top) (set while a running traced request asks for it on a one-sequence context, where a
+cell is a position: one reserve; 0 off; a traced request does no KV-shifting cache reuse) adds a side pass to
+build_attn_mha for the ubatch's last query row, with flash attention too: that row's scores, its query heads grouped by
+the KV head they share so each head's keys are read once (k scale, softcap), its mask row (QSA's selection on
+qwen4exp), the softmax with sinks, each head's entropy and the head mean. After the model's graph one top k for all
+layers' rows and their mean, so only top cells a layer leave the graph; llama_get_attn_rows reads them. Both steps live
+in metalscope's own src/llama-graph-ms.{h,cpp} (build_attn_row, build_attn_rows_out): llama-graph.cpp gets a one-line
+hook and llama-model.cpp one call. Skipped for a kq bias, row-indexed KV, a bias table, several streams or a sliding
+window layer. A cell of weight 0 is never a source. The side pass equals the layer's own kq_soft_max for the same row
+to 5e-8 (Qwen3.5 2B on CPU, Flash Next on Metal, dense and QSA-sparse).
+---
+ include/llama.h                 |   38 +
+ src/CMakeLists.txt              |    1 +
+ src/llama-adapter.cpp           |   48 +-
+ src/llama-adapter.h             |   16 +
+ src/llama-context.cpp           |  106 +-
+ src/llama-context.h             |   17 +
+ src/llama-cparams.h             |    4 +
+ src/llama-graph-ms.cpp          |  119 +++
+ src/llama-graph-ms.h            |   20 +
+ src/llama-graph.cpp             |   16 +
+ src/llama-graph.h               |   12 +
+ src/llama-model.cpp             |    9 +
+ src/models/qwen4exp.cpp         |   13 +-
+ tools/server/CMakeLists.txt     |    1 +
+ tools/server/ms-scope.cpp       | 1652 +++++++++++++++++++++++++++++++
+ tools/server/ms-scope.h         |  107 ++
+ tools/server/server-chat.cpp    |    2 +-
+ tools/server/server-context.cpp |   13 +-
+ tools/server/server-schema.cpp  |    4 +
+ tools/server/server-task.h      |    1 +
+ 20 files changed, 2185 insertions(+), 14 deletions(-)
+ create mode 100644 src/llama-graph-ms.cpp
+ create mode 100644 src/llama-graph-ms.h
+ create mode 100644 tools/server/ms-scope.cpp
+ create mode 100644 tools/server/ms-scope.h
+
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a82b..a68e47cc2 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -600,6 +600,7 @@ extern "C" {
+     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
++    LLAMA_API int32_t llama_model_n_embd_cvec  (const struct llama_model * model); // the control vector's width
+     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
+@@ -773,6 +774,13 @@ extern "C" {
+                          int32_t   il_start,
+                          int32_t   il_end);
+ 
++    // Project directions out of the residual where the control vector adds, before it adds, or if q is NULL, clear
++    // them: x -= sum_j (x . q_j) q_j, the q_j orthonormal. q holds len floats, LLAMA_CVEC_PROJ_MAX x n_embd a layer
++    // from layer 1, n_dir each layer's directions (0 to LLAMA_CVEC_PROJ_MAX, from layer 1).
++    #define LLAMA_CVEC_PROJ_MAX 8
++    LLAMA_API int32_t llama_set_adapter_cvec_proj(struct llama_context * ctx, const float * q, size_t len,
++                                                  const int32_t * n_dir, int32_t n_embd);
++
+     //
+     // Memory
+     //
+@@ -1208,6 +1216,36 @@ extern "C" {
+     // Row r holds the token at batch index r, layers in ascending layer id order.
+     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
+ 
++    // Host layer inputs as the whole residual, n_embd_out() a row: every hyper-connection stream (qwen4exp), not their mean
++    LLAMA_API void llama_set_embeddings_layer_inp_full(struct llama_context * ctx, bool value);
++
++    // Leave out what the model's n-gram lookup adds to the residual (qwen4exp's PLE layer); a model without one is unchanged
++    LLAMA_API void llama_set_ple_off(struct llama_context * ctx, bool value);
++
++    // Let every row of a ubatch be an output (n_outputs_max at n_batch), or go back to the context's own limit. The
++    // per-sequence limit is unchanged: a sequence with a backend sampler still takes that many outputs a ubatch
++    LLAMA_API void llama_set_outputs_all(struct llama_context * ctx, bool value);
++
++    // Keep each MoE layer's routing as graph outputs, read with llama_get_moe_routing
++    LLAMA_API void llama_set_moe_routing(struct llama_context * ctx, bool value);
++
++    // Layer il's routing in the last ubatch: its rows n (the ubatch's, or its output rows for a layer run on those),
++    // -1 without a router; sets *n_used and, given ids and weights, the experts [n][n_used] (likeliest first), weights
++    LLAMA_API int32_t llama_get_moe_routing(struct llama_context * ctx, int32_t il, int32_t * n_used, int32_t * ids,
++                                            float * weights);
++
++    // Keep the top heaviest cells of each attention layer's softmax row for the ubatch's last row, and of the layers'
++    // mean, as graph outputs (with flash attention too: a side pass of one query row; 0: off), read with
++    // llama_get_attn_rows
++    LLAMA_API void llama_set_attn_rows(struct llama_context * ctx, int32_t top);
++
++    // The attention of the last ubatch's last row, averaged over the heads, at its na attention layers (the return,
++    // -1 when none was kept; layers[na] set): src and w [na + 1][k], each layer's k heaviest cells (unordered) and,
++    // last, those of the layers' mean row; ent [na + 1], each layer's heads' mean entropy in nats and the mean row's.
++    // *k: llama_set_attn_rows's top, at most n_kv. Any pointer may be null (all null: the sizes).
++    LLAMA_API int32_t llama_get_attn_rows(struct llama_context * ctx, int32_t * layers, int32_t * src, float * w,
++                                          float * ent, int32_t * k);
++
+     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
+     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
+     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c48741..cfb013074 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -18,6 +18,7 @@ set(LLAMA_CORE_SOURCES
+     llama-cparams.cpp
+     llama-grammar.cpp
+     llama-graph.cpp
++    llama-graph-ms.cpp
+     llama-hparams.cpp
+     llama-impl.cpp
+     llama-io.cpp
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+index 824601ed6..6a3678f0f 100644
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -13,6 +13,11 @@
+ 
+ // vec
+ 
++// the control vector's width (llama_model_n_embd_cvec)
++static int64_t cvec_width(const llama_model & model) {
++    return llama_model_n_embd_cvec(&model);
++}
++
+ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
+     if (il < 0 || il < layer_start || il > layer_end || (size_t) il >= tensors.size()) {
+         return nullptr;
+@@ -22,6 +27,14 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
+ }
+ 
+ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
++    // the projection first, in f32: cur -= sum_j (x . q_j) q_j, every dot from the row as it came (x)
++    ggml_tensor * x = cur;
++    for (int32_t j = 0; il > 0 && (size_t) il < n_proj.size() && j < n_proj[il]; j++) {
++        ggml_tensor * q = ggml_view_1d(ctx, proj[il], proj[il]->ne[0], j*proj[il]->nb[1]);
++        ggml_tensor * d = ggml_sum_rows(ctx, ggml_mul(ctx, x, q));
++        cur = ggml_sub(ctx, cur, ggml_mul(ctx, ggml_repeat(ctx, q, x), d));
++    }
++
+     ggml_tensor * layer_dir = tensor_for(il);
+     if (layer_dir != nullptr) {
+         cur = ggml_add(ctx, cur, layer_dir);
+@@ -43,7 +56,7 @@ bool llama_adapter_cvec::init(const llama_model & model) {
+         auto it = ctx_map.find(buft);
+         if (it == ctx_map.end()) {
+             ggml_init_params params = {
+-                /*.mem_size   =*/ hparams.n_layer()*ggml_tensor_overhead(),
++                /*.mem_size   =*/ 2*hparams.n_layer()*ggml_tensor_overhead(),
+                 /*.mem_buffer =*/ NULL,
+                 /*.no_alloc   =*/ true,
+             };
+@@ -65,6 +78,7 @@ bool llama_adapter_cvec::init(const llama_model & model) {
+     // make tensors
+     tensors.reserve(hparams.n_layer());
+     tensors.push_back(nullptr); // there's never a tensor for layer 0
++    proj.push_back(nullptr);
+     for (size_t il = 1; il < hparams.n_layer(); il++) {
+         ggml_backend_buffer_type_t buft = model.select_buft(il);
+         ggml_context * ctx = ctx_for_buft(buft);
+@@ -72,8 +86,9 @@ bool llama_adapter_cvec::init(const llama_model & model) {
+             LLAMA_LOG_ERROR("%s: failed to allocate context for control vector\n", __func__);
+             return false;
+         }
+-        ggml_tensor * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
++        ggml_tensor * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, cvec_width(model));
+         tensors.push_back(tensor);
++        proj.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cvec_width(model), LLAMA_CVEC_PROJ_MAX));
+     }
+ 
+     // allocate tensors / buffers and zero
+@@ -109,7 +124,7 @@ bool llama_adapter_cvec::apply(
+         return true;
+     }
+ 
+-    if (n_embd != (int) hparams.n_embd) {
++    if (n_embd != (int) cvec_width(model)) {
+         LLAMA_LOG_ERROR("%s: control vector n_embd does not match model\n", __func__);
+         return false;
+     }
+@@ -135,6 +150,33 @@ bool llama_adapter_cvec::apply(
+     return true;
+ }
+ 
++bool llama_adapter_cvec::apply_proj(
++        const llama_model & model, const float * q, size_t len, const int32_t * n_dir, int32_t n_embd) {
++    const auto & hparams = model.hparams;
++
++    n_proj.assign(hparams.n_layer(), 0);
++    if (q == nullptr) {
++        return true;
++    }
++    if (n_embd != (int) cvec_width(model) || len < (hparams.n_layer() - 1)*LLAMA_CVEC_PROJ_MAX*n_embd ||
++        (tensors.empty() && !init(model))) {
++        LLAMA_LOG_ERROR("%s: control vector projection not set\n", __func__);
++        return false;
++    }
++    for (size_t il = 1; il < hparams.n_layer(); il++) {
++        const int32_t n = n_dir[il - 1];
++        if (n < 0 || n > LLAMA_CVEC_PROJ_MAX) {
++            LLAMA_LOG_ERROR("%s: %d directions at layer %zu\n", __func__, n, il);
++            n_proj.assign(hparams.n_layer(), 0);
++            return false;
++        }
++        ggml_backend_tensor_set(proj[il], q + (il - 1)*LLAMA_CVEC_PROJ_MAX*n_embd, 0, n*n_embd*sizeof(float));
++        n_proj[il] = n;
++    }
++
++    return true;
++}
++
+ // lora
+ 
+ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
+diff --git a/src/llama-adapter.h b/src/llama-adapter.h
+index f0b1e50f8..0701ae283 100644
+--- a/src/llama-adapter.h
++++ b/src/llama-adapter.h
+@@ -4,6 +4,7 @@
+ 
+ #include "ggml-cpp.h"
+ 
++#include <numeric>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -19,6 +20,11 @@ struct llama_adapter_cvec {
+ 
+     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
+ 
++    // apply_to changes layer il's output: a vector or a projection there
++    bool acts_at(int il) const {
++        return tensor_for(il) != nullptr || (il > 0 && (size_t) il < n_proj.size() && n_proj[il] > 0);
++    }
++
+     bool apply(
+             const llama_model & model,
+             const float * data,
+@@ -27,6 +33,14 @@ struct llama_adapter_cvec {
+             int32_t il_start,
+             int32_t il_end);
+ 
++    bool apply_proj(const llama_model & model, const float * q, size_t len, const int32_t * n_dir, int32_t n_embd);
++
++    // the graph nodes the projections add: view, mul, sum_rows, repeat, mul, sub a direction, and a layer's leaf
++    uint32_t n_nodes() const {
++        return std::accumulate(n_proj.begin(), n_proj.end(), 0u,
++                               [](uint32_t n, int32_t k) { return n + 6*k + (k > 0); });
++    }
++
+ private:
+     bool init(const llama_model & model);
+ 
+@@ -37,6 +51,8 @@ private:
+     std::vector<ggml_backend_buffer_ptr> bufs;
+ 
+     std::vector<ggml_tensor *> tensors; // per layer
++    std::vector<ggml_tensor *> proj;    // per layer, [n_embd, LLAMA_CVEC_PROJ_MAX]
++    std::vector<int32_t>       n_proj;  // per layer, the directions projected out (0: none)
+ };
+ 
+ using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed38..0c73f81b9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -213,6 +213,8 @@ llama_context::llama_context(
+     // +1: id n_layer() taps the output of the last layer ("input" of the head)
+     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+     cparams.embeddings_layer_inp_dev = false;
++    cparams.embeddings_layer_inp_full = false;
++    cparams.ple_off = false;
+     cparams.embeddings_nextn_dev     = false;
+     cparams.ctx_state_src            = nullptr;
+     embd_layer_inp.resize(hparams.n_layer() + 1);
+@@ -323,6 +325,7 @@ llama_context::llama_context(
+     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
++    n_outputs_max_own = cparams.n_outputs_max;
+ 
+     // Initialize backend samplers here so they are part of the sampling graph
+     // before the reserve passes run later in this function. This avoids a later
+@@ -1236,6 +1239,44 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
+     return embd_layer_inp[lid].data;
+ }
+ 
++int32_t llama_context::get_moe_routing(int32_t il, int32_t * n_used, int32_t * ids, float * weights) {
++    synchronize();
++    // the last ubatch's graph: its outputs are kept until the next ubatch
++    const llm_graph_result * res = gf_res_prev_active;
++    if (res == nullptr || il < 0 || 2*il + 1 >= (int32_t) res->t_moe_route.size() || !res->t_moe_route[2*il]) {
++        return -1;
++    }
++    const ggml_tensor * t_ids = res->t_moe_route[2*il];
++    const ggml_tensor * t_w   = res->t_moe_route[2*il + 1];
++    *n_used = (int32_t) t_ids->ne[0];
++    if (ids != nullptr && weights != nullptr && t_ids->ne[1] > 0) {
++        ggml_backend_tensor_get(t_ids, ids,     0, ggml_nbytes(t_ids));
++        ggml_backend_tensor_get(t_w,   weights, 0, ggml_nbytes(t_w));
++    }
++    return (int32_t) t_ids->ne[1];
++}
++
++int32_t llama_context::get_attn_rows(int32_t * layers, int32_t * src, float * w, float * ent, int32_t * k) {
++    synchronize();
++    const llm_graph_result * res = gf_res_prev_active;
++    if (res == nullptr || res->ms_attn.out[0] == nullptr) {
++        return -1;
++    }
++    if (k != nullptr) {
++        *k = (int32_t) res->ms_attn.out[0]->ne[0];
++    }
++    if (layers != nullptr) {
++        std::copy(res->ms_attn.layers.begin(), res->ms_attn.layers.end(), layers);
++    }
++    void * dst[3] = { src, w, ent };
++    for (int j = 0; j < 3; j++) {
++        if (dst[j] != nullptr) {
++            ggml_backend_tensor_get(res->ms_attn.out[j], dst[j], 0, ggml_nbytes(res->ms_attn.out[j]));
++        }
++    }
++    return (int32_t) res->ms_attn.layers.size();
++}
++
+ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
+     output_reorder();
+ 
+@@ -1819,6 +1860,11 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
++bool llama_context::set_adapter_cvec_proj(const float * q, size_t len, const int32_t * n_dir, int32_t n_embd) {
++    sched_need_reserve = true;
++    return cvec->apply_proj(model, q, len, n_dir, n_embd);
++}
++
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+@@ -2651,7 +2697,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+ 
+     const auto n_batch    = cparams.n_batch;
+     const auto n_vocab    = vocab.n_tokens();
+-    const auto n_embd     = hparams.n_embd;
++    const auto n_embd_inp = cparams.embeddings_layer_inp_full ? hparams.n_embd_out() : hparams.n_embd;
+     const auto n_embd_out = hparams.n_embd_out();
+ 
+     bool has_logits     = !cparams.embeddings || graph_has_logits;
+@@ -2680,7 +2726,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+ 
+     for (bool enabled : cparams.embeddings_layer_inp) {
+         if (enabled && !cparams.embeddings_layer_inp_dev) {
+-            embd_layer_inp_float_count += (size_t) n_embd * n_batch;
++            embd_layer_inp_float_count += (size_t) n_embd_inp * n_batch;
+         }
+     }
+ 
+@@ -2752,7 +2798,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+ 
+     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
+         if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
+-            embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
++            embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd_inp * n_batch};
+             offset += embd_layer_inp[il].size * sizeof(float);
+         } else {
+             embd_layer_inp[il] = buffer_view<float>{nullptr, 0};
+@@ -2828,7 +2874,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
+         GGML_ASSERT(nfloats % n_tokens == 0);
+ 
+         const size_t row_floats = nfloats / n_tokens;
+-        GGML_ASSERT(row_floats == model.hparams.n_embd);
++        GGML_ASSERT(row_floats == (cparams.embeddings_layer_inp_full ? model.hparams.n_embd_out() : model.hparams.n_embd));
+         const size_t dst_offset = token_offset * row_floats;
+         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
+ 
+@@ -2843,8 +2889,8 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
+ 
+ void llama_context::output_reorder() {
+     const uint64_t n_vocab     = model.vocab.n_tokens();
+-    const uint64_t n_embd      = model.hparams.n_embd;
+     const uint64_t n_embd_out  = model.hparams.n_embd_out();
++    const uint64_t n_embd_inp  = cparams.embeddings_layer_inp_full ? n_embd_out : model.hparams.n_embd;   // a layer input's row
+ 
+     for (size_t s = 0; s < output_swaps.size(); ++s) {
+         const uint64_t i0 = output_swaps[s].i0;
+@@ -2911,8 +2957,8 @@ void llama_context::output_reorder() {
+             }
+             for (auto & layer : embd_layer_inp) {
+                 if (layer.has_data()) {
+-                    for (size_t k = 0; k < n_embd; ++k) {
+-                        std::swap(layer.data[i*n_embd + k], layer.data[j*n_embd + k]);
++                    for (size_t k = 0; k < n_embd_inp; ++k) {
++                        std::swap(layer.data[i*n_embd_inp + k], layer.data[j*n_embd_inp + k]);
+                     }
+                 }
+             }
+@@ -2945,6 +2991,19 @@ uint32_t llama_context::graph_max_nodes() const {
+         res += 16u*model.hparams.n_layer_all;
+     }
+ 
++    // the control vector's projections, see llama_adapter_cvec::apply_to
++    res += cvec->n_nodes();
++
++    // the routing's two copies per MoE layer, see llm_graph_context::build_moe_ffn
++    if (cparams.moe_routing) {
++        res += 2u*model.hparams.n_layer();
++    }
++
++    // the attention row's side pass, see llm_graph_context::build_attn_row (llama-graph-ms.cpp)
++    if (cparams.attn_rows) {
++        res += 48u*model.hparams.n_layer();
++    }
++
+     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+     for (const auto & [seq_id, sampler] : sampling.samplers) {
+         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+@@ -4783,6 +4842,34 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+ 
++void llama_set_embeddings_layer_inp_full(llama_context * ctx, bool value) {
++    ctx->set_embeddings_layer_inp_full(value);
++}
++
++void llama_set_ple_off(llama_context * ctx, bool value) {
++    ctx->set_ple_off(value);
++}
++
++void llama_set_outputs_all(llama_context * ctx, bool value) {
++    ctx->set_outputs_all(value);
++}
++
++void llama_set_moe_routing(llama_context * ctx, bool value) {
++    ctx->set_moe_routing(value);
++}
++
++int32_t llama_get_moe_routing(llama_context * ctx, int32_t il, int32_t * n_used, int32_t * ids, float * weights) {
++    return ctx->get_moe_routing(il, n_used, ids, weights);
++}
++
++void llama_set_attn_rows(llama_context * ctx, int32_t top) {
++    ctx->set_attn_rows(std::max(0, top));
++}
++
++int32_t llama_get_attn_rows(llama_context * ctx, int32_t * layers, int32_t * src, float * w, float * ent, int32_t * k) {
++    return ctx->get_attn_rows(layers, src, w, ent, k);
++}
++
+ bool llama_supports_embd_row(const llama_context * ctx) {
+     return ctx->supports_embd_row();
+ }
+@@ -4908,6 +4995,11 @@ int32_t llama_set_adapter_cvec(
+     return res ? 0 : -1;
+ }
+ 
++int32_t llama_set_adapter_cvec_proj(llama_context * ctx, const float * q, size_t len, const int32_t * n_dir,
++                                    int32_t n_embd) {
++    return ctx->set_adapter_cvec_proj(q, len, n_dir, n_embd) ? 0 : -1;
++}
++
+ //
+ // memory
+ //
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe51..41bfa688d 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -94,6 +94,9 @@ struct llama_context {
+ 
+     float * get_embeddings_layer_inp(uint32_t lid);
+ 
++    int32_t get_moe_routing(int32_t il, int32_t * n_used, int32_t * ids, float * weights);
++    int32_t get_attn_rows(int32_t * layers, int32_t * src, float * w, float * ent, int32_t * k);
++
+     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+ 
+@@ -125,6 +128,16 @@ struct llama_context {
+     void set_embeddings_nextn(bool value, bool masked);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
++    void set_embeddings_layer_inp_full(bool v) { sched_need_reserve |= cparams.embeddings_layer_inp_full != v; cparams.embeddings_layer_inp_full = v; }
++    void set_ple_off(bool v) { sched_need_reserve |= cparams.ple_off != v; cparams.ple_off = v; }
++    // the outputs a ubatch may have; the per-sequence limit (backend samplers' chains) stays the context's own
++    void set_outputs_all(bool v) {
++        const uint32_t total = v ? cparams.n_batch : n_outputs_max_own;
++        sched_need_reserve |= cparams.n_outputs_max != total;
++        cparams.n_outputs_max = total;
++    }
++    void set_moe_routing(bool v) { sched_need_reserve |= cparams.moe_routing != v; cparams.moe_routing = v; }
++    void set_attn_rows(int32_t v) { sched_need_reserve |= cparams.attn_rows != v; cparams.attn_rows = v; }
+ 
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+     bool supports_embd_row() const;
+@@ -151,6 +164,8 @@ struct llama_context {
+                 int32_t   il_start,
+                 int32_t   il_end);
+ 
++    bool set_adapter_cvec_proj(const float * q, size_t len, const int32_t * n_dir, int32_t n_embd);
++
+     // process a single ubatch with a specific graph type
+     // if memory_context is provided, it will be applied first to the context's memory
+     // ret contains the status of the graph computation
+@@ -414,6 +429,8 @@ private:
+ 
+     bool sched_need_reserve = true;
+ 
++    uint32_t n_outputs_max_own = 0; // the outputs limit the context was made with (set_outputs_all)
++
+     // whether the reserve graph has a logits tensor, set in sched_reserve()
+     // true until then, because the first output_reserve() runs before any graph is reserved
+     bool graph_has_logits = true;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e1284..587be9a45 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -55,12 +55,16 @@ struct llama_cparams {
+     bool pipeline_parallel;
+     bool training;           // set by llama_opt_init()
+     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
++    bool moe_routing = false; // each MoE layer's routing as graph outputs, see llama_set_moe_routing()
++    int32_t attn_rows = 0;    // the heaviest cells kept of each attention layer's last-row softmax, see llama_set_attn_rows()
+ 
+     size_t moe_cache_size;
+     float  moe_cache_cpu_share;
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
++    bool embeddings_layer_inp_full; // host layer inputs n_embd_out() wide: every hyper-connection stream (qwen4exp)
++    bool ple_off;                   // the n-gram lookup's (PLE) add left out
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+ 
+     enum llama_context_type ctx_type;
+diff --git a/src/llama-graph-ms.cpp b/src/llama-graph-ms.cpp
+new file mode 100644
+index 000000000..6e43bad0f
+--- /dev/null
++++ b/src/llama-graph-ms.cpp
+@@ -0,0 +1,119 @@
++// metalscope: the attention of one query row, beside the layer's own (llama_set_attn_rows, llama_get_attn_rows)
++
++#include "llama-graph.h"
++
++#include "llama-cparams.h"
++#include "llama-hparams.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++// metalscope: one query row's attention beside the layer's own (flash or not): the non-flash path's scores for the
++// ubatch's last row (the head row of a decode, and of the prompt's last chunk), its mask row (QSA's selection on
++// qwen4exp), the softmax with sinks; the head mean and each head's entropy, kept for build_attn_rows_out
++void llm_graph_context::build_attn_row(
++        ggml_tensor * q,
++        ggml_tensor * k,
++        ggml_tensor * kq_mask,
++        ggml_tensor * bias,
++        ggml_tensor * kv_rows,
++        ggml_tensor * sinks,
++        ggml_tensor * k_scale,
++              float   kq_scale,
++                int   il) const {
++    // one stream, no kq bias (dense or indexed), no row-indexed KV, and a layer whose cells are positions (not a
++    // sliding window's reused slots)
++    if (il < 0 || il >= (int) hparams.n_layer() || hparams.is_swa(il) || k->ne[3] != 1 || bias || kv_rows) {
++        return;
++    }
++    const int64_t n_rows = q->ne[1];   // q: [head_dim, n_tokens, n_head, 1], k: [head_dim, n_kv, n_head_kv, 1]
++    const int64_t n_head = q->ne[2], n_head_kv = k->ne[2], g = n_head / n_head_kv;
++    // the row's query heads grouped by the KV head they share ([head_dim, g, n_head_kv]: consecutive heads share one),
++    // so the product reads each KV head's keys once, not once a query head
++    ggml_tensor * q1 = ggml_view_3d(ctx0, q, q->ne[0], g, n_head_kv, q->nb[2], q->nb[2]*g, (n_rows - 1)*q->nb[1]);
++
++    ggml_tensor * scale = k_scale;
++    if (ggml_needs_scale(k->type) && !scale) {
++        scale = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1), 1.0f);
++    }
++    ggml_tensor * kq = ggml_mul_mat_ext(ctx0, k, q1, scale, nullptr);   // [n_kv, g, n_head_kv]
++    ggml_prec_set_acc(kq, GGML_PREC_F32);
++    kq = ggml_reshape_4d(ctx0, kq, kq->ne[0], 1, n_head, 1);           // [n_kv, 1, n_head, 1], heads in order
++
++    if (hparams.attn_soft_cap) {
++        kq = ggml_scale(ctx0, kq, 1.0f / hparams.f_attn_logit_softcapping);
++        kq = ggml_tanh (ctx0, kq);
++        kq = ggml_scale(ctx0, kq, hparams.f_attn_logit_softcapping);
++    }
++
++    ggml_tensor * mask = nullptr;
++    if (kq_mask) {
++        mask = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], 1, 1, 1, kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3],
++                            (n_rows - 1)*kq_mask->nb[1]);
++    }
++    ggml_tensor * p = ggml_soft_max_ext(ctx0, kq, mask, kq_scale, hparams.f_max_alibi_bias);
++    ggml_soft_max_add_sinks(p, sinks);
++    cb(p, "ms_attn_p", il);
++
++    const int64_t n_kv = p->ne[0];
++    // each head's entropy, -sum p log p (a masked cell: 0 * log 1e-30 = 0)
++    ggml_tensor * plp = ggml_mul(ctx0, p, ggml_log(ctx0, ggml_scale_bias(ctx0, p, 1.0f, 1e-30f)));
++    ggml_tensor * ent = ggml_scale(ctx0, ggml_sum_rows(ctx0, plp), -1.0f);                     // [1, 1, n_head, 1]
++    // the heads' mean: heads along rows, then the row mean
++    ggml_tensor * ph = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, p, n_kv, n_head)));   // [n_head, n_kv]
++    ggml_tensor * row = ggml_reshape_2d(ctx0, ggml_mean(ctx0, ph), n_kv, 1);                     // [n_kv, 1]
++
++    ggml_build_forward_expand(gf, row);
++    ggml_build_forward_expand(gf, ent);
++    res->ms_attn.layers.push_back(il);
++    res->ms_attn.rows.push_back(row);
++    res->ms_attn.ents.push_back(ent);
++}
++
++// metalscope: after the model's graph, the attention rows of build_attn_row as four outputs: one top k over every
++// layer's row and their mean (a single sort for all, not one a layer), each layer's heads' mean entropy and the mean
++// row's entropy; only those leave the graph (read with llama_get_attn_rows)
++void llm_graph_context::build_attn_rows_out() const {
++    if (!cparams.attn_rows || res->ms_attn.rows.empty()) {
++        return;
++    }
++    const int64_t n_kv = res->ms_attn.rows[0]->ne[0], n_head = ggml_nelements(res->ms_attn.ents[0]);
++    std::vector<size_t> keep;   // one cache size and head count (the first layer's)
++    for (size_t i = 0; i < res->ms_attn.rows.size(); i++) {
++        if (res->ms_attn.rows[i]->ne[0] == n_kv && ggml_nelements(res->ms_attn.ents[i]) == n_head) {
++            keep.push_back(i);
++        }
++    }
++    const int64_t na = (int64_t) keep.size();
++    // each layer's row copied into its row of one [n_kv, na + 1] (the last: their mean), its entropies into one
++    // [n_head, na]: a copy a layer, not a concat that grows
++    ggml_tensor * all  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv, na + 1);
++    ggml_tensor * ents = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_head, na);
++    std::vector<int32_t> layers;
++    for (int64_t j = 0; j < na; j++) {
++        const size_t i = keep[j];
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, res->ms_attn.rows[i],
++                ggml_view_2d(ctx0, all, n_kv, 1, all->nb[1], j*all->nb[1])));
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, res->ms_attn.ents[i], n_head, 1),
++                ggml_view_2d(ctx0, ents, n_head, 1, ents->nb[1], j*ents->nb[1])));
++        layers.push_back(res->ms_attn.layers[i]);
++    }
++    ggml_tensor * rows = ggml_view_2d(ctx0, all, n_kv, na, all->nb[1], 0);                         // [n_kv, na]
++    ggml_tensor * mean = ggml_reshape_2d(ctx0, ggml_mean(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, rows))), n_kv, 1);
++    ggml_tensor * ent_all = ggml_scale(ctx0, ggml_sum_rows(ctx0,
++            ggml_mul(ctx0, mean, ggml_log(ctx0, ggml_scale_bias(ctx0, mean, 1.0f, 1e-30f)))), -1.0f);   // [1, 1]
++    ggml_build_forward_expand(gf, ggml_cpy(ctx0, mean, ggml_view_2d(ctx0, all, n_kv, 1, all->nb[1], na*all->nb[1])));
++    ggml_tensor * src = ggml_top_k(ctx0, all, (int) std::min<int64_t>(cparams.attn_rows, n_kv));    // [k, na + 1]
++    ggml_tensor * w   = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, all, 1, n_kv, na + 1), src);     // [1, k, na + 1]
++    ggml_tensor * ent = ggml_concat(ctx0, ggml_reshape_2d(ctx0, ggml_mean(ctx0, ents), na, 1),
++                                    ent_all, 0);                                                  // [na + 1, 1]
++    res->ms_attn.layers = layers;
++    res->ms_attn.out[0] = src;
++    res->ms_attn.out[1] = w;
++    res->ms_attn.out[2] = ent;
++    for (ggml_tensor * t : res->ms_attn.out) {
++        ggml_set_output(t);
++        ggml_build_forward_expand(gf, t);
++    }
++}
+diff --git a/src/llama-graph-ms.h b/src/llama-graph-ms.h
+new file mode 100644
+index 000000000..25bc21e62
+--- /dev/null
++++ b/src/llama-graph-ms.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++// metalscope: what llm_graph_context::build_attn_row and build_attn_rows_out keep in a graph's result
++// (llama-graph-ms.cpp)
++
++#include <array>
++#include <cstdint>
++#include <vector>
++
++struct ggml_tensor;
++
++struct llm_graph_attn_rows {
++    // per attention layer its head-mean row [n_kv, 1] and its heads' entropy [n_head] (build_attn_row); the outputs
++    // (build_attn_rows_out): the heaviest cells [k, na + 1] of each layer's row and of their mean, their weights
++    // [1, k, na + 1], the heads' mean entropy a layer and the mean row's [na + 1]; layers: those layers
++    std::vector<int32_t>         layers;
++    std::vector<ggml_tensor *>   rows;
++    std::vector<ggml_tensor *>   ents;
++    std::array<ggml_tensor *, 3> out = {};
++};
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a86..822cc56b2 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1636,6 +1636,8 @@ void llm_graph_result::reset() {
+     t_candidates.clear();
+     t_sampling_all.clear();
+     t_moe_ids.clear();
++    t_moe_route.assign(2*LLAMA_MAX_LAYERS, nullptr);
++    ms_attn = {};
+ 
+     params = {};
+ 
+@@ -2574,6 +2576,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     //call early so that topk-moe can be used
+     ggml_build_forward_expand(gf, weights);
+ 
++    // the routing as graph outputs: copies after the fused top-k group, which stays whole (see llama_get_moe_routing)
++    if (cparams.moe_routing && il >= 0 && il < (int) hparams.n_layer() && n_expert == hparams.n_expert) {
++        res->t_moe_route[2*il]     = ggml_cont(ctx0, selected_experts);
++        res->t_moe_route[2*il + 1] = ggml_cont(ctx0, weights);
++        ggml_set_output(res->t_moe_route[2*il]);
++        ggml_set_output(res->t_moe_route[2*il + 1]);
++        ggml_build_forward_expand(gf, res->t_moe_route[2*il]);
++        ggml_build_forward_expand(gf, res->t_moe_route[2*il + 1]);
++    }
++
+     // benchmark only: the expert GEMMs use random ids, the router above is not changed
+     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
+         // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
+@@ -3223,6 +3235,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+ 
++    if (cparams.attn_rows) {   // metalscope (llama-graph-ms.cpp)
++        build_attn_row(q, k, kq_mask, bias, kv_rows, sinks, k_scale, kq_scale, il);
++    }
++
+     ggml_tensor * cur;
+ 
+     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399cc..de607f4e7 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "llama-graph-ms.h"
+ #include "llama-arch.h"
+ #include "llama-batch.h"
+ #include "llama-hparams.h"
+@@ -1075,6 +1076,11 @@ public:
+     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
+     std::vector<ggml_tensor *> t_moe_ids;
+ 
++    // [2*il] layer il's selected experts [n_expert_used, n_tokens], [2*il + 1] their weights (cparams.moe_routing)
++    std::vector<ggml_tensor *> t_moe_route;
++
++    llm_graph_attn_rows ms_attn;   // the attention of the ubatch's last row (cparams.attn_rows), llama_get_attn_rows
++
+     std::vector<llm_graph_input_ptr> inputs;
+     std::vector<llm_graph_fused_node> fused_nodes;
+ 
+@@ -1376,6 +1382,12 @@ struct llm_graph_context {
+             ggml_tensor * k_scale = nullptr,
+             ggml_tensor * v_scale = nullptr) const;
+ 
++    // metalscope (llama-graph-ms.cpp): the ubatch's last query row's softmax, averaged over the heads, and each head's
++    // entropy (q and k as build_attn_mha permutes them); then one top k for all layers, as graph outputs
++    void build_attn_row(ggml_tensor * q, ggml_tensor * k, ggml_tensor * kq_mask, ggml_tensor * bias,
++            ggml_tensor * kv_rows, ggml_tensor * sinks, ggml_tensor * k_scale, float kq_scale, int il) const;
++    void build_attn_rows_out() const;
++
+     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+ 
+     ggml_tensor * build_attn(
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71c1..98347d307 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3653,6 +3653,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+ 
+     llm->build_layer_inp_dev();
+ 
++    llm->build_attn_rows_out();   // metalscope: nothing unless llama_set_attn_rows
++
+     llm->build_h_nextn_dev();
+ 
+     llm->res->set_outputs(params);
+@@ -3713,6 +3715,13 @@ int32_t llama_model_n_embd_out(const llama_model * model) {
+     return model->hparams.n_embd_out();
+ }
+ 
++// the residual the control vector adds to: every hyper-connection stream on qwen4exp (its build_cvec adds to the
++// layer's [hc x n_embd, T] residual, as are its full-width layer inputs), else n_embd (deepseek4 and glm5-next add
++// an n_embd vector to each stream)
++int32_t llama_model_n_embd_cvec(const llama_model * model) {
++    return model->arch == LLM_ARCH_QWEN4EXP ? model->hparams.n_embd_out() : model->hparams.n_embd;
++}
++
+ int32_t llama_model_n_layer(const llama_model * model) {
+     return model->hparams.n_layer();
+ }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12ee9..9a71d2182 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -506,12 +506,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+     for (int il = 0; il < n_layer; ++il) {
+         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+-            res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
++            // the streams' mean, or (llama_set_embeddings_layer_inp_full, host rows only) every stream [n_embd*hc, T]
++            res->t_layer_inp[il] = cparams.embeddings_layer_inp_full && !cparams.embeddings_layer_inp_dev
++                ? ggml_cont(ctx0, ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2])) : hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+         }
+ 
+-        if (hparams.is_ple(il)) {
++        if (hparams.is_ple(il) && !cparams.ple_off) {
+             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+         }
+ 
+@@ -558,6 +560,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+ 
++        // the control vector on every stream: [n_embd*hc, T], stream s at s*n_embd (llama_model_n_embd_cvec), only
++        // where it acts (the graph is unchanged elsewhere)
++        if (cvec->acts_at(il)) {
++            ggml_tensor * flat = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
++            res_hc = ggml_reshape_3d(ctx0, build_cvec(flat, il), n_embd, hc, res_hc->ne[2]);
++        }
++
+         // "l_last" is the layer output name that build_cvec and imatrix look for
+         cb(res_hc, "l_last", il);
+     }
+diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
+index 9f9393f98..a547cdca2 100644
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -29,6 +29,7 @@ add_library(${TARGET} STATIC
+     server-schema.h
+     server-slot-sched.cpp
+     server-slot-sched.h
++    ms-scope.cpp ms-scope.h
+ )
+ 
+ if (BUILD_SHARED_LIBS)
+diff --git a/tools/server/ms-scope.cpp b/tools/server/ms-scope.cpp
+new file mode 100644
+index 000000000..443570a4f
+--- /dev/null
++++ b/tools/server/ms-scope.cpp
+@@ -0,0 +1,1652 @@
++// metalscope's capture and steering for llama-server (ms-scope.h).
++//
++// The capture file, little endian: metalscope's format 6, as its ds4 backend writes it (metalscope reads it with
++// src/metalscope/hosted/frames.py):
++//   header  "DS4SCOPE", u32 version (6), family (1 qwen4, 3 qwen35, 4 qwen35moe), n_layer, n_hc (4 on a
++//           hyper-connection model, else 1), n_embd (one stream's width),
++//           n_expert_used (k; 0: routing is not read), n_expert, n_vocab, topk, n_lens, u32 lens[n_lens]
++//   records u32 tag, u32 payload bytes, payload:
++//     JLNS  u32 nj, u32 layers[nj]             the J-lens layers read (right after the header)
++//     LIDS  u32 n, i32 ids[n]                  the ids flags & 64 reads (right after the header)
++//     PRMT  u32 n, i32 prompt[n]               the request's prompt
++//     STEP  u32 pos0, u32 T, u32 flags (1 output, 2 lens, 4 resid norm, 16 J-lens, 64 output at LIDS), u32 R,
++//           i32 tokens[T], i32 experts[L][T][k], f32 weights[L][T][k], f32 stream_norm[L][T][hc],
++//           f32 write_norm[L][T][hc],
++//           then for the last R rows (the ones the head read): f32 resid_norm[R][L],
++//           i32 ids[R][n_lens][topk], f32 logp[R][n_lens][topk] (flags & 2),
++//           i32 ids[R][nj][topk], f32 logp[R][nj][topk] (flags & 16),
++//           i32 ids[R][topk], f32 logp[R][topk], f32 entropy[R], f32 logp[R][n] (flags & 64),
++//           u32 na, u32 A, u32 C, u32 NR, u32 layers[na], then for each of the last NR head rows i32 src[na][A],
++//           f32 w[na][A], f32 ent[na], i32 src_all[C], f32 w_all[C], f32 ent_all (flags & 128, scope attn A; here
++//           NR = 1, the last head row's attention: each layer's softmax averaged over its heads, its top A
++//           sources (cache cells: positions on one slot) heaviest first, the heads' mean entropy in nats; the
++//           layers' mean row's top C and entropy; -1 / 0 past n_kv)
++//     NXLP  u32 pos0, u32 n, f32 lp[n]           scope next_lp: lp[i] is log P(prompt[pos0 + i + 1]) read at prompt row
++//                                              pos0 + i (rows next_lp - 1 to the prompt's last but one), after the
++//                                              STEP that read them
++//     NXTK  u32 pos0, u32 n, u32 k, i32 ids[n][k], f32 logp[n][k]
++//                                              right after each NXLP: those rows' top k (10), likeliest first
++//     RSUM  u32 L, u32 W (hc x n_embd), u32 sink, u32 n[L], f32 sum[L][W], f32 last[L][W]
++//                                              written at the end (scope rsum): per layer the sum of its prompt
++//                                              rows from position sink on, each position once, and the prompt's last
++//                                              row (NaN where not read)
++//     END_  u32 n, i32 sampled[n], u32 len, char finish[len]
++//                                              finish: "done", "cancelled" or "context exceeded", then
++//                                              "; trace stopped: <why>" when the records stopped partway
++// One STEP per decode that holds the slot's rows (positions pos0 .. pos0 + T - 1). File layer L is the residual after
++// layer L, which llama.cpp gives as layer L + 1's input (llama_set_embeddings_layer_inp, layers 1 to n_layer - 1,
++// every row of a decode): the last layer's is not read, so its norms are NaN and its RSUM count 0. On a
++// hyper-connection model (qwen4exp) a layer input is every stream, hc x n_embd wide
++// (llama_set_embeddings_layer_inp_full), and the norms are each stream's. write_norm is the norm of what the layer
++// changed (its output less its input): NaN at layer 0 too (the embedding is not read). The head read the slot's last R
++// rows (its output rows); resid_norm is the residual's norm there as the head reads it: stream_norm on one stream, on
++// hyper-connection streams the head mixer's output norm (a graph of the lenses', run with or without lenses).
++//
++// The routing (a model with a router): each layer's experts, likeliest first, and the weights the layer mixes them
++// with, copied out of the decode's graph (llama_set_moe_routing, on with the layer inputs when k is not 0) and read
++// after it (llama_get_moe_routing: the last ubatch's, so k is 0 unless -b is at most -ub). k is the model's experts a
++// token, the same at every routed layer (else 0). The last layer runs its FFN on the output rows only: its other rows,
++// and every row of a layer without a router, are -1 / NaN (as ds4 writes a row it did not read).
++//
++// The lenses, on those R rows only: a lens layer's residual (the J-lens: that layer's J times it) through the model's
++// final norm and output head, in a small graph of our own (a scheduler on the device that holds the head; the decode's
++// graph is not changed), top k with log-probabilities. The logit lens at the last layer is the output's own top k
++// (that layer's residual is not read, and the head of it is the output). The final norm's kind comes from MS_ARCHS;
++// an architecture whose norm is not listed, or whose head this graph cannot repeat, is traced without lenses (n_lens 0
++// in the header, and the server's log says why).
++//
++// scope next_lp makes every prompt row from next_lp - 1 on an output (ms_scope_out_row, the server's batch loop; the
++// server allows one output a slot, so the first such request lets every row be one, for the context's life:
++// llama_set_outputs_all, a reserve then; the per-sequence limit, which backend samplers size their chains by, is left
++// as it was, so a backend-sampled request is unchanged); those rows are
++// NXLP/NXTK's, not head rows (a STEP's R counts the prompt's last row and the reply's only). scope lookup false
++// leaves the model's n-gram lookup out (llama_set_ple_off: qwen4exp's PLE), for the request; it is part of the steer
++// rule's key, so a prompt read with the lookup is not reused without it, nor the other way.
++
++#include "ms-scope.h"
++
++#include "log.h"
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "src/llama-model.h"   // llama.cpp's own: output_norm, output and the norm's epsilon, read by the lenses
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <climits>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include <sys/stat.h>
++#ifndef _WIN32
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++static constexpr uint32_t MS_VERSION  = 6;
++static constexpr int      MS_MAX_TOPK = 32;
++static constexpr size_t   MS_MAX_IDS  = 256;
++static constexpr size_t   MS_MAX_LENS = 64;    // layers each lens reads, at most (metalscope's llama/host.py MAX_LENS)
++// lens rows one graph reads at most (logits and softmax: 2 x 4 x vocab each)
++static constexpr int      MS_LENS_ROWS = 64;
++static constexpr uint32_t MS_OUT = 1, MS_LENS = 2, MS_RESID = 4, MS_JLENS = 16, MS_AT_IDS = 64, MS_ATTN = 128;   // STEP flags
++static constexpr int      MS_MAX_ATTN = 64;   // sources a layer the attention records, at most (scope attn)
++static constexpr uint32_t MS_ATTN_ALL = 40;         // sources of the layers' mean the attention records
++
++// The architectures traced: the header's family, and the final norm the head reads through (the lenses repeat it).
++// MS_NORM_HC: no final norm; the head reads a hyper-connection model's streams through its head mixer (qwen4exp's
++// hc_head_*), and a J-lens row straight.
++enum ms_norm { MS_NORM_NONE, MS_NORM_RMS, MS_NORM_HC };
++struct ms_arch {
++    const char * arch;
++    uint32_t     family;
++    ms_norm      norm;    // MS_NORM_NONE: traced without lenses
++};
++static const ms_arch MS_ARCHS[] = {
++    { "qwen35",    3, MS_NORM_RMS },
++    { "qwen35moe", 4, MS_NORM_RMS },
++    { "qwen4exp",  1, MS_NORM_HC },
++};
++
++//
++// files
++//
++
++#ifndef _WIN32
++// METALSCOPE_SCOPE_DIR resolved, once; "" when unset or not a directory: every scope is ignored.
++static const std::string & ms_dir() {
++    static const std::string dir = [] {
++        const char * d = getenv("METALSCOPE_SCOPE_DIR");
++        char res[PATH_MAX];
++        struct stat st;
++        if (!d || !d[0]) {
++            return std::string();
++        }
++        if (!realpath(d, res) || stat(res, &st) != 0 || !S_ISDIR(st.st_mode)) {
++            LOG_WRN("metalscope: METALSCOPE_SCOPE_DIR %s is not a directory: scope is ignored\n", d);
++            return std::string();
++        }
++        return std::string(res);
++    }();
++    return dir;
++}
++
++// path as opening it would reach it (the file when it exists, else its directory resolved and its name), when it is
++// absolute and lands strictly inside dir (compared up to a separator); "" otherwise, a dangling symlink included.
++static std::string ms_inside(const std::string & dir, const std::string & path) {
++    if (dir.empty() || path.empty() || path[0] != '/') {
++        return "";
++    }
++    char res[PATH_MAX];
++    std::string out;
++    if (realpath(path.c_str(), res)) {
++        out = res;
++    } else {
++        struct stat st;
++        if (errno != ENOENT || lstat(path.c_str(), &st) == 0) {
++            return "";
++        }
++        const size_t slash = path.rfind('/');
++        const std::string name = path.substr(slash + 1);
++        if (name.empty() || name == "." || name == "..") {
++            return "";
++        }
++        const std::string parent = slash == 0 ? "/" : path.substr(0, slash);
++        if (!realpath(parent.c_str(), res)) {
++            return "";
++        }
++        out = std::string(strcmp(res, "/") ? res : "") + "/" + name;
++    }
++    const size_t n = dir.size(), at = dir.back() == '/' ? n : n + 1;
++    if (out.compare(0, n, dir) != 0 || (at > n && (out.size() <= n || out[n] != '/')) || out.size() <= at) {
++        return "";
++    }
++    return out;
++}
++
++// The trace file, created new: nullptr when the name exists (a file, a symlink), so a request never truncates or
++// follows a file it did not create.
++static FILE * ms_create(const std::string & path) {
++    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
++    if (fd < 0) {
++        return nullptr;
++    }
++    FILE * fp = fdopen(fd, "wb");
++    if (!fp) {
++        close(fd);
++    }
++    return fp;
++}
++#else
++static const std::string & ms_dir() { static const std::string dir; return dir; }
++static std::string ms_inside(const std::string &, const std::string &) { return ""; }
++static FILE * ms_create(const std::string &) { return nullptr; }
++#endif
++
++// The steering file (DS4STEER version 2, metalscope's frames.write_steering): per layer, the vector added to the
++// residual after it (every stream: hc x n_embd wide), already scaled; then per layer its orthonormal directions [k][width] (k up to
++// LLAMA_CVEC_PROJ_MAX), projected out of the residual before the add. key: the file's bytes hashed (FNV-1a), never 0.
++struct ms_steer {
++    std::vector<std::pair<uint32_t, std::vector<float>>> vec, rem;
++    uint32_t width = 0;
++    uint64_t key   = 0;
++};
++
++static bool ms_steer_read(const std::string & path, ms_steer & s, std::string & err) {
++    FILE * f = fopen(path.c_str(), "rb");
++    if (!f) {
++        err = "cannot read the steering file " + path;
++        return false;
++    }
++    std::vector<uint8_t> b;
++    uint8_t buf[1 << 16];
++    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) {
++        b.insert(b.end(), buf, buf + n);
++    }
++    fclose(f);
++    auto u32 = [&](size_t at) { uint32_t v; memcpy(&v, b.data() + at, 4); return v; };
++    if (b.size() < 24 || memcmp(b.data(), "DS4STEER", 8) != 0 || u32(8) != 2) {
++        err = path + " is not a steering file of version 2";
++        return false;
++    }
++    const uint32_t n_vec = u32(12), width = u32(16), n_rem = u32(20);
++    // bounded first, so the lengths below cannot wrap: no model is 1M wide or has 64k layers
++    const std::string short_file = path + " is not as long as its header says";
++    if (width == 0 || width > (1u << 20) || n_vec > (1u << 16) || n_rem > (1u << 16) ||
++        b.size() < 24 + (uint64_t) n_vec * (4 + 4 * (uint64_t) width)) {
++        err = short_file;
++        return false;
++    }
++    s = ms_steer();
++    s.width = width;
++    // each list's layers increasing, from 1 (the control vector starts there)
++    auto layer_ok = [&](uint32_t layer, const std::vector<std::pair<uint32_t, std::vector<float>>> & seen) {
++        if (layer == 0) {
++            err = "layer 0 cannot be steered on llama.cpp (its control vector starts at layer 1)";
++        } else if (layer >= (1u << 16)) {
++            err = string_format("%s steers layer %u: no model has that many", path.c_str(), layer);
++        } else if (!seen.empty() && layer <= seen.back().first) {
++            err = path + " does not list its layers in increasing order";
++        }
++        return err.empty();
++    };
++    size_t at = 24;
++    for (uint32_t i = 0; i < n_vec; i++, at += 4 + 4 * (size_t) width) {
++        if (!layer_ok(u32(at), s.vec)) {
++            return false;
++        }
++        std::vector<float> v(width);
++        memcpy(v.data(), b.data() + at + 4, 4 * (size_t) width);
++        s.vec.emplace_back(u32(at), std::move(v));
++    }
++    for (uint32_t i = 0; i < n_rem; i++) {
++        const uint32_t k = at + 8 <= b.size() ? u32(at + 4) : 0;
++        if (k == 0 || k > LLAMA_CVEC_PROJ_MAX || at + 8 + 4ull * k * width > b.size()) {
++            err = k > LLAMA_CVEC_PROJ_MAX ? string_format("%s removes %u directions at a layer: at most %d",
++                                                          path.c_str(), k, LLAMA_CVEC_PROJ_MAX) : short_file;
++            return false;
++        }
++        if (!layer_ok(u32(at), s.rem)) {
++            return false;
++        }
++        std::vector<float> q((size_t) k * width);
++        memcpy(q.data(), b.data() + at + 8, 4 * q.size());
++        s.rem.emplace_back(u32(at), std::move(q));
++        at += 8 + 4 * (size_t) k * width;
++    }
++    if (at != b.size()) {
++        err = short_file;
++        return false;
++    }
++    uint64_t h = 1469598103934665603ull;
++    for (uint8_t c : b) {
++        h = (h ^ c) * 1099511628211ull;
++    }
++    s.key = h ? h : 1;
++    return true;
++}
++
++// the model's size as the first scoped request found it: a steering file is checked against it on arrival
++static std::atomic<int> g_n_layer{0}, g_n_embd{0};
++
++json ms_scope_parse(const json & scope, const llama_vocab * vocab) {
++    const std::string & dir = ms_dir();
++    if (dir.empty()) {
++        return json();
++    }
++    if (!scope.is_object()) {
++        throw std::invalid_argument("scope must be an object");
++    }
++    json out = json::object();
++    for (const char * what : { "trace", "steer", "jlens" }) {
++        if (!scope.contains(what) || scope.at(what).is_null()) {
++            continue;
++        }
++        const std::string path = scope.at(what).get<std::string>();
++        if (path.empty()) {
++            continue;
++        }
++        const std::string res = ms_inside(dir, path);
++        if (res.empty()) {
++            throw std::invalid_argument(string_format("%s file %s is not in the scope directory %s", what, path.c_str(),
++                                                      dir.c_str()));
++        }
++        out[what] = res;
++    }
++    if (out.contains("steer")) {
++        ms_steer s;
++        std::string err;
++        if (!ms_steer_read(out.at("steer").get<std::string>(), s, err)) {
++            throw std::invalid_argument(err);
++        }
++        const int n_layer = g_n_layer, n_embd = g_n_embd;
++        if (n_embd && s.width != (uint32_t) n_embd) {
++            throw std::invalid_argument(
++                string_format("the steering vectors are %u wide, the model %d", s.width, n_embd));
++        }
++        const uint32_t top = std::max(s.vec.empty() ? 0 : s.vec.back().first, s.rem.empty() ? 0 : s.rem.back().first);
++        if (n_layer && top >= (uint32_t) n_layer) {
++            throw std::invalid_argument(
++                string_format("the steering file steers layer %u, the model has %d", top, n_layer));
++        }
++    }
++    out["steer_decode_only"] = scope.value("steer_decode_only", false);
++    out["fresh"]             = scope.value("fresh", false);
++    out["topk"]              = std::clamp(scope.value("topk", 10), 1, MS_MAX_TOPK);
++    if (scope.contains("rsum") && scope.at("rsum").is_object()) {
++        out["rsum_sink"] = std::max(0, scope.at("rsum").value("sink", 0));
++    }
++    if (scope.contains("logit_ids") && !scope.at("logit_ids").is_null()) {
++        const json & ids = scope.at("logit_ids");
++        if (!ids.is_array() || ids.size() > MS_MAX_IDS) {
++            throw std::invalid_argument("logit_ids must be an array of at most 256 token ids");
++        }
++        const int n_vocab = vocab ? llama_vocab_n_tokens(vocab) : INT_MAX;
++        std::vector<int32_t> v;
++        for (const auto & id : ids) {
++            const int x = id.get<int>();
++            if (x < 0 || x >= n_vocab) {
++                throw std::invalid_argument(string_format("logit id %d is outside the vocabulary (%d)", x, n_vocab));
++            }
++            v.push_back(x);
++        }
++        out["logit_ids"] = v;
++    }
++    if (scope.contains("next_lp") && !scope.at("next_lp").is_null()) {
++        const int x = scope.at("next_lp").get<int>();
++        if (x < 1) {
++            throw std::invalid_argument("next_lp must be a prompt position from 1 on");
++        }
++        out["next_lp"] = x;
++    }
++    out["lookup"] = scope.value("lookup", true);
++    if (scope.contains("attn") && !scope.at("attn").is_null()) {
++        const int x = scope.at("attn").get<int>();
++        if (x < 0 || x > MS_MAX_ATTN) {
++            throw std::invalid_argument(string_format("attn must be 0 to %d sources a layer", MS_MAX_ATTN));
++        }
++        out["attn"] = x;
++    }
++    if (scope.contains("lens") && !scope.at("lens").is_null()) {
++        const json & ls = scope.at("lens");
++        if (!ls.is_array() || ls.size() > MS_MAX_LENS) {
++            throw std::invalid_argument(string_format("lens must be an array of at most %zu layers", MS_MAX_LENS));
++        }
++        const int n_layer = g_n_layer;
++        std::vector<int32_t> v;
++        for (const auto & l : ls) {
++            const int x = l.get<int>();
++            if (x < 0 || (n_layer && x >= n_layer) || (!v.empty() && x <= v.back())) {
++                throw std::invalid_argument("lens layers must be increasing and inside the model");
++            }
++            v.push_back(x);
++        }
++        out["lens"] = v;
++    }
++    return out;
++}
++
++//
++// the engine side: every call below runs on the server's main loop
++//
++
++struct ms_key {
++    uint64_t steer       = 0;     // the steering file's hash, 0: unsteered
++    bool     decode_only = false;
++    bool     lookup_off  = false; // read without the n-gram lookup (scope lookup false)
++};
++
++// A request's control vector: per layer from 1, the vector added [n_layer - 1][n_embd], the directions projected out
++// first [n_layer - 1][LLAMA_CVEC_PROJ_MAX][n_embd] (empty: none) and their counts
++struct ms_cv {
++    std::vector<float>   add, q;
++    std::vector<int32_t> n_q;
++};
++
++struct ms_slot {
++    FILE *      fp = nullptr;      // the capture, nullptr: steering only
++    bool        stopped = false;   // no more records (why); the end record says so
++    std::string why;
++    bool        write_failed = false;
++    uint32_t    n_prompt = 0;
++    int         topk = 10;
++    std::vector<int32_t> ids;      // LIDS
++    std::vector<uint32_t> lens;    // the logit lens's layers (the header's)
++    bool        jlens = false;     // the J-lens is read (g_head's, JLNS)
++    bool        rsum = false;
++    uint32_t    sink = 0;
++    std::vector<uint32_t> rsum_n;
++    std::vector<int64_t>  rsum_next;
++    std::vector<double>   sum;     // [L][W]
++    std::vector<float>    last;    // [L][W]
++    ms_cv       pending;           // decode-only: the control vector, set before the prompt's last row is read
++    int64_t     nx_from = -1;      // next_lp: the first prompt row whose next token's log-probability is read (-1: none)
++    std::vector<int32_t> prompt;   // with next_lp: the prompt (each row's next token)
++    uint32_t    k = 0;             // the header's experts a token (0: no routing) and experts a layer
++    uint32_t    n_expert = 0;
++    int         attn = 0;          // scope attn: sources a layer the attention records (0: none)
++};
++
++static std::map<int, ms_slot> g_slots;   // the requests under way that trace or steer, by slot
++static std::map<int, ms_key>  g_keys;    // the steering each slot's prompt was read under
++static bool g_cvec_on = false;           // a control vector is set on the context
++static bool g_inp_on  = false;           // the layer inputs are read
++static bool g_ple_off = false;           // the n-gram lookup is left out (llama_set_ple_off)
++static bool g_out_all = false;           // every row may be an output (llama_set_outputs_all; the server allows one)
++static int  g_route_k = -1;              // the header's k, worked out once a context (ms_route_k)
++static llama_context * g_ctx = nullptr;  // the context ms_scope_open last saw (one a server)
++
++// the graph keeps the attention while some traced, running slot asks for it (a reserve when that changes); one
++// sequence only: a cell is a position then (llama-server -np 1)
++static void ms_attn_sync() {
++    bool attn = false;
++    for (const auto & [id, o] : g_slots) {
++        attn |= o.fp != nullptr && !o.stopped && o.attn > 0;
++    }
++    if (g_ctx) {
++        llama_set_attn_rows(g_ctx, attn && llama_n_seq_max(g_ctx) == 1 ? MS_MAX_ATTN : 0);
++    }
++}
++
++// the layer inputs, and each MoE layer's routing with them when the header has a k (the same every request): one
++// reserve for both
++static void ms_layer_inputs(llama_context * ctx, int n_layer, bool on, bool route) {
++    llama_set_moe_routing(ctx, on && route);   // a reserve only when it changes
++    if (g_inp_on == on) {
++        return;
++    }
++    for (int il = 1; il < n_layer; il++) {
++        llama_set_embeddings_layer_inp(ctx, (uint32_t) il, on);
++    }
++    g_inp_on = on;
++}
++
++// cv: the full-length buffers, nullptr: off. false when cv was not set (the control vector and its projections are
++// then off, not left as they were).
++static bool ms_cvec(llama_context * ctx, const ms_cv * cv, int n_embd, int n_layer) {
++    if (cv) {
++        g_cvec_on = true;   // what was set before a failure is cleared below
++        if (llama_set_adapter_cvec(ctx, cv->add.data(), cv->add.size(), n_embd, 1, n_layer - 1) == 0 &&
++            llama_set_adapter_cvec_proj(ctx, cv->q.empty() ? nullptr : cv->q.data(), cv->q.size(), cv->n_q.data(),
++                                        n_embd) == 0) {
++            return true;
++        }
++        LOG_ERR("metalscope: the control vector was not set; the request is served without steering\n");
++    }
++    if (g_cvec_on) {
++        llama_set_adapter_cvec(ctx, nullptr, 0, n_embd, 1, n_layer - 1);
++        llama_set_adapter_cvec_proj(ctx, nullptr, 0, nullptr, n_embd);
++        g_cvec_on = false;
++    }
++    return cv == nullptr;
++}
++
++static void ms_put(ms_slot & s, const void * p, size_t n) {
++    if (!s.write_failed && n && fwrite(p, 1, n, s.fp) != n) {
++        LOG_ERR("metalscope: the trace write failed; nothing more is written\n");
++        s.write_failed = true;
++        s.stopped = true;
++        s.why = "trace write failed";
++        ms_attn_sync();   // a stopped trace pays no side pass (as ms_stop)
++    }
++}
++
++static void ms_u32(ms_slot & s, uint32_t v) {
++    ms_put(s, &v, 4);
++}
++
++static void ms_record(ms_slot & s, const char * tag, uint32_t bytes) {
++    ms_put(s, tag, 4);
++    ms_u32(s, bytes);
++}
++
++static void ms_flush(ms_slot & s) {
++    if (!s.write_failed && fflush(s.fp) != 0) {
++        s.write_failed = s.stopped = true;
++        s.why = "trace write failed";
++        ms_attn_sync();
++    }
++}
++
++static void ms_stop(ms_slot & s, const char * why) {
++    if (s.fp && !s.stopped) {
++        LOG_WRN("metalscope: %s; the trace stops here\n", why);
++        s.stopped = true;
++        s.why = why;
++        ms_attn_sync();   // a stopped trace pays no side pass
++    }
++}
++
++// The model's entry in MS_ARCHS, nullptr: not traced.
++static const ms_arch * ms_family(const llama_model * model) {
++    char arch[64] = {0};
++    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0) {
++        return nullptr;
++    }
++    for (const ms_arch & a : MS_ARCHS) {
++        if (!strcmp(arch, a.arch)) {
++            return &a;
++        }
++    }
++    return nullptr;
++}
++
++// The residual's streams: a hyper-connection model's whose residual is steered and read whole (qwen4exp: 4), else 1.
++// A traced row is hc x n_embd wide: the control vector's width (llama_model_n_embd_cvec), the one predicate.
++static int ms_hc(const llama_model * model) {
++    return std::max<int>(1, llama_model_n_embd_cvec(model) / llama_model_n_embd(model));
++}
++
++// The header's k: the experts a token the graph routes (hparams, --override-kv included), the same at every routed
++// layer; 0 (and the log says why, once a context) when the model routes none or the capture cannot read it.
++static uint32_t ms_route_k(llama_context * ctx, const llama_hparams & hp) {
++    if (g_route_k >= 0) {
++        return (uint32_t) g_route_k;
++    }
++    uint32_t k = 0;
++    for (uint32_t il = 0; hp.n_expert && il < hp.n_layer(); il++) {
++        const uint32_t u = hp.n_expert_used(il);
++        if (u && k && u != k) {
++            LOG_WRN("metalscope: the layers route different numbers of experts (%u, %u): traced without routing\n",
++                    k, u);
++            g_route_k = 0;
++            return 0;
++        }
++        k = u ? u : k;
++    }
++    if (k && llama_n_batch(ctx) > llama_n_ubatch(ctx)) {
++        LOG_WRN("metalscope: -b %u is above -ub %u (the routing is read from a decode's last ubatch): traced without "
++                "routing\n", llama_n_batch(ctx), llama_n_ubatch(ctx));
++        k = 0;
++    }
++    g_route_k = (int) k;
++    return k;
++}
++
++//
++// the lenses: the model's final norm and output head in a graph of their own
++//
++
++struct ms_head {
++    bool        tried = false;
++    std::string why;                         // why there are no lenses; "" once sched is made
++    std::vector<ggml_backend_t> backends;    // the head's devices, then the CPU
++    ggml_backend_sched_t        sched = nullptr;
++    ggml_backend_buffer_type_t  buft  = nullptr;   // where a J-lens is put: beside the head
++    // the J-lens, kept while its file is unchanged: J [n_embd][n_embd] f16 per layer, as one [E, E, nj] tensor
++    std::string           jl_path;
++    int64_t               jl_mtime = 0, jl_size = 0;   // ns, bytes
++    uint64_t              jl_ino   = 0;
++    std::vector<uint32_t> jl_layers;
++    ggml_context *        jl_ctx = nullptr;
++    ggml_backend_buffer_t jl_buf = nullptr;
++    ggml_tensor *         jl     = nullptr;
++};
++
++static ms_head g_head;   // one model a server
++
++// The scheduler that reads the lenses, made at the first request that asks for one; false (g_head.why) when this
++// model's head cannot be repeated here: a norm MS_ARCHS does not list, biases, a Hadamard-folded head, a head not
++// as tall as the vocabulary, no weights.
++static bool ms_head_ready(llama_context * ctx, const ms_arch * arch) {
++    ms_head & h = g_head;
++    if (h.tried) {
++        return h.why.empty();
++    }
++    h.tried = true;
++    const llama_model * model = llama_get_model(ctx);
++    const bool hc = arch && arch->norm == MS_NORM_HC;   // the head mixer in place of a final norm
++    const ggml_tensor * out = model->output, * norm = hc ? model->hc_head_norm : model->output_norm;
++    const ggml_tensor * down = hc ? model->hc_head_down : nullptr, * up = hc ? model->hc_head_up : nullptr;
++    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++    if (!arch || arch->norm == MS_NORM_NONE) {
++        h.why = string_format("no final norm listed for architecture %s", arch ? arch->arch : "?");
++    } else if (!out || !norm || (hc && (!down || !up || ms_hc(model) < 2))) {
++        h.why = hc ? "the model has no output head or head mixer" : "the model has no output head or final norm";
++    } else if (model->output_b || (!hc && model->output_norm_b)) {
++        h.why = "the output head or final norm has a bias";
++    } else if (model->hdmd.rot.count(out) || (hc && (model->hdmd.rot.count(down) || model->hdmd.rot.count(up)))) {
++        h.why = "the output head or its mixer is Hadamard-folded";
++    } else if (out->ne[1] != n_vocab) {
++        h.why = string_format("the output head has %lld rows, the vocabulary %d tokens", (long long) out->ne[1],
++                              n_vocab);
++    }
++    // the devices whose buffers hold the head: the scheduler runs each op where its weight is, so it must have them
++    std::vector<ggml_backend_dev_t> devs;
++    for (const ggml_tensor * t : { out, norm, down, up }) {
++        if (!h.why.empty()) {
++            break;
++        }
++        if (!t) {
++            continue;
++        }
++        const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
++        ggml_backend_dev_t dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
++        if (!buf) {
++            h.why = "the output head's weights are not loaded";
++        } else if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
++                   std::find(devs.begin(), devs.end(), dev) == devs.end()) {
++            devs.push_back(dev);
++        }
++    }
++    if (h.why.empty()) {
++        for (ggml_backend_dev_t dev : devs) {
++            if (ggml_backend_t b = ggml_backend_dev_init(dev, nullptr)) {
++                h.backends.push_back(b);
++            } else {
++                h.why = string_format("the %s backend could not be started", ggml_backend_dev_name(dev));
++            }
++        }
++        ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++        if (!cpu) {
++            h.why = "the CPU backend could not be started";
++        } else {
++            // the server's threads (-t), not the CPU backend's default
++            ggml_backend_dev_t dev = ggml_backend_get_device(cpu);
++            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++            void * proc = reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads") : nullptr;
++            auto set_threads = (ggml_backend_set_n_threads_t) proc;
++            if (set_threads) {
++                set_threads(cpu, llama_n_threads(ctx));
++            }
++            h.backends.push_back(cpu);
++        }
++    }
++    if (h.why.empty()) {
++        // no op offload: a weight is never copied to another device for an op
++        h.sched = ggml_backend_sched_new(h.backends.data(), nullptr, (int) h.backends.size(), 256, false, false);
++        h.buft  = ggml_backend_get_default_buffer_type(h.backends.front());
++        if (!h.sched) {
++            h.why = "the lens scheduler could not be made";
++        }
++    }
++    if (!h.why.empty()) {
++        for (ggml_backend_t b : h.backends) {
++            ggml_backend_free(b);
++        }
++        h.backends.clear();
++        LOG_WRN("metalscope: %s: traces have no lenses\n", h.why.c_str());
++        return false;
++    }
++    LOG_INF("metalscope: the lenses read through the output head on %s\n", ggml_backend_name(h.backends.front()));
++    return true;
++}
++
++static void ms_jlens_free() {
++    ms_head & h = g_head;
++    if (h.jl_buf) {
++        ggml_backend_buffer_free(h.jl_buf);
++    }
++    if (h.jl_ctx) {
++        ggml_free(h.jl_ctx);
++    }
++    h.jl_buf = nullptr;
++    h.jl_ctx = nullptr;
++    h.jl     = nullptr;
++    h.jl_path.clear();
++    h.jl_layers.clear();
++}
++
++// A file's modification time in ns: a file rewritten within the second is another file.
++static int64_t ms_mtime_ns(const struct stat & st) {
++#if defined(__APPLE__)
++    return (int64_t) st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
++#elif defined(_WIN32)
++    return (int64_t) st.st_mtime * 1000000000;
++#else
++    return (int64_t) st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
++#endif
++}
++
++// The J-lens file (DS4JLENS version 1, metalscope's frames.write_jlens): u32 n, in_width (n_in: every stream, hc x
++// n_embd), out_width (n_out: n_embd), then per layer, increasing and below the last (its residual is not read), u32
++// layer and f16 J[out][in].
++// Loaded beside the head; kept while the file (inode, size, time in ns) is unchanged. A file that is not one is
++// refused before the J-lens kept is let go.
++static bool ms_jlens_load(const std::string & path, int n_layer, int n_in, int n_out, std::string & err) {
++    ms_head & h = g_head;
++    struct stat st;
++    if (stat(path.c_str(), &st) != 0) {
++        err = "cannot read the J-lens file " + path;
++        return false;
++    }
++    if (h.jl && h.jl_path == path && h.jl_mtime == ms_mtime_ns(st) && h.jl_ino == (uint64_t) st.st_ino &&
++        h.jl_size == (int64_t) st.st_size) {
++        return true;
++    }
++    FILE * f = fopen(path.c_str(), "rb");
++    char magic[8];
++    uint32_t head[4] = {};
++    const size_t per = (size_t) n_in * n_out * 2;
++    std::vector<uint32_t> layers;
++    bool ok = f && fread(magic, 1, 8, f) == 8 && !memcmp(magic, "DS4JLENS", 8) && fread(head, 4, 4, f) == 4 &&
++              head[0] == 1 && head[1] > 0 && head[1] <= MS_MAX_LENS && head[2] == (uint32_t) n_in &&
++              head[3] == (uint32_t) n_out && (uint64_t) st.st_size == 24 + (uint64_t) head[1] * (4 + per);
++    for (uint32_t j = 0; ok && j < head[1]; j++) {   // the layers first, the matrices skipped
++        uint32_t layer = 0;
++        ok = fread(&layer, 4, 1, f) == 1 && layer < (uint32_t) (n_layer - 1) &&
++             (layers.empty() || layer > layers.back()) && fseek(f, (long) per, SEEK_CUR) == 0;
++        layers.push_back(layer);
++    }
++    if (!ok) {
++        if (f) {
++            fclose(f);
++        }
++        err = string_format("%s is not a J-lens for this model (version 1, %d in, %d out, layers increasing and below "
++                            "%d)", path.c_str(), n_in, n_out, n_layer - 1);
++        return false;
++    }
++    ms_jlens_free();
++    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
++    h.jl_ctx = ggml_init(ip);
++    h.jl     = h.jl_ctx ? ggml_new_tensor_3d(h.jl_ctx, GGML_TYPE_F16, n_in, n_out, head[1]) : nullptr;
++    h.jl_buf = h.jl ? ggml_backend_alloc_ctx_tensors_from_buft(h.jl_ctx, h.buft) : nullptr;
++    ok = h.jl_buf != nullptr && fseek(f, 24, SEEK_SET) == 0;
++    if (ok) {
++        ggml_backend_buffer_set_usage(h.jl_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    }
++    std::vector<uint8_t> buf(ok ? per : 0);
++    for (uint32_t j = 0; ok && j < head[1]; j++) {
++        ok = fseek(f, 4, SEEK_CUR) == 0 && fread(buf.data(), 1, per, f) == per;
++        if (ok) {
++            ggml_backend_tensor_set(h.jl, buf.data(), (size_t) j * per, per);
++        }
++    }
++    fclose(f);
++    if (!ok) {
++        ms_jlens_free();
++        err = string_format("the J-lens %s could not be loaded", path.c_str());
++        return false;
++    }
++    h.jl_layers = std::move(layers);
++    h.jl_path   = path;
++    h.jl_mtime  = ms_mtime_ns(st);
++    h.jl_ino    = (uint64_t) st.st_ino;
++    h.jl_size   = (int64_t) st.st_size;
++    return true;
++}
++
++// A weight times x as the model's graph multiplies it (build_lora_mm, without the adapters): its scales, an NVFP4
++// weight's accumulation, the precision policy.
++static ggml_tensor * ms_mm(ggml_context * ctx, const llama_model * model, ggml_tensor * w, ggml_tensor * x) {
++    ggml_tensor * z = ggml_mul_mat_ext(ctx, w, x, model->w_scales.get(w), model->w_scales.get_input(w));
++    if (w->type == GGML_TYPE_NVFP4) {
++        ggml_prec_set_acc(z, GGML_PREC_BF16);
++    }
++    if (auto it = model->prec_policy.prec_acc.find(w); it != model->prec_policy.prec_acc.end()) {
++        ggml_prec_set_acc(z, it->second);
++    }
++    if (auto it = model->prec_policy.prec_src1.find(w); it != model->prec_policy.prec_src1.end()) {
++        ggml_prec_set_src(z, it->second, 1);
++    }
++    return z;
++}
++
++// The head mixer (MS_NORM_HC) as qwen4exp's graph builds it before the output head (build_hc_mix with no inject, il -1:
++// the unfused ops): the streams x [E, H, n] each RMS-normed times hc_head_norm, down, / H, SiLU, up, a sigmoid gate on
++// the normed streams, then their mean: [E, n].
++static ggml_tensor * ms_hc_mix(ggml_context * ctx, const llama_model * model, ggml_tensor * x) {
++    const int64_t E = x->ne[0], H = x->ne[1], n = x->ne[2];
++    ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, model->hparams.f_norm_rms_eps), model->hc_head_norm);
++    xn = ggml_reshape_2d(ctx, xn, E * H, n);
++    ggml_tensor * lo = ggml_silu(ctx, ggml_scale(ctx, ms_mm(ctx, model, model->hc_head_down, xn), 1.0f / (float) H));
++    ggml_tensor * gated = ggml_mul(ctx, xn, ggml_sigmoid(ctx, ms_mm(ctx, model, model->hc_head_up, lo)));
++    gated = ggml_reshape_3d(ctx, gated, E, H, n);
++    ggml_tensor * mixed = ggml_cont(ctx, ggml_view_2d(ctx, gated, E, n, gated->nb[2], 0));
++    for (int64_t c = 1; c < H; c++) {
++        mixed = ggml_add(ctx, mixed, ggml_view_2d(ctx, gated, E, n, gated->nb[2], c * gated->nb[1]));
++    }
++    return ggml_scale(ctx, mixed, 1.0f / (float) H);
++}
++
++// The lens rows of rows r0 .. r0 + rc - 1 of the R head rows (forward row h0 + r), at the logit lens's layers
++// lens[l0 .. l1) (below the last) and the J-lens's layers j0 .. j1 (g_head's): each row's residual (out[layer], the
++// J-lens: J times it) through what the head reads it through and the head, its top k ids and log-probabilities
++// likeliest first, into ids/lp [R][nl_all][K] at lens index j (logit) and jids/jlp [R][nj_all][K] (nj_all: every
++// J-lens layer). What the head reads a residual through: the final norm (MS_NORM_RMS); on a hyper-connection model
++// (MS_NORM_HC) the head mixer of its H streams, and for the J-lens nothing (J reads the streams, as ds4's). There,
++// rnorm (not nullptr) gets each row's mixer output norm at every layer below the last, [R][L] at row r0 (resid_norm:
++// the residual as the head reads it), from the same graph.
++static bool ms_lens_graph(const llama_model * model, const std::vector<const float *> & out, int h0, int r0, int rc,
++                          int K, const std::vector<uint32_t> & lens, int l0, int l1, size_t nl_all, int j0, int j1,
++                          int32_t * ids, float * lp, int32_t * jids, float * jlp, float * rnorm, std::string & err) {
++    ms_head & h = g_head;
++    const int E = llama_model_n_embd(model), V = (int) model->output->ne[1];
++    const int H = ms_hc(model), W = H * E, L = llama_model_n_layer(model), Lm = L - 1;
++    const bool hc = model->hc_head_norm != nullptr && H > 1;
++    const int nl = l1 - l0, nj = j1 - j0, nj_all = (int) h.jl_layers.size(), n = rc * (nl + nj);
++    const int na = hc && (nl || rnorm) ? rc * Lm : 0;   // hc: every layer's rows through the mixer, [r][layer]
++    const int NODES = 64;
++    ggml_init_params ip = { ggml_tensor_overhead() * NODES + ggml_graph_overhead_custom(NODES, false), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    if (!ctx) {
++        err = "no memory for the lens graph";
++        return false;
++    }
++    ggml_cgraph * gf = ggml_new_graph_custom(ctx, NODES, false);
++    ggml_tensor * x = nullptr, * xa = nullptr, * idx = nullptr, * xj = nullptr, * cur = nullptr, * norms = nullptr;
++    if (na) {   // hc: every layer below the last of each row [E, H, r * Lm + layer], mixed; the lens layers picked
++        xa = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, H, na);
++        ggml_set_input(xa);
++        ggml_tensor * mixed = ms_hc_mix(ctx, model, xa);
++        if (rnorm) {
++            norms = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, mixed)));
++            ggml_set_output(norms);
++            ggml_build_forward_expand(gf, norms);
++        }
++        if (nl) {
++            idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rc * (int64_t) nl);
++            ggml_set_input(idx);
++            cur = ggml_get_rows(ctx, mixed, idx);
++        }
++    } else if (nl) {   // logit lens rows [r][j]
++        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, rc * (int64_t) nl);
++        ggml_set_input(x);
++        cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, model->hparams.f_norm_rms_eps), model->output_norm);
++    }
++    if (nj) {   // J-lens rows [j][r]: layer j's J [E][W] times its rows (W wide: every stream)
++        xj = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, W, rc, nj);
++        ggml_set_input(xj);
++        ggml_tensor * jv = ggml_view_3d(ctx, h.jl, W, E, nj, h.jl->nb[1], h.jl->nb[2], (size_t) j0 * h.jl->nb[2]);
++        ggml_tensor * y  = ggml_mul_mat(ctx, jv, xj);
++        // f16 J: CUDA's cuBLAS sums in f32, not f16; Metal ignores it and sums in f32 anyway, its mul_mm rounding the
++        // rows to f16 like J (a src1 F32 precision would keep them f32 there, but CUDA refuses that with an f16 J)
++        ggml_prec_set_acc(y, GGML_PREC_F32);
++        y = ggml_reshape_2d(ctx, y, E, (int64_t) rc * nj);
++        if (!hc) {   // through the final norm (on a hyper-connection model J reads into the head directly)
++            y = ggml_mul(ctx, ggml_rms_norm(ctx, y, model->hparams.f_norm_rms_eps), model->output_norm);
++        }
++        cur = cur ? ggml_concat(ctx, cur, y, 1) : y;
++    }
++    ggml_tensor * top = nullptr, * zk = nullptr, * pk = nullptr;
++    if (n) {   // the model's own head
++        ggml_tensor * z = ms_mm(ctx, model, model->output, cur);
++        // top k (in no order) with each one's logit and probability: log p = z - logsumexp, the sum from the likeliest
++        // (whose probability is at least 1 / vocabulary, so never 0)
++        top = ggml_top_k(ctx, z, K);
++        zk  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, z, 1, V, n), top);
++        pk  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, ggml_soft_max(ctx, z), 1, V, n), top);
++        for (ggml_tensor * t : { top, zk, pk }) {
++            ggml_set_output(t);
++            ggml_build_forward_expand(gf, t);
++        }
++    }
++    ggml_backend_sched_reset(h.sched);
++    bool ok = ggml_backend_sched_alloc_graph(h.sched, gf);
++    if (ok) {
++        std::vector<float> in;
++        if (xa) {   // rows [r][layer], W wide
++            in.resize((size_t) W * na);
++            for (int r = 0; r < rc; r++) {
++                for (int l = 0; l < Lm; l++) {
++                    const float * row = out[l] + (size_t) (h0 + r0 + r) * W;
++                    std::copy(row, row + W, in.begin() + ((size_t) r * Lm + l) * W);
++                }
++            }
++            ggml_backend_tensor_set(xa, in.data(), 0, ggml_nbytes(xa));
++        }
++        if (idx) {
++            std::vector<int32_t> at((size_t) rc * nl);
++            for (int r = 0; r < rc; r++) {
++                for (int j = 0; j < nl; j++) {
++                    at[(size_t) r * nl + j] = r * Lm + (int32_t) lens[l0 + j];
++                }
++            }
++            ggml_backend_tensor_set(idx, at.data(), 0, ggml_nbytes(idx));
++        }
++        if (x) {
++            in.assign((size_t) E * ggml_nrows(x), 0.0f);
++            for (int r = 0; r < rc; r++) {
++                for (int j = 0; j < nl; j++) {
++                    const float * row = out[lens[l0 + j]] + (size_t) (h0 + r0 + r) * E;
++                    std::copy(row, row + E, in.begin() + ((size_t) r * nl + j) * E);
++                }
++            }
++            ggml_backend_tensor_set(x, in.data(), 0, ggml_nbytes(x));
++        }
++        if (xj) {
++            in.assign((size_t) W * rc * nj, 0.0f);
++            for (int j = 0; j < nj; j++) {
++                for (int r = 0; r < rc; r++) {
++                    const float * row = out[h.jl_layers[j0 + j]] + (size_t) (h0 + r0 + r) * W;
++                    std::copy(row, row + W, in.begin() + ((size_t) j * rc + r) * W);
++                }
++            }
++            ggml_backend_tensor_set(xj, in.data(), 0, ggml_nbytes(xj));
++        }
++        ok = ggml_backend_sched_graph_compute(h.sched, gf) == GGML_STATUS_SUCCESS;
++    }
++    if (!ok) {
++        ggml_free(ctx);
++        err = "the lens graph did not run";
++        return false;
++    }
++    if (norms) {
++        std::vector<float> nv((size_t) na);
++        ggml_backend_tensor_get(norms, nv.data(), 0, ggml_nbytes(norms));
++        for (int r = 0; r < rc; r++) {
++            std::copy_n(nv.data() + (size_t) r * Lm, Lm, rnorm + (size_t) (r0 + r) * L);
++        }
++    }
++    if (!n) {
++        ggml_free(ctx);
++        return true;
++    }
++    std::vector<int32_t> ti((size_t) K * n);
++    std::vector<float> tz((size_t) K * n), tp((size_t) K * n);
++    ggml_backend_tensor_get(top, ti.data(), 0, ggml_nbytes(top));
++    ggml_backend_tensor_get(zk, tz.data(), 0, ggml_nbytes(zk));
++    ggml_backend_tensor_get(pk, tp.data(), 0, ggml_nbytes(pk));
++    ggml_free(ctx);
++    for (float & v : tz) {   // a NaN logit: the least likely (the sort below needs an order)
++        if (std::isnan(v)) {
++            v = -INFINITY;
++        }
++    }
++    std::vector<int> order(K);
++    for (int g = 0; g < n; g++) {
++        const int32_t * gi = ti.data() + (size_t) g * K;
++        const float * gz = tz.data() + (size_t) g * K, * gp = tp.data() + (size_t) g * K;
++        for (int k = 0; k < K; k++) {
++            order[k] = k;
++        }
++        // likeliest first, a tie by id (top_k's order among equals is not fixed)
++        std::sort(order.begin(), order.end(),
++                  [&](int a, int b) { return gz[a] != gz[b] ? gz[a] > gz[b] : gi[a] < gi[b]; });
++        const double lse = (double) gz[order[0]] - std::log((double) gp[order[0]]);
++        // graph row g: a logit lens row (r, j) or a J-lens row (j, r)
++        int32_t * di;
++        float *   dl;
++        if (g < rc * nl) {
++            const size_t at = ((size_t) (r0 + g / nl) * nl_all + l0 + g % nl) * K;
++            di = ids + at;
++            dl = lp + at;
++        } else {
++            const int q = g - rc * nl, j = j0 + q / rc, r = q % rc;
++            const size_t at = ((size_t) (r0 + r) * nj_all + j) * K;
++            di = jids + at;
++            dl = jlp + at;
++        }
++        for (int k = 0; k < K; k++) {
++            di[k] = gi[order[k]];
++            dl[k] = (float) ((double) gz[order[k]] - lse);
++        }
++    }
++    return true;
++}
++
++static bool ms_flag(const json & scope, const char * key) {
++    return scope.is_object() && scope.value(key, false);
++}
++
++bool ms_scope_open(llama_context * ctx, int id_slot, const json & scope, const llama_tokens * prompt) {
++    g_ctx = ctx;
++    if (g_slots.count(id_slot)) {   // a request this slot never ended (not expected): ended now
++        ms_scope_close(ctx, id_slot, {}, 0, 0, LLAMA_TOKEN_NULL, "cancelled");
++    }
++    const llama_model * model = llama_get_model(ctx);
++    const int n_layer = llama_model_n_layer(model), n_embd = llama_model_n_embd(model);
++    const int hc = ms_hc(model), W = hc * n_embd;
++    const bool want_trace = scope.is_object() && scope.contains("trace");
++    const bool want_steer = scope.is_object() && scope.contains("steer");
++    const uint32_t n_expert = model->hparams.n_expert;
++    const ms_arch * arch = want_trace || want_steer ? ms_family(model) : nullptr;
++    const uint32_t family = arch ? arch->family : 0;
++    std::string fail;
++    if ((want_trace || want_steer) && family == 0) {
++        fail = "this model's architecture is not supported";
++    }
++    g_n_layer = n_layer;
++    g_n_embd  = W;   // the steering width: every stream (the control vector's on qwen4exp)
++
++    // the steering: full-length buffers, its key
++    ms_key key;
++    ms_cv cv;
++    if (want_steer && fail.empty()) {
++        ms_steer st;
++        const uint32_t top = ms_steer_read(scope.at("steer").get<std::string>(), st, fail) ? std::max(
++            st.vec.empty() ? 0 : st.vec.back().first, st.rem.empty() ? 0 : st.rem.back().first) : 0;
++        if (!fail.empty()) {
++        } else if (st.width != (uint32_t) W) {
++            fail = string_format("the steering vectors are %u wide, the model %d", st.width, W);
++        } else if (top >= (uint32_t) n_layer) {
++            fail = string_format("the steering file steers layer %u, the model has %d", top, n_layer);
++        } else {
++            const size_t per = (size_t) LLAMA_CVEC_PROJ_MAX * W;
++            cv.add.assign((size_t) (n_layer - 1) * W, 0.0f);
++            cv.q.assign(st.rem.empty() ? 0 : (n_layer - 1) * per, 0.0f);
++            cv.n_q.assign(n_layer - 1, 0);
++            for (const auto & [layer, v] : st.vec) {
++                std::copy(v.begin(), v.end(), cv.add.begin() + (size_t) (layer - 1) * W);
++            }
++            for (const auto & [layer, q] : st.rem) {
++                std::copy(q.begin(), q.end(), cv.q.begin() + (layer - 1) * per);
++                cv.n_q[layer - 1] = (int32_t) (q.size() / W);
++            }
++            key = { st.key, ms_flag(scope, "steer_decode_only") };
++        }
++    }
++    if (!fail.empty()) {
++        LOG_ERR("metalscope: scope: %s; the request is served without steering%s\n", fail.c_str(),
++                want_trace ? " or a trace" : "");
++    }
++
++    ms_slot s;
++    if (!cv.add.empty() && !key.decode_only) {
++        if (!ms_cvec(ctx, &cv, W, n_layer)) {
++            key  = ms_key();   // served unsteered: the slot's key says so (a later steered request does not reuse it)
++            fail = "the control vector was not set";
++        }
++    } else {
++        ms_cvec(ctx, nullptr, W, n_layer);
++        s.pending = std::move(cv);
++    }
++
++    // the n-gram lookup, for this request (every request sets it: one without a scope turns it back on)
++    key.lookup_off = scope.is_object() && !scope.value("lookup", true);
++    if (key.lookup_off != g_ple_off) {
++        llama_set_ple_off(ctx, key.lookup_off);
++        g_ple_off = key.lookup_off;
++    }
++
++    // THE STEER RULE: a slot keeps its prompt only for a request under the steering it was read under (and with the
++    // n-gram lookup as it was read)
++    const ms_key prev = g_keys[id_slot];
++    const bool clear = ms_flag(scope, "fresh") || key.decode_only || prev.decode_only || key.steer != prev.steer ||
++                       key.lookup_off != prev.lookup_off;
++    g_keys[id_slot] = key;
++    bool on = key.steer != 0;
++
++    if (want_trace && family != 0) {
++        const std::string path = scope.at("trace").get<std::string>();
++        s.fp = ms_create(path);
++        if (!s.fp) {
++            LOG_ERR("metalscope: cannot create the trace file %s (it must not exist)\n", path.c_str());
++        } else if (!prompt) {
++            // a multimodal prompt has no token list: the trace is its header and an end record saying why, at once
++            const char fin[] = "unrecorded; trace stopped: multimodal prompt";
++            const uint32_t head[] = { MS_VERSION, family, (uint32_t) n_layer, (uint32_t) hc, (uint32_t) n_embd, 0, n_expert,
++                                      (uint32_t) llama_vocab_n_tokens(llama_model_get_vocab(model)), 0, 0 };
++            ms_put(s, "DS4SCOPE", 8);
++            ms_put(s, head, sizeof(head));
++            ms_record(s, "END_", 8 + (uint32_t) strlen(fin));
++            ms_u32(s, 0);
++            ms_u32(s, (uint32_t) strlen(fin));
++            ms_put(s, fin, strlen(fin));
++            fclose(s.fp);
++            s.fp = nullptr;
++        } else {
++            on = true;
++            s.n_prompt = (uint32_t) prompt->size();
++            s.topk     = scope.value("topk", 10);
++            s.ids      = scope.value("logit_ids", std::vector<int32_t>());
++            s.attn     = scope.value("attn", 0);
++            if (scope.contains("next_lp") && scope.at("next_lp").get<int64_t>() < (int64_t) prompt->size()) {
++                s.nx_from = scope.at("next_lp").get<int64_t>() - 1;
++                s.prompt.assign(prompt->begin(), prompt->end());
++                if (!g_out_all) {   // kept for the context: the reserve it costs is paid once
++                    llama_set_outputs_all(ctx, true);
++                    g_out_all = true;
++                }
++            }
++            if (scope.contains("rsum_sink")) {
++                s.rsum = true;
++                s.sink = scope.at("rsum_sink").get<uint32_t>();
++                s.rsum_n.assign(n_layer, 0);
++                s.rsum_next.assign(n_layer, 0);
++                s.sum.assign((size_t) n_layer * W, 0.0);
++                s.last.assign((size_t) n_layer * W, NAN);
++            }
++            // the lenses: asked for and this model's head repeatable (ms_head_ready); a layer past the model is
++            // dropped (the request was parsed before the model's size was known)
++            for (int32_t l : scope.value("lens", std::vector<int32_t>())) {
++                if (l < n_layer) {
++                    s.lens.push_back((uint32_t) l);
++                }
++            }
++            const bool want_jl = scope.contains("jlens");
++            if ((!s.lens.empty() || want_jl) && !ms_head_ready(ctx, arch)) {
++                s.lens.clear();
++            } else if (want_jl) {
++                std::string err;
++                s.jlens = ms_jlens_load(scope.at("jlens").get<std::string>(), n_layer, W, n_embd, err);
++                if (!s.jlens) {
++                    LOG_ERR("metalscope: %s; traced without the J-lens\n", err.c_str());
++                }
++            }
++            if (!want_jl && g_head.jl) {
++                ms_jlens_free();   // a traced request without the J-lens: its memory back
++            }
++            const uint32_t n_vocab = (uint32_t) llama_vocab_n_tokens(llama_model_get_vocab(model));
++            s.k        = ms_route_k(ctx, model->hparams);
++            s.n_expert = n_expert;
++            ms_put(s, "DS4SCOPE", 8);
++            const uint32_t head[] = { MS_VERSION, family, (uint32_t) n_layer, (uint32_t) hc, (uint32_t) n_embd, s.k, n_expert,
++                                      n_vocab, (uint32_t) s.topk, (uint32_t) s.lens.size() };
++            ms_put(s, head, sizeof(head));
++            ms_put(s, s.lens.data(), 4 * s.lens.size());
++            if (s.jlens) {
++                ms_record(s, "JLNS", 4 + 4 * (uint32_t) g_head.jl_layers.size());
++                ms_u32(s, (uint32_t) g_head.jl_layers.size());
++                ms_put(s, g_head.jl_layers.data(), 4 * g_head.jl_layers.size());
++            }
++            if (!s.ids.empty()) {
++                ms_record(s, "LIDS", 4 + 4 * (uint32_t) s.ids.size());
++                ms_u32(s, (uint32_t) s.ids.size());
++                ms_put(s, s.ids.data(), 4 * s.ids.size());
++            }
++            ms_record(s, "PRMT", 4 + 4 * (uint32_t) prompt->size());
++            ms_u32(s, (uint32_t) prompt->size());
++            ms_put(s, prompt->data(), 4 * prompt->size());
++            ms_flush(s);
++            if (!fail.empty()) {
++                ms_stop(s, fail.c_str());
++            } else {
++                if (hc > 1) {
++                    llama_set_embeddings_layer_inp_full(ctx, true);   // every stream (kept: it costs nothing while off)
++                }
++                ms_layer_inputs(ctx, n_layer, true, s.k > 0);
++            }
++        }
++    }
++    if (on) {
++        g_slots[id_slot] = std::move(s);
++    }
++    // a request that is not traced reads no layer inputs: they stay on between traced requests (ms_scope_close), so
++    // only the first traced request and the first untraced one after it pay the reserve
++    bool traced = false;
++    for (const auto & [id, other] : g_slots) {
++        traced |= other.fp != nullptr && !other.stopped;
++    }
++    ms_attn_sync();
++    if (!traced) {
++        ms_layer_inputs(ctx, n_layer, false, false);
++    }
++    return clear;
++}
++
++bool ms_scope_any() {
++    return !g_slots.empty();
++}
++
++bool ms_scope_out_row(int id_slot, llama_pos pos) {
++    if (g_slots.empty()) {
++        return false;
++    }
++    auto it = g_slots.find(id_slot);
++    if (it == g_slots.end()) {
++        return false;
++    }
++    const ms_slot & s = it->second;
++    return s.fp && !s.stopped && s.nx_from >= 0 && pos >= s.nx_from && pos + 1 < (llama_pos) s.n_prompt;
++}
++
++bool ms_scope_on(int id_slot) {
++    return g_slots.count(id_slot) > 0;
++}
++
++// a logit row's top k (log-probabilities, likeliest first), its entropy and the log-probabilities at ids
++static void ms_dist(const float * z, int n_vocab, int k, int32_t * top_ids, float * top_lp, float * entropy,
++                    const std::vector<int32_t> & ids, float * at_ids) {
++    float m = -INFINITY;
++    for (int i = 0; i < n_vocab; i++) {
++        m = std::max(m, z[i]);
++    }
++    // exp in float (the vocabulary's worth a row), summed in double
++    double se = 0.0, sz = 0.0;
++    for (int i = 0; i < n_vocab; i++) {
++        const float e = std::exp(z[i] - m);
++        se += e;
++        sz += (double) e * z[i];
++    }
++    const double lse = m + std::log(se);
++    *entropy = (float) (lse - sz / se);
++    for (int j = 0; j < k; j++) {
++        top_ids[j] = -1;
++        top_lp[j]  = -INFINITY;
++    }
++    for (int i = 0; i < n_vocab; i++) {
++        if (!(z[i] > top_lp[k - 1])) {
++            continue;
++        }
++        int j = k - 1;
++        while (j > 0 && top_lp[j - 1] < z[i]) {
++            top_lp[j]  = top_lp[j - 1];
++            top_ids[j] = top_ids[j - 1];
++            j--;
++        }
++        top_lp[j]  = z[i];
++        top_ids[j] = i;
++    }
++    for (int j = 0; j < k; j++) {
++        top_lp[j] = top_ids[j] >= 0 ? (float) (top_lp[j] - lse) : -INFINITY;
++    }
++    for (size_t j = 0; j < ids.size(); j++) {
++        at_ids[j] = (float) (z[ids[j]] - lse);
++    }
++}
++
++// One STEP: the slot's rows of this decode.
++// the k heaviest of n (cell, weight) pairs, heaviest first, appended to src and w; -1 / 0 past n
++static void ms_top_src(const int32_t * cell, const float * wt, int32_t n, uint32_t k, std::vector<int32_t> & src,
++                       std::vector<float> & w) {
++    std::vector<int32_t> idx(n);
++    for (int32_t i = 0; i < n; i++) {
++        idx[i] = i;
++    }
++    const int32_t m = std::min<int32_t>(n, (int32_t) k);
++    auto key = [&](int32_t i) { return std::isnan(wt[i]) ? -INFINITY : wt[i]; };   // NaN last: a strict weak order
++    std::partial_sort(idx.begin(), idx.begin() + m, idx.end(), [&](int32_t a, int32_t b) {
++        return key(a) > key(b) || (key(a) == key(b) && cell[a] < cell[b]);
++    });
++    for (uint32_t j = 0; j < k; j++) {   // a cell of weight 0 (masked: past the row, not selected) is no source
++        const bool real = (int32_t) j < m && wt[idx[j]] > 0.0f;
++        src.push_back(real ? cell[idx[j]] : -1);
++        w.push_back(real ? wt[idx[j]] : 0.0f);
++    }
++}
++
++static void ms_step(llama_context * ctx, ms_slot & s, int id_slot, const common_batch & view) {
++    int first = -1, T = 0;
++    for (int i = 0; i < view.size(); i++) {
++        if (view.tokens[i].seq_id != id_slot) {
++            continue;
++        }
++        if (first < 0) {
++            first = i;
++        }
++        if (i != first + T) {
++            return ms_stop(s, "the slot's rows are not contiguous in a batch");
++        }
++        T++;
++    }
++    if (T == 0) {
++        return;
++    }
++    const llama_pos pos0 = view.tokens[first].pos[0];
++    for (int t = 0; t < T; t++) {
++        const auto & tk = view.tokens[first + t];
++        if (tk.id == LLAMA_TOKEN_NULL) {
++            return ms_stop(s, "image input");
++        }
++        if (tk.pos[0] != pos0 + t) {
++            return ms_stop(s, "the rows' positions are not consecutive");
++        }
++    }
++    // the head rows: the decode's last output rows from the prompt's last on (next_lp's prompt rows are NXLP's)
++    int R = 0;
++    while (R < T && view.tokens[first + T - 1 - R].output && pos0 + T - 1 - R + 1 >= (llama_pos) s.n_prompt) {
++        R++;
++    }
++    const llama_model * model = llama_get_model(ctx);
++    const int L = llama_model_n_layer(model), E = llama_model_n_embd(model), H = ms_hc(model), W = H * E;
++    const int V = llama_vocab_n_tokens(llama_model_get_vocab(model));
++    const int K = s.topk;
++    const size_t n_ids = s.ids.size();
++
++    // file layer l: layer l + 1's input, every row of the decode in batch order, W wide (every stream) (the getter
++    // synchronizes, and asserts the layer was read: g_inp_on is this context's, ms_scope_shutdown)
++    std::vector<const float *> out(L, nullptr);
++    for (int l = 0; l + 1 < L; l++) {
++        out[l] = llama_get_embeddings_layer_inp(ctx, (uint32_t) l + 1);
++    }
++
++    // the routing: a layer's rows are the decode's (row first + t is t) or, on the last layer, its output rows in
++    // order; any other row -1 / NaN. Other rows, no layer read, an id outside the experts or a weight not finite stop
++    // the trace.
++    const uint32_t k = s.k;
++    std::vector<int32_t> experts((size_t) L * T * k, -1), ids;
++    std::vector<float>   weights(experts.size(), NAN), w;
++    std::vector<int>     outs;   // the view's output rows
++    for (int i = 0; i < view.size() && k; i++) {
++        if (view.tokens[i].output) {
++            outs.push_back(i);
++        }
++    }
++    bool routed = false;
++    for (int l = 0; l < L && k; l++) {
++        int32_t kl = 0;
++        const int32_t n = llama_get_moe_routing(ctx, l, &kl, nullptr, nullptr);
++        if (n < 0) {
++            continue;   // no router at this layer
++        }
++        routed = true;
++        if (kl != (int32_t) k) {
++            return ms_stop(s, string_format("layer %d routes %d experts a token, the header %u", l, kl, k).c_str());
++        }
++        const bool all = n == view.size();
++        if (!all && (l != L - 1 || n != (int) outs.size())) {
++            return ms_stop(s, string_format("layer %d's routing holds %d rows, the decode %d (%zu of them output)", l,
++                                            n, view.size(), outs.size()).c_str());
++        }
++        ids.resize((size_t) n * k);
++        w.resize(ids.size());
++        llama_get_moe_routing(ctx, l, &kl, ids.data(), w.data());
++        for (int r = 0; r < n; r++) {
++            const int t = (all ? r : outs[r]) - first;
++            for (uint32_t j = 0; t >= 0 && t < T && j < k; j++) {
++                const int32_t e = ids[(size_t) r * k + j];
++                const float   x = w[(size_t) r * k + j];
++                if (e < 0 || (uint32_t) e >= s.n_expert || !std::isfinite(x)) {
++                    return ms_stop(s, string_format("layer %d's routing reads expert %d, weight %g", l, e, x).c_str());
++                }
++                experts[((size_t) l * T + t) * k + j] = e;
++                weights[((size_t) l * T + t) * k + j] = x;
++            }
++        }
++    }
++    if (k && !routed) {
++        return ms_stop(s, "routing not read");
++    }
++
++    // each stream's norm and write norm [L][T][H]
++    std::vector<float> stream((size_t) L * T * H, NAN), write((size_t) L * T * H, NAN);
++    for (int l = 0; l + 1 < L; l++) {
++        for (int t = 0; t < T; t++) {
++            for (int h = 0; h < H; h++) {
++                const float * r = out[l] + (size_t) (first + t) * W + (size_t) h * E;
++                const float * q = l > 0 ? out[l - 1] + (size_t) (first + t) * W + (size_t) h * E : nullptr;
++                double ss = 0.0, dd = 0.0;
++                for (int i = 0; i < E; i++) {
++                    ss += (double) r[i] * r[i];
++                    if (q) {
++                        const double d = (double) r[i] - q[i];
++                        dd += d * d;
++                    }
++                }
++                stream[((size_t) l * T + t) * H + h] = (float) std::sqrt(ss);
++                if (q) {
++                    write[((size_t) l * T + t) * H + h] = (float) std::sqrt(dd);
++                }
++            }
++        }
++    }
++
++    // residual sums: the prompt's rows from the sink on, each position once
++    if (s.rsum && s.n_prompt > 0) {
++        const int64_t P = s.n_prompt, sink = std::min<int64_t>(s.sink, P - 1);
++        for (int l = 0; l + 1 < L; l++) {
++            for (int t = 0; t < T; t++) {
++                const int64_t p = pos0 + t;
++                if (p < sink || p >= P || p < s.rsum_next[l]) {
++                    continue;
++                }
++                const float * r = out[l] + (size_t) (first + t) * W;
++                double * acc = s.sum.data() + (size_t) l * W;
++                for (int i = 0; i < W; i++) {
++                    acc[i] += r[i];
++                }
++                s.rsum_n[l]++;
++                s.rsum_next[l] = p + 1;
++                if (p == P - 1) {
++                    std::copy(r, r + W, s.last.begin() + (size_t) l * W);
++                }
++            }
++        }
++    }
++
++    // the head's rows
++    std::vector<float> resid((size_t) R * L), top_lp((size_t) R * K), ent(R), at((size_t) R * n_ids);
++    std::vector<int32_t> top_ids((size_t) R * K);
++    for (int r = 0; r < R; r++) {
++        const int t = T - R + r;
++        for (int l = 0; l < L && H == 1; l++) {
++            resid[(size_t) r * L + l] = stream[(size_t) l * T + t];
++        }
++        const float * z = llama_get_logits_ith(ctx, first + t);
++        if (!z) {
++            return ms_stop(s, "a head row has no logits");
++        }
++        ms_dist(z, V, K, top_ids.data() + (size_t) r * K, top_lp.data() + (size_t) r * K, &ent[r], s.ids,
++                at.data() + (size_t) r * n_ids);
++    }
++
++    // the lenses on the head rows: the layers below the last through the lens graph, at most MS_LENS_ROWS lens rows a
++    // graph (a few rows of every layer, or with more layers than that, one row's layers a few graphs); the last
++    // layer's logit lens is the output's top k
++    const size_t nl = R > 0 ? s.lens.size() : 0, nj = R > 0 && s.jlens ? g_head.jl_layers.size() : 0;
++    const size_t nl_graph = std::lower_bound(s.lens.begin(), s.lens.begin() + nl, (uint32_t) L - 1) - s.lens.begin();
++    std::vector<int32_t> lens_ids((size_t) R * nl * K), jl_ids((size_t) R * nj * K);
++    std::vector<float> lens_lp(lens_ids.size()), jl_lp(jl_ids.size());
++    const int n_graph = (int) (nl_graph + nj);   // layers a row, logit lens then J-lens
++    // a hyper-connection model's resid_norm: the head mixer's output norm at each layer, from the lens graph (with no
++    // lens asked, the mixer alone); NaN at the last layer (not read)
++    const bool hc_resid = H > 1 && R > 0 && ms_head_ready(ctx, ms_family(model));
++    std::vector<float> rn(hc_resid ? (size_t) R * L : 0, NAN);
++    if (n_graph > 0 || hc_resid) {
++        // a hyper-connection row puts every layer through the mixer: a few rows a graph
++        const int per = std::max(1, std::min(MS_LENS_ROWS / std::max(1, n_graph), H > 1 ? 8 : MS_LENS_ROWS));
++        const int span = std::max(1, std::min(n_graph, MS_LENS_ROWS));
++        std::string err;
++        for (int r0 = 0; r0 < R; r0 += per) {
++            for (int a = 0; a < std::max(1, n_graph); a += span) {
++                const int b = std::min(n_graph, a + span), nlg = (int) nl_graph;
++                if (!ms_lens_graph(model, out, first + T - R, r0, std::min(per, R - r0), K, s.lens, std::min(a, nlg),
++                                   std::min(b, nlg), nl, std::max(a, nlg) - nlg, std::max(b, nlg) - nlg,
++                                   lens_ids.data(), lens_lp.data(), jl_ids.data(), jl_lp.data(),
++                                   hc_resid && a == 0 ? rn.data() : nullptr, err)) {
++                    return ms_stop(s, err.c_str());
++                }
++            }
++        }
++    }
++    for (int r = 0; r < R; r++) {
++        for (size_t j = nl_graph; j < nl; j++) {   // the last layer: the output
++            std::copy_n(top_ids.data() + (size_t) r * K, K, lens_ids.data() + ((size_t) r * nl + j) * K);
++            std::copy_n(top_lp.data() + (size_t) r * K, K, lens_lp.data() + ((size_t) r * nl + j) * K);
++        }
++    }
++
++    if (hc_resid) {
++        resid = std::move(rn);
++    }
++
++    // the attention of the last head row: the graph's side pass reads the ubatch's last row, so only when the slot's
++    // rows end the view (one slot: always)
++    std::vector<uint32_t> a_layers;
++    std::vector<int32_t>  a_src, c_src;
++    std::vector<float>    a_w, a_ent, c_w;
++    float c_ent = NAN;
++    const uint32_t A = (uint32_t) s.attn, C = MS_ATTN_ALL;
++    if (R > 0 && A > 0 && first + T == view.size()) {
++        // the graph keeps each layer's heaviest MS_MAX_ATTN cells and the layers' mean row's: nothing as long as
++        // the context leaves it
++        int32_t kk = 0;
++        const int32_t n = llama_get_attn_rows(ctx, nullptr, nullptr, nullptr, nullptr, &kk);
++        if (n > 0) {
++            std::vector<int32_t> layers(n), src((size_t) (n + 1) * kk);
++            std::vector<float> w(src.size()), ent(n + 1);
++            llama_get_attn_rows(ctx, layers.data(), src.data(), w.data(), ent.data(), &kk);
++            for (int32_t l = 0; l < n; l++) {
++                a_layers.push_back((uint32_t) layers[l]);
++                a_ent.push_back(ent[l]);
++                ms_top_src(src.data() + (size_t) l * kk, w.data() + (size_t) l * kk, kk, A, a_src, a_w);
++            }
++            c_ent = ent[n];
++            ms_top_src(src.data() + (size_t) n * kk, w.data() + (size_t) n * kk, kk, C, c_src, c_w);
++        }
++    }
++    const uint32_t na = (uint32_t) a_layers.size();
++
++    const bool has_resid = H == 1 || hc_resid;
++    const uint32_t flags = R > 0 ? (MS_OUT | (has_resid ? MS_RESID : 0) | (nl ? MS_LENS : 0) | (nj ? MS_JLENS : 0) |
++                                    (n_ids ? MS_AT_IDS : 0) | (na ? MS_ATTN : 0)) : 0;
++    uint64_t bytes = 16 + 4ull * T + 8ull * L * T * k + 8ull * L * T * H;
++    if (R > 0) {
++        bytes += (has_resid ? 4ull * R * L : 0) + 8ull * R * (nl + nj) * K + (uint64_t) R * (8ull * K + 4) +
++                 4ull * R * n_ids;
++        if (na) {
++            bytes += 16 + 4ull * na + 8ull * na * A + 4ull * na + 8ull * C + 4;
++        }
++    }
++    if (bytes > UINT32_MAX) {
++        return ms_stop(s, "record too large");
++    }
++    ms_record(s, "STEP", (uint32_t) bytes);
++    const uint32_t hdr[] = { (uint32_t) pos0, (uint32_t) T, flags, (uint32_t) R };
++    ms_put(s, hdr, sizeof(hdr));
++    for (int t = 0; t < T; t++) {
++        const int32_t id = view.tokens[first + t].id;
++        ms_put(s, &id, 4);
++    }
++    ms_put(s, experts.data(), 4 * experts.size());
++    ms_put(s, weights.data(), 4 * weights.size());
++    ms_put(s, stream.data(), 4 * stream.size());
++    ms_put(s, write.data(), 4 * write.size());
++    if (R > 0) {
++        if (has_resid) {
++            ms_put(s, resid.data(), 4 * resid.size());
++        }
++        ms_put(s, lens_ids.data(), 4 * lens_ids.size());
++        ms_put(s, lens_lp.data(), 4 * lens_lp.size());
++        ms_put(s, jl_ids.data(), 4 * jl_ids.size());
++        ms_put(s, jl_lp.data(), 4 * jl_lp.size());
++        ms_put(s, top_ids.data(), 4 * top_ids.size());
++        ms_put(s, top_lp.data(), 4 * top_lp.size());
++        ms_put(s, ent.data(), 4 * ent.size());
++        ms_put(s, at.data(), 4 * at.size());
++        if (na) {
++            const uint32_t ah[] = { na, A, C, 1 };      // NR: one row, the last
++            ms_put(s, ah, sizeof(ah));
++            ms_put(s, a_layers.data(), 4 * a_layers.size());
++            ms_put(s, a_src.data(), 4 * a_src.size());
++            ms_put(s, a_w.data(), 4 * a_w.size());
++            ms_put(s, a_ent.data(), 4 * a_ent.size());
++            ms_put(s, c_src.data(), 4 * c_src.size());
++            ms_put(s, c_w.data(), 4 * c_w.size());
++            ms_put(s, &c_ent, 4);
++        }
++    }
++
++    // next_lp: this decode's prompt rows from nx_from to the prompt's last but one, each its next token's
++    // log-probability and top 10 (rows the server made outputs: ms_scope_out_row)
++    const int64_t nx0 = std::max<int64_t>(pos0, s.nx_from), nx1 = std::min<int64_t>(pos0 + T, (int64_t) s.n_prompt - 1);
++    if (s.nx_from >= 0 && nx0 < nx1) {
++        const uint32_t n = (uint32_t) (nx1 - nx0), nk = 10;
++        std::vector<float> lp(n), tlp((size_t) n * nk);
++        std::vector<int32_t> tids((size_t) n * nk), next(1);
++        for (uint32_t i = 0; i < n; i++) {
++            const int64_t p = nx0 + i;
++            const float * z = view.tokens[first + (p - pos0)].output ? llama_get_logits_ith(ctx, first + (int) (p - pos0))
++                                                                      : nullptr;
++            if (!z) {
++                return ms_stop(s, "a next_lp row has no logits");
++            }
++            float e;
++            next[0] = s.prompt[p + 1];
++            ms_dist(z, V, nk, tids.data() + (size_t) i * nk, tlp.data() + (size_t) i * nk, &e, next, &lp[i]);
++        }
++        ms_record(s, "NXLP", 8 + 4 * n);
++        ms_u32(s, (uint32_t) nx0);
++        ms_u32(s, n);
++        ms_put(s, lp.data(), 4 * lp.size());
++        ms_record(s, "NXTK", 12 + 8 * n * nk);
++        ms_u32(s, (uint32_t) nx0);
++        ms_u32(s, n);
++        ms_u32(s, nk);
++        ms_put(s, tids.data(), 4 * tids.size());
++        ms_put(s, tlp.data(), 4 * tlp.size());
++    }
++    ms_flush(s);
++}
++
++void ms_scope_rows(llama_context * ctx, int id_slot, const common_batch & view) {
++    auto it = g_slots.find(id_slot);
++    if (it != g_slots.end() && it->second.fp && !it->second.stopped) {
++        ms_step(ctx, it->second, id_slot, view);
++    }
++}
++
++bool ms_scope_last_row(llama_context * ctx, int id_slot, bool has_rows, bool can_split, bool & checkpoint) {
++    auto it = g_slots.find(id_slot);
++    if (it == g_slots.end() || it->second.pending.add.empty()) {
++        return false;
++    }
++    if (can_split) {
++        return true;   // the batch ends here; the row comes back first in the next one
++    }
++    // decode-only: the vector from this row on (the prompt's last, read alone); the rows before were read without it
++    ms_slot & s = it->second;
++    const llama_model * model = llama_get_model(ctx);
++    const char * why = has_rows ? "the prompt's last row cannot be read on its own" : nullptr;
++    if (!why && !ms_cvec(ctx, &s.pending, ms_hc(model) * llama_model_n_embd(model), llama_model_n_layer(model))) {
++        why = "the control vector was not set";
++    }
++    if (why) {
++        LOG_ERR("metalscope: %s; the reply is served without steering\n", why);
++        ms_key k;                     // the reply was served unsteered: the slot's key says so (the lookup as read)
++        k.lookup_off = g_keys[id_slot].lookup_off;
++        g_keys[id_slot] = k;
++        ms_stop(s, why);
++    } else {
++        checkpoint = false;           // decode-only: the next request reads the prompt afresh (the steer rule)
++    }
++    s.pending = ms_cv();
++    return false;
++}
++
++void ms_scope_close(llama_context * ctx, int id_slot, const llama_tokens & tokens, int n_prompt, int n_gen,
++                    llama_token sampled, const char * finish) {
++    auto it = g_slots.find(id_slot);
++    if (it == g_slots.end()) {
++        return;
++    }
++    ms_slot & s = it->second;
++    const llama_model * model = llama_get_model(ctx);
++    const int L = llama_model_n_layer(model), W = ms_hc(model) * llama_model_n_embd(model);
++    if (s.fp) {
++        if (s.rsum && !s.stopped) {
++            const uint64_t bytes = 12 + 4ull * L + 8ull * L * W;
++            if (bytes <= UINT32_MAX) {
++                std::vector<float> sum(s.sum.begin(), s.sum.end());
++                ms_record(s, "RSUM", (uint32_t) bytes);
++                ms_u32(s, (uint32_t) L);
++                ms_u32(s, (uint32_t) W);
++                ms_u32(s, s.sink);
++                ms_put(s, s.rsum_n.data(), 4 * s.rsum_n.size());
++                ms_put(s, sum.data(), 4 * sum.size());
++                ms_put(s, s.last.data(), 4 * s.last.size());
++            }
++        }
++        // the reply: the tokens fed past the prompt, and the last one sampled when it was not fed (the stop token)
++        std::vector<int32_t> reply;
++        if ((int) tokens.size() > n_prompt) {
++            reply.assign(tokens.begin() + n_prompt, tokens.end());
++        }
++        if ((int) reply.size() < n_gen && sampled != LLAMA_TOKEN_NULL) {
++            reply.push_back(sampled);
++        }
++        std::string fin = finish;
++        if (s.stopped) {
++            fin += "; trace stopped: " + s.why;
++        }
++        ms_record(s, "END_", 8 + 4 * (uint32_t) reply.size() + (uint32_t) fin.size());
++        ms_u32(s, (uint32_t) reply.size());
++        ms_put(s, reply.data(), 4 * reply.size());
++        ms_u32(s, (uint32_t) fin.size());
++        ms_put(s, fin.data(), fin.size());
++        fclose(s.fp);
++    }
++    ms_cvec(ctx, nullptr, W, L);
++    g_slots.erase(it);   // the layer inputs stay on: the next request that is not traced turns them off (ms_scope_open)
++    ms_attn_sync();
++}
++
++void ms_scope_halt(int id_slot, const char * why) {
++    auto it = g_slots.find(id_slot);
++    if (it != g_slots.end()) {
++        ms_stop(it->second, why);
++    }
++}
++
++void ms_scope_shutdown() {
++    for (auto & [id, s] : g_slots) {
++        if (s.fp) {
++            fclose(s.fp);
++        }
++    }
++    g_slots.clear();
++    g_keys.clear();
++    g_cvec_on = g_inp_on = g_ple_off = g_out_all = false;   // the context's, gone with it
++    g_route_k = -1;
++    g_ctx     = nullptr;
++    g_n_layer = 0;
++    g_n_embd  = 0;
++    ms_jlens_free();
++    ms_head & h = g_head;
++    if (h.sched) {
++        ggml_backend_sched_free(h.sched);
++    }
++    for (ggml_backend_t b : h.backends) {
++        ggml_backend_free(b);
++    }
++    h = ms_head();
++}
+diff --git a/tools/server/ms-scope.h b/tools/server/ms-scope.h
+new file mode 100644
+index 000000000..629f64365
+--- /dev/null
++++ b/tools/server/ms-scope.h
+@@ -0,0 +1,107 @@
++#pragma once
++
++// metalscope's hooks in llama-server: one request's capture and steering, driven by the request's "scope" object,
++// which metalscope's proxy sets. Without the environment variable METALSCOPE_SCOPE_DIR every "scope" is ignored and
++// the hooks cost nothing.
++//
++//   "scope": {"trace": "/abs/file", "steer": "/abs/file", "steer_decode_only": false, "fresh": false,
++//             "topk": 10, "rsum": {"sink": 4}, "logit_ids": [id, ...], "lens": [layer, ...], "jlens": "/abs/file",
++//             "next_lp": 1, "lookup": true, "attn": 25}
++//
++// trace: the capture file written for the request (metalscope's format 6, ms-scope.cpp); lens: the layers the logit
++// lens reads on the head rows; jlens: a J-lens file (DS4JLENS) read beside it; steer: a steering file
++// (DS4STEER version 2: per layer, the vector added to the residual after that layer, layers 1 and up, and directions
++// projected out of it before the add), applied as the context's control vector, to every row or with
++// steer_decode_only from the prompt's last row on (that row read in a decode of its own: ms_scope_split); fresh:
++// read the whole prompt; next_lp: from that prompt position on, each prompt row's next-token log-probability and top
++// 10 (NXLP, NXTK: every such row an output, ms_scope_out_row); lookup false: the model's n-gram lookup left out
++// (qwen4exp's PLE). Every file must lie in METALSCOPE_SCOPE_DIR. One slot (-np 1) and no prompt cache (--cache-ram 0):
++// a slot's prompt is kept only for a request under the same steering and lookup (ms_scope_begin), and that rule knows
++// the slot, not the prompt cache or a restored slot.
++
++#include "server-task.h"
++
++#include <vector>
++
++// The request's "scope" checked: its files inside METALSCOPE_SCOPE_DIR and resolved, the steering file readable, the
++// logit ids inside the vocabulary; {} without METALSCOPE_SCOPE_DIR. Throws on a bad one (the request is refused).
++json ms_scope_parse(const json & scope, const llama_vocab * vocab);
++
++// The engine side, keyed on the slot id (ms-scope.cpp).
++bool ms_scope_open(llama_context * ctx, int id_slot, const json & scope, const llama_tokens * prompt);
++bool ms_scope_any();
++bool ms_scope_on(int id_slot);
++// The batch loop, as it adds a prompt row at pos: true to make it an output (scope next_lp: its next token's
++// log-probability is read)
++bool ms_scope_out_row(int id_slot, llama_pos pos);
++void ms_scope_rows(llama_context * ctx, int id_slot, const common_batch & view);
++bool ms_scope_last_row(llama_context * ctx, int id_slot, bool has_rows, bool can_split, bool & checkpoint);
++void ms_scope_close(llama_context * ctx, int id_slot, const llama_tokens & tokens, int n_prompt, int n_gen,
++                    llama_token sampled, const char * finish);
++void ms_scope_halt(int id_slot, const char * why);
++// The context and model going (server_context_impl::destroy: exit, or the server sleeping): the lenses' scheduler,
++// backends and J-lens freed (Metal's device asserts at exit that no buffer is left), and the state of that context
++// forgotten (a context made after it reads no layer inputs until a traced request turns them on).
++void ms_scope_shutdown();
++
++// The hooks server-context.cpp calls, over its slot type.
++
++// launch_slot_with_task, after its last early return: capture and steering for the task; the slot's prompt is
++// cleared when it was read under other steering (or either is decode-only, or the scope asks for it fresh). With an
++// mmproj loaded every prompt is multimodal (even a text-only one): it has no token list (get_tokens asserts), so it is
++// steered but not traced (ms_scope_open).
++template <class Slot>
++void ms_scope_begin(llama_context * ctx, Slot & slot, server_task & task) {
++    if (ms_scope_open(ctx, slot.id, task.params.scope, task.tokens.has_mtmd ? nullptr : &task.tokens.get_tokens())) {
++        slot.prompt.clear();
++    }
++    if (ms_scope_on(slot.id)) {
++        task.params.n_cache_reuse = 0;   // no KV shift: a traced row's cell is its position
++    }
++}
++
++// The batch loop, before it adds a prompt row (has_rows: the slot has rows in this batch already): true to end the
++// batch there. A decode-only steer starts at the prompt's last row, as on ds4: that row is read in a decode of its
++// own, the steer set just before it, and no checkpoint made then (the steer rule drops the prompt: it would go unused);
++// a slot that cannot split its prompt is served unsteered, its trace saying so.
++template <class Slot>
++bool ms_scope_split(llama_context * ctx, Slot & slot, bool has_rows, bool & checkpoint) {
++    return ms_scope_any() && slot.prompt.n_tokens() + 1 == slot.task->n_tokens() &&
++           ms_scope_last_row(ctx, slot.id, has_rows, has_rows && slot.can_split(), checkpoint);
++}
++
++// After each successful decode of a view (rendered from the server's batch): the traced slots' rows.
++template <class Slots>
++void ms_scope_decoded(llama_context * ctx, Slots & slots, const common_batch & view) {
++    if (!ms_scope_any()) {
++        return;
++    }
++    for (auto & slot : slots) {
++        if (ms_scope_on(slot.id)) {
++            ms_scope_rows(ctx, slot.id, view);
++        }
++    }
++}
++
++// server_slot::release, the one exit of every request: the end record, then steering off (the layer inputs are turned
++// off by the next request that is not traced). The reply is
++// the slot's tokens past the prompt and, when it sampled one more than it fed, its last sampled token (the stop token).
++template <class Slot>
++void ms_scope_end(Slot & slot) {
++    if (!ms_scope_on(slot.id)) {
++        return;
++    }
++    const bool full = slot.task->n_tokens() >= slot.n_ctx || slot.prompt.n_tokens() + 1 >= slot.n_ctx;
++    const char * finish = slot.stop != STOP_TYPE_NONE ? "done" : full ? "context exceeded" : "cancelled";
++    static const llama_tokens none;   // a multimodal prompt: never traced (ms_scope_begin), its tokens not needed
++    ms_scope_close(slot.ctx_tgt, slot.id, slot.prompt.tokens.has_mtmd ? none : slot.prompt.tokens.get_tokens(),
++                   slot.task->n_tokens(),
++                   (int) slot.stats.n_gen, slot.sampled, finish);
++}
++
++// A part of the request the capture does not record (an image chunk decoded on its own): the trace stops there
++// (its end record says why); steering goes on.
++template <class Slot>
++void ms_scope_stop(const Slot & slot, const char * why) {
++    ms_scope_halt(slot.id, why);
++}
+diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
+index 1724a6702..5d47fb6e4 100644
+--- a/tools/server/server-chat.cpp
++++ b/tools/server/server-chat.cpp
+@@ -643,7 +643,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+     }
+ 
+     // Pass through common params
+-    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot"}) {
++    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot", "scope"}) {
+         if (body.contains(key)) {
+             oai_body[key] = body.at(key);
+         }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d6be6561b..ef6940386 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -12,6 +12,7 @@
+ #include "server-schema.h"
+ #include "server-slot-sched.h"
+ #include "server-stream.h"
++#include "ms-scope.h"
+ 
+ #include "build-info.h"
+ #include "common.h"
+@@ -686,6 +687,7 @@ struct server_slot {
+     void release() {
+         if (is_processing()) {
+             GGML_ASSERT(task);
++            ms_scope_end(*this); // metalscope: the request's end record; steering and capture off
+ 
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+ 
+@@ -1169,6 +1171,7 @@ private:
+     int64_t t_last_load_progress_ms = 0;
+ 
+     void destroy() {
++        ms_scope_shutdown(); // metalscope: its lens buffers and backends freed, its state of this context forgotten
+         spec.reset();
+         spec_init.reset();
+ 
+@@ -2092,6 +2095,8 @@ private:
+             slot.smpl.reset();
+         }
+ 
++        ms_scope_begin(ctx_tgt, slot, task); // metalscope: capture and steering; the steer rule may clear the prompt
++
+         // the per-request limit takes priority over the global one
+         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+ 
+@@ -4403,6 +4408,7 @@ private:
+                         // process the mtmd chunk
+                         // note: it submits its own decode, potentially be async
+                         //       so the timing is queued and flushed on the next sync
++                        ms_scope_stop(slot, "image input"); // metalscope: an image decoded on its own is not recorded
+                         metrics_pre_decode();
+ 
+                         // encode on the worker thread, so we can still handle metrics tasks
+@@ -4464,13 +4470,17 @@ private:
+                             break;
+                         }
+ 
++                        if (ms_scope_split(ctx_tgt, slot, batch.size() > n_tokens_prev, do_checkpoint)) {
++                            break; // metalscope: a decode-only steer starts at the prompt's last row, read on its own
++                        }
++
+                         // embedding requires all tokens in the batch to be output;
+                         // MTP also wants logits at every prompt position so the
+                         // streaming hook can mirror t_h_nextn into ctx_dft.
+                         add_ok &= batch.add(slot.id,
+                             cur_tok,
+                             /* pos       = */ slot.prompt.tokens.pos_next(),
+-                            /* output    = */ slot.need_embd(),
++                            /* output    = */ slot.need_embd() || ms_scope_out_row(slot.id, slot.prompt.tokens.pos_next()),
+                             /* is_prompt = */ true);
+                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
+                         slot.prompt.tokens.push_back(cur_tok);
+@@ -4727,6 +4737,7 @@ private:
+             // success, apply batch metrics
+             metrics_post_decode(off, batch.view.size(), has_output);
+         }
++        ms_scope_decoded(ctx_tgt, slots, batch.view); // metalscope: this view's rows of a traced request
+ 
+         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+         //       for now, always re-evaluate for simplicity
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e983d..b1bc60ff9 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -1,4 +1,5 @@
+ #include "server-schema.h"
++#include "ms-scope.h"
+ 
+ #include "json-schema-to-grammar.h"
+ 
+@@ -239,6 +240,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+             ctx.params.lora = parse_lora_request(lora);
+         }));
+ 
++    add((new field_json("scope"))->set_desc("metalscope: capture and steering for this request (ms-scope.h)")
++        ->set_handler([&](field_eval_context & ctx, const json & data) { ctx.params.scope = ms_scope_parse(data.at("scope"), ctx.vocab); }));
++
+     // sequence breakers for DRY
+     // Currently, this is not compatible with TextGen WebUI, Koboldcpp and SillyTavern format
+     // Ref: https://github.com/oobabooga/text-generation-webui/blob/d1af7a41ade7bd3c3a463bfa640725edb818ebaf/extensions/openai/typing.py#L39
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 865b4c94c..2f6e9e59d 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -95,6 +95,7 @@ struct task_params {
+     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
+ 
+     std::map<int, float> lora; // mapping adapter ID -> scale
++    json scope; // metalscope: the request's checked "scope" (ms-scope.h), {} if none
+ 
+     std::vector<std::string> antiprompt;
+     std::vector<std::string> response_fields;
+-- 
+2.50.1 (Apple Git-155)
+

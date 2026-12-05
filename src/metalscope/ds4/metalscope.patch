@@ -1,4 +1,4 @@
-From 7a6ca9ef9b673fb02b314569215ea00ff5dc26bf Mon Sep 17 00:00:00 2001
+From 4872f294c0fd4782d98095ff7f7a5e167d87ebca Mon Sep 17 00:00:00 2001
 From: Nicolas Anastassacos <32364276+nanastassacos@users.noreply.github.com>
 Date: Wed, 21 Oct 2026 23:28:20 +0100
 Subject: [PATCH] metalscope: per-request capture and steering for Qwen3.8 and
@@ -29,35 +29,62 @@ The files a scope names must resolve inside DIR, and the trace is created new (a
 refused). A trace that stops partway says why after END_'s finish; one whose write failed has no END_.
 
 The code lives in its own files, included as text where it hooks in: ds4_scope.inc (capture),
-ds4_scope_ds41.inc and ds4_scope_qwen4.inc (graph hooks), ds4_scope_session.inc (session API,
+ds4_scope_ds41.inc and ds4_scope_qwen4.inc (graph hooks), ds4_scope_attn.inc (live attention),
+ds4_scope_session.inc (session API,
 ds4_scope.h), ds4_metal_scope.inc and metal/scope.metal (kernels, ds4_gpu_scope.h),
 ds4_server_scope.inc and ds4_server_scope_job.inc (server), tests/ds4_scope_test.inc.
 
 The new files (ds4_scope.h, ds4_scope*.inc, ds4_gpu_scope.h, ds4_metal_scope.inc, ds4_server_scope*.inc,
 metal/scope.metal, tests/ds4_scope_test.inc) are contributed under ds4's MIT licence (LICENSE).
+
+A traced request with "attn": A (0 to 64) records the attention of every kept head row of a STEP (STEP flag
+128, NR = R rows: each accepted row of an MTP verify). The engine's attention kernels keep an online softmax and store no
+probabilities, so after each attention layer, inside the forward's batch, metalscope's kernels recompute each head
+row's attention over exactly the keys the engine gave it: Qwen3.8 positions 0..pos while dense, else the engine's
+own QSA selection (a 3-row verify's selection that its last sub-batch overwrote is made again by the engine's own
+index kernels from the same inputs); V4.1 decode rows (not a prompt sweep's, whose queries the layer's experts
+overwrite) the raw ring and the indexer's compressed rows, a compressed row standing at the first position it pools.
+Per row: each head's logits (one simdgroup a key; Qwen3.8 reads each key row once for the 12 query heads that
+share it, V4.1 each latent row once per 16 of its 64 heads), each
+head's softmax with its sink in the denominator and its entropy, the head mean; only those means, the keys'
+positions and the per-head statistics are read back. The host sums keys at one position and writes each layer's top
+A, the heads' mean entropy and the layers' mean row's top 40 and entropy, as llama-server's patch does.
+Each recorded row is checked against what the engine guarantees its keys (its own position, nothing past it,
+Qwen3.8's exact count; the logits kernels read no K or compressed row past those that exist, such a key
+is position -1), so a copy of ds4.c's arithmetic that drifts is caught; then, as when a staging
+allocation or kernel encoding fails, the attention capture stops for the request (logged) and the trace goes on
+without flag 128. A V4.1 decode forward that reads no output head (a prompt row fed alone) stages none.
+DS4_SCOPE_ATTN_CHECK=1 (debug only: it ends the forward's command batch at every attention layer, changing the
+engine's batching) checks every captured row against a CPU reference in double from the same q, keys and values:
+the decode rows' attention output matches the engine's own to about 1e-6 (Flash Next and V4.1).
+The only ds4.c changes are the arguments of three existing metalscope calls (qwen4_scope_layer for scope_layer;
+ds41_scope_layer takes the model and the layer, for the sinks; ds41_scope_step_in whether the forward reads
+the head).
 ---
  ds4.c                    | 114 +++++-
  ds4.h                    |   1 +
  ds4_gpu.h                |   2 +
- ds4_gpu_scope.h          |  67 ++++
+ ds4_gpu_scope.h          |  97 +++++
  ds4_metal.m              |   3 +
- ds4_metal_scope.inc      | 330 +++++++++++++++++
- ds4_scope.h              |  57 +++
- ds4_scope.inc            | 750 +++++++++++++++++++++++++++++++++++++++
- ds4_scope_ds41.inc       | 123 +++++++
- ds4_scope_qwen4.inc      | 149 ++++++++
- ds4_scope_session.inc    | 531 +++++++++++++++++++++++++++
+ ds4_metal_scope.inc      | 506 +++++++++++++++++++++++++
+ ds4_scope.h              |  59 +++
+ ds4_scope.inc            | 792 +++++++++++++++++++++++++++++++++++++++
+ ds4_scope_attn.inc       | 279 ++++++++++++++
+ ds4_scope_ds41.inc       | 243 ++++++++++++
+ ds4_scope_qwen4.inc      | 354 +++++++++++++++++
+ ds4_scope_session.inc    | 539 ++++++++++++++++++++++++++
  ds4_server.c             |  69 +++-
- ds4_server_scope.inc     | 265 ++++++++++++++
- ds4_server_scope_job.inc | 141 ++++++++
- metal/scope.metal        | 256 +++++++++++++
- tests/ds4_scope_test.inc | 469 ++++++++++++++++++++++++
- tests/ds4_test.c         |   7 +
- 17 files changed, 3308 insertions(+), 26 deletions(-)
+ ds4_server_scope.inc     | 269 +++++++++++++
+ ds4_server_scope_job.inc | 142 +++++++
+ metal/scope.metal        | 497 ++++++++++++++++++++++++
+ tests/ds4_scope_test.inc | 527 ++++++++++++++++++++++++++
+ tests/ds4_test.c         |   8 +
+ 18 files changed, 4475 insertions(+), 26 deletions(-)
  create mode 100644 ds4_gpu_scope.h
  create mode 100644 ds4_metal_scope.inc
  create mode 100644 ds4_scope.h
  create mode 100644 ds4_scope.inc
+ create mode 100644 ds4_scope_attn.inc
  create mode 100644 ds4_scope_ds41.inc
  create mode 100644 ds4_scope_qwen4.inc
  create mode 100644 ds4_scope_session.inc
@@ -67,7 +94,7 @@ metal/scope.metal, tests/ds4_scope_test.inc) are contributed under ds4's MIT lic
  create mode 100644 tests/ds4_scope_test.inc
 
 diff --git a/ds4.c b/ds4.c
-index ae6767c..6ce9327 100644
+index ae6767c..daebfb3 100644
 --- a/ds4.c
 +++ b/ds4.c
 @@ -40962,6 +40962,8 @@ bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *prefix)
@@ -154,7 +181,7 @@ index ae6767c..6ce9327 100644
      const float initial_pre[] = {1, 0, 0, 0};
      bool ok = ds4_gpu_tensor_write(g->pre, 0, initial_pre, sizeof(initial_pre)) &&
          ds4_gpu_begin_commands() && ds41_embed(g, m, w, g->residual, g->x, token, g->pos);
-+    if (ok && g->scope) ok = ds41_scope_step_in(g);    /* metalscope: the streams layer 0 reads */
++    if (ok && g->scope) ok = ds41_scope_step_in(g, logits != NULL);    /* metalscope: the streams layer 0 reads */
      /* Unfused quality kernels bind whole expert tensors. Keep just the current
       * layer mapped, using the same admitted reserve as layer-major prefill. */
      const bool layer_resident = g->streaming && g->quality;
@@ -172,7 +199,7 @@ index ae6767c..6ce9327 100644
              ok = ds41_graph_layer(g, m, l, il, token);
  #endif
          }
-+        if (ok && g->scope) ok = ds41_scope_layer(g, il);    /* metalscope */
++        if (ok && g->scope) ok = ds41_scope_layer(g, m, l, il);    /* metalscope */
          /* TP gates already submit ordered, bounded command buffers; they keep
           * the layer 13 drain. Drain before publishing the token to the CPU. */
          const bool drain = !queue_layers || (g->tp_world == 2 && il == 13) ||
@@ -291,7 +318,7 @@ index ae6767c..6ce9327 100644
                                             (uint64_t)T * DS4_N_EXPERT, il, pos0);
          if (ok && g->dump_prompt_rows) qwen4_graph_dump_last_ffn(g, il, T);
          if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
-+        if (ok && g->scope) ok = scope_layer(g->scope, il, g->R, T, pos0, scope_head, g->selected, g->weights);
++        if (ok && g->scope) ok = qwen4_scope_layer(g, il, T, pos0, scope_head);    /* metalscope */
          QWEN4_PROF(5);
          /* Submit this prefix while the host encodes the remaining layers.
           * Flush keeps the same ordered queue and retains pending buffers;
@@ -515,10 +542,10 @@ index b132328..7aea745 100644
          ds4_gpu_tensor       *weights,
 diff --git a/ds4_gpu_scope.h b/ds4_gpu_scope.h
 new file mode 100644
-index 0000000..a5f7160
+index 0000000..d2a9477
 --- /dev/null
 +++ b/ds4_gpu_scope.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,97 @@
 +#ifndef DS4_GPU_SCOPE_H
 +#define DS4_GPU_SCOPE_H
 +
@@ -583,6 +610,36 @@ index 0000000..a5f7160
 +        uint32_t              rows,
 +        ds4_gpu_tensor       *out,
 +        uint32_t              out_off);
++
++/* Live attention (scope attn), beside the engine's own attention: a query row's logits, [n_head][nk] f32 at element
++ * logits_off of a [rows][n_head][nk] scratch, its keys' positions pos[pos_off ..] (i32) and their count cnt[cnt_off]
++ * (u32).  Qwen3.8: q (the row at q_off: [n_head][head_dim], RoPE'd) . K f16 [cap][n_head_kv][head_dim] times scale,
++ * over keys 0 .. dense_n - 1, or (dense_n 0) the selection sel[sel_off .. + n_sel[n_sel_off]); a key at or past
++ * k_rows is not read (its position -1). */
++int ds4_gpu_scope_attn_qk_f16_tensor(
++        const ds4_gpu_tensor *q, uint64_t q_off, const ds4_gpu_tensor *k_cache,
++        const ds4_gpu_tensor *sel, uint64_t sel_off, const ds4_gpu_tensor *n_sel, uint64_t n_sel_off,
++        uint32_t dense_n, uint32_t k_rows, uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim, float scale,
++        ds4_gpu_tensor *logits, uint64_t logits_off, uint32_t nk, ds4_gpu_tensor *pos, uint64_t pos_off,
++        ds4_gpu_tensor *cnt, uint64_t cnt_off);
++/* DeepSeek V4.1: one latent key per position (f32 rows; q and K read rounded to f16, as the engine's attention): the
++ * raw ring's n_raw rows from slot ring0 (positions raw_pos0 ..), then n_comp compressed rows, sel[sel_off ..] or
++ * (sel NULL) rows 0 .. n_comp - 1 (position: row * ratio, the first it pools); a row at or past comp_rows is not
++ * read (its position -1). */
++int ds4_gpu_scope_attn_qk_mqa_tensor(
++        const ds4_gpu_tensor *q, uint64_t q_off, const ds4_gpu_tensor *ring, uint32_t ring_cap, uint32_t ring0,
++        uint32_t n_raw, uint32_t raw_pos0, const ds4_gpu_tensor *comp, const ds4_gpu_tensor *sel, uint64_t sel_off,
++        uint32_t n_comp, uint32_t comp_rows, uint32_t ratio, uint32_t n_head, uint32_t head_dim, float scale,
++        ds4_gpu_tensor *logits, uint64_t logits_off, uint32_t nk, ds4_gpu_tensor *pos, uint64_t pos_off,
++        ds4_gpu_tensor *cnt, uint64_t cnt_off);
++/* The softmax of rows rows of those logits (counts cnt[cnt_off ..]; each head's sink, from the model's f32 [n_head] at
++ * sinks_offset, in its denominator when has_sink): hstat[hstat_off ..] [rows][n_head] {max, denominator, entropy over
++ * the keys}, w[w_off ..] [rows][nk] the heads' mean probability of each key. */
++int ds4_gpu_scope_attn_softmax_tensor(
++        const ds4_gpu_tensor *logits, uint32_t n_head, uint32_t nk, uint32_t rows,
++        const ds4_gpu_tensor *cnt, uint64_t cnt_off,
++        const void *model_map, uint64_t model_size, uint64_t sinks_offset, bool has_sink,
++        ds4_gpu_tensor *hstat, uint64_t hstat_off, ds4_gpu_tensor *w, uint64_t w_off);
 +#endif
 +
 +#endif
@@ -609,10 +666,10 @@ index e970477..fb3665d 100644
      if (nth_max > 256u) nth_max = 256u;
 diff --git a/ds4_metal_scope.inc b/ds4_metal_scope.inc
 new file mode 100644
-index 0000000..d847b3a
+index 0000000..3e35c58
 --- /dev/null
 +++ b/ds4_metal_scope.inc
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,506 @@
 +/* metalscope capture and steering: the Metal side of ds4_gpu_scope.h, included
 + * by ds4_metal.m (it uses that file's pipeline and command-buffer helpers);
 + * the kernels are metal/scope.metal. */
@@ -943,12 +1000,188 @@ index 0000000..d847b3a
 +    }
 +    return 1;
 +}
++
++/* metalscope live attention (metal/scope.metal): a query row's logits over its keys, then the head rows' softmax.
++ * Element offsets: logits [rows][n_head][nk] (the row at logits_off), pos [nk] at pos_off, cnt at cnt_off, then
++ * for rows rows at once hstat [rows][n_head][3] at hstat_off and w [rows][nk] at w_off. */
++#define DS4_SCOPE_ATTN_TILE 64u    /* keys a threadgroup scores: 8 simdgroups x SCOPE_ATTN_KPS */
++
++typedef struct {
++    uint32_t n_head, n_head_kv, head_dim, dense_n, nk, k_rows, pad1;
++    float scale;
++} ds4_gpu_scope_attn_qk_args;
++
++typedef struct {
++    uint32_t n_head, head_dim, hpt, nk, n_raw, ring_cap, ring0, raw_pos0, n_comp, ratio, comp_dense;
++    float scale;
++    uint32_t comp_rows;
++} ds4_gpu_scope_attn_qk_mqa_args;
++
++typedef struct {
++    uint32_t n_head, nk, has_sink, pad;
++} ds4_gpu_scope_attn_softmax_args;
++
++static bool scope_attn_bind(id<MTLComputeCommandEncoder> enc, const ds4_gpu_tensor *t, uint64_t byte_off,
++                            uint64_t need, NSUInteger at) {
++    id<MTLBuffer> buf = t ? ds4_gpu_tensor_buffer(t) : nil;
++    if (!buf || ds4_gpu_tensor_bytes(t) < byte_off + need) return false;
++    [enc setBuffer:buf offset:ds4_gpu_tensor_offset(t) + (NSUInteger)byte_off atIndex:at];
++    return true;
++}
++
++int ds4_gpu_scope_attn_qk_f16_tensor(
++        const ds4_gpu_tensor *q, uint64_t q_off, const ds4_gpu_tensor *k_cache,
++        const ds4_gpu_tensor *sel, uint64_t sel_off, const ds4_gpu_tensor *n_sel, uint64_t n_sel_off,
++        uint32_t dense_n, uint32_t k_rows, uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim, float scale,
++        ds4_gpu_tensor *logits, uint64_t logits_off, uint32_t nk, ds4_gpu_tensor *pos, uint64_t pos_off,
++        ds4_gpu_tensor *cnt, uint64_t cnt_off) {
++    if (!g_initialized && !ds4_gpu_init()) return 0;
++    if (!q || !k_cache || !logits || !pos || !cnt || n_head_kv == 0 || n_head % n_head_kv != 0 ||
++        head_dim % 4u != 0 || head_dim > 512u || nk == 0 || dense_n > nk || !k_rows || (!dense_n && (!sel || !n_sel)))
++        return 0;
++    @autoreleasepool {
++        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_scope_attn_qk_f16");
++        if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256u) return 0;
++        ds4_gpu_kv_norm_task_end_concurrent();
++        int owned = 0;
++        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
++        if (!cb) return 0;
++        const uint32_t group = n_head / n_head_kv, keys = dense_n ? dense_n : nk;
++        ds4_gpu_scope_attn_qk_args args = {
++            .n_head = n_head, .n_head_kv = n_head_kv, .head_dim = head_dim, .dense_n = dense_n, .nk = nk,
++            .k_rows = k_rows, .scale = scale,
++        };
++        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
++        [enc setComputePipelineState:pipeline];
++        [enc setBytes:&args length:sizeof(args) atIndex:0];
++        const bool ok =
++            scope_attn_bind(enc, q, q_off * 4u, (uint64_t)n_head * head_dim * 4u, 1) &&
++            scope_attn_bind(enc, k_cache, 0, (uint64_t)k_rows * n_head_kv * head_dim * 2u, 2) &&
++            scope_attn_bind(enc, dense_n ? q : sel, dense_n ? 0 : sel_off * 4u, dense_n ? 4u : (uint64_t)nk * 4u, 3) &&
++            scope_attn_bind(enc, dense_n ? q : n_sel, dense_n ? 0 : n_sel_off * 4u, 4u, 4) &&
++            scope_attn_bind(enc, logits, logits_off * 4u, (uint64_t)n_head * nk * 4u, 5) &&
++            scope_attn_bind(enc, pos, pos_off * 4u, (uint64_t)nk * 4u, 6) &&
++            scope_attn_bind(enc, cnt, cnt_off * 4u, 4u, 7);
++        if (ok) {
++            [enc setThreadgroupMemoryLength:(NSUInteger)group * head_dim * sizeof(float) atIndex:0];
++            [enc dispatchThreadgroups:MTLSizeMake((keys + DS4_SCOPE_ATTN_TILE - 1u) / DS4_SCOPE_ATTN_TILE, n_head_kv, 1)
++                 threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
++        } else {
++            fprintf(stderr, "ds4: Metal scope attention logits received undersized buffers\n");
++        }
++        ds4_gpu_end_compute_encoder(cb, enc);
++        if (!ds4_gpu_finish_command_buffer(cb, owned, "scope attention logits")) return 0;
++        return ok ? 1 : 0;
++    }
++}
++
++int ds4_gpu_scope_attn_qk_mqa_tensor(
++        const ds4_gpu_tensor *q, uint64_t q_off, const ds4_gpu_tensor *ring, uint32_t ring_cap, uint32_t ring0,
++        uint32_t n_raw, uint32_t raw_pos0, const ds4_gpu_tensor *comp, const ds4_gpu_tensor *sel, uint64_t sel_off,
++        uint32_t n_comp, uint32_t comp_rows, uint32_t ratio, uint32_t n_head, uint32_t head_dim, float scale,
++        ds4_gpu_tensor *logits, uint64_t logits_off, uint32_t nk, ds4_gpu_tensor *pos, uint64_t pos_off,
++        ds4_gpu_tensor *cnt, uint64_t cnt_off) {
++    if (!g_initialized && !ds4_gpu_init()) return 0;
++    if (!q || !ring || !logits || !pos || !cnt || head_dim % 4u != 0 || head_dim > 512u || nk == 0 ||
++        n_raw + n_comp > nk || n_raw + n_comp == 0 || (n_comp && (!comp || !ratio || !comp_rows))) return 0;
++    @autoreleasepool {
++        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_scope_attn_qk_mqa_f32");
++        if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256u) return 0;
++        ds4_gpu_kv_norm_task_end_concurrent();
++        int owned = 0;
++        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
++        if (!cb) return 0;
++        const uint32_t hpt = 16u, n = n_raw + n_comp;
++        ds4_gpu_scope_attn_qk_mqa_args args = {
++            .n_head = n_head, .head_dim = head_dim, .hpt = hpt, .nk = nk, .n_raw = n_raw, .ring_cap = ring_cap,
++            .ring0 = ring0, .raw_pos0 = raw_pos0, .n_comp = n_comp, .ratio = ratio, .comp_dense = sel ? 0u : 1u,
++            .scale = scale, .comp_rows = comp_rows,
++        };
++        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
++        [enc setComputePipelineState:pipeline];
++        [enc setBytes:&args length:sizeof(args) atIndex:0];
++        const bool dense = !n_comp || !sel;
++        const bool ok =
++            scope_attn_bind(enc, q, q_off * 4u, (uint64_t)n_head * head_dim * 4u, 1) &&
++            scope_attn_bind(enc, ring, 0, (uint64_t)ring_cap * head_dim * 4u, 2) &&
++            scope_attn_bind(enc, n_comp ? comp : ring, 0, n_comp ? (uint64_t)comp_rows * head_dim * 4u : 4u, 3) &&
++            scope_attn_bind(enc, dense ? ring : sel, dense ? 0 : sel_off * 4u, dense ? 4u : (uint64_t)n_comp * 4u, 4) &&
++            scope_attn_bind(enc, logits, logits_off * 4u, (uint64_t)n_head * nk * 4u, 5) &&
++            scope_attn_bind(enc, pos, pos_off * 4u, (uint64_t)nk * 4u, 6) &&
++            scope_attn_bind(enc, cnt, cnt_off * 4u, 4u, 7);
++        if (ok) {
++            [enc setThreadgroupMemoryLength:(NSUInteger)hpt * head_dim * sizeof(uint16_t) atIndex:0];
++            [enc dispatchThreadgroups:MTLSizeMake((n + DS4_SCOPE_ATTN_TILE - 1u) / DS4_SCOPE_ATTN_TILE,
++                                                  (n_head + hpt - 1u) / hpt, 1)
++                 threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
++        } else {
++            fprintf(stderr, "ds4: Metal scope attention logits (MQA) received undersized buffers\n");
++        }
++        ds4_gpu_end_compute_encoder(cb, enc);
++        if (!ds4_gpu_finish_command_buffer(cb, owned, "scope attention logits")) return 0;
++        return ok ? 1 : 0;
++    }
++}
++
++int ds4_gpu_scope_attn_softmax_tensor(
++        const ds4_gpu_tensor *logits, uint32_t n_head, uint32_t nk, uint32_t rows,
++        const ds4_gpu_tensor *cnt, uint64_t cnt_off,
++        const void *model_map, uint64_t model_size, uint64_t sinks_offset, bool has_sink,
++        ds4_gpu_tensor *hstat, uint64_t hstat_off, ds4_gpu_tensor *w, uint64_t w_off) {
++    if (!g_initialized && !ds4_gpu_init()) return 0;
++    if (!logits || !cnt || !hstat || !w || n_head == 0 || nk == 0 || rows == 0) return 0;
++    @autoreleasepool {
++        id<MTLComputePipelineState> stats = ds4_gpu_get_pipeline("kernel_scope_attn_stats_f32");
++        id<MTLComputePipelineState> mean = ds4_gpu_get_pipeline("kernel_scope_attn_mean_f32");
++        if (!stats || !mean || stats.maxTotalThreadsPerThreadgroup < 256u) return 0;
++        ds4_gpu_kv_norm_task_end_concurrent();
++        id<MTLBuffer> sbuf = nil;
++        uint64_t inner = 0;
++        if (has_sink) {
++            sbuf = ds4_gpu_wrap_model_range(model_map, model_size, sinks_offset, (uint64_t)n_head * sizeof(float),
++                                            &inner);
++            if (!sbuf) return 0;
++        }
++        int owned = 0;
++        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
++        if (!cb) return 0;
++        ds4_gpu_scope_attn_softmax_args args = { .n_head = n_head, .nk = nk, .has_sink = has_sink ? 1u : 0u };
++        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
++        [enc setComputePipelineState:stats];
++        [enc setBytes:&args length:sizeof(args) atIndex:0];
++        bool ok =
++            scope_attn_bind(enc, logits, 0, (uint64_t)rows * n_head * nk * 4u, 1) &&
++            scope_attn_bind(enc, cnt, cnt_off * 4u, (uint64_t)rows * 4u, 2) &&
++            scope_attn_bind(enc, hstat, hstat_off * 4u, (uint64_t)rows * n_head * 12u, 4);
++        if (ok && sbuf) [enc setBuffer:sbuf offset:(NSUInteger)inner atIndex:3];
++        else if (ok) ok = scope_attn_bind(enc, logits, 0, 4u, 3);
++        if (ok) {
++            [enc setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
++            [enc dispatchThreadgroups:MTLSizeMake(n_head, rows, 1) threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
++        }
++        ds4_gpu_end_compute_encoder(cb, enc);
++        if (ok) {
++            enc = ds4_gpu_compute_encoder(cb);
++            [enc setComputePipelineState:mean];
++            [enc setBytes:&args length:sizeof(args) atIndex:0];
++            ok = scope_attn_bind(enc, logits, 0, (uint64_t)rows * n_head * nk * 4u, 1) &&
++                 scope_attn_bind(enc, cnt, cnt_off * 4u, (uint64_t)rows * 4u, 2) &&
++                 scope_attn_bind(enc, hstat, hstat_off * 4u, (uint64_t)rows * n_head * 12u, 3) &&
++                 scope_attn_bind(enc, w, w_off * 4u, (uint64_t)rows * nk * 4u, 4);
++            if (ok) [enc dispatchThreads:MTLSizeMake(nk, rows, 1) threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
++            ds4_gpu_end_compute_encoder(cb, enc);
++        }
++        if (!ok) fprintf(stderr, "ds4: Metal scope attention softmax received undersized buffers\n");
++        if (!ds4_gpu_finish_command_buffer(cb, owned, "scope attention softmax")) return 0;
++        return ok ? 1 : 0;
++    }
++}
 diff --git a/ds4_scope.h b/ds4_scope.h
 new file mode 100644
-index 0000000..87cd1b2
+index 0000000..e017d66
 --- /dev/null
 +++ b/ds4_scope.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,59 @@
 +#ifndef DS4_SCOPE_H
 +#define DS4_SCOPE_H
 +
@@ -967,6 +1200,7 @@ index 0000000..87cd1b2
 + * ds4_scope.inc. */
 +#define DS4_SCOPE_MAX_LENS 64u      /* logit-lens layers, and J-lens layers */
 +#define DS4_SCOPE_MAX_IDS 256u      /* ids the output is read at (LIDS) */
++#define DS4_SCOPE_MAX_ATTN 64u      /* attention sources a layer a request may ask for (scope attn) */
 +typedef struct {
 +    const char *trace_path;     /* NULL: steering only */
 +    const char *steer_path;     /* NULL: no steering */
@@ -982,6 +1216,7 @@ index 0000000..87cd1b2
 +    bool fresh;                 /* read every prompt row: no reuse of the rows the session holds */
 +    int next_lp;                /* > 0: every prompt row from next_lp - 1 on, its next token's log-probability (NXLP) and top 10 (NXTK; traced; V4.1 feeds those rows one at a time) */
 +    bool lookup_off;            /* the n-gram lookup adds nothing (Qwen3.8's PLE, V4.1's Engram); the session's rows are dropped before and after */
++    int attn;                   /* > 0: each forward's last head row's attention, this many sources a layer (STEP flag 128; traced, <= DS4_SCOPE_MAX_ATTN) */
 +} ds4_scope_cfg;
 +int ds4_session_scope_begin(ds4_session *s, const ds4_scope_cfg *cfg, char *err, size_t errlen);
 +void ds4_session_scope_output(ds4_session *s, int token);
@@ -1008,10 +1243,10 @@ index 0000000..87cd1b2
 +#endif
 diff --git a/ds4_scope.inc b/ds4_scope.inc
 new file mode 100644
-index 0000000..f4c5d21
+index 0000000..4e974d0
 --- /dev/null
 +++ b/ds4_scope.inc
-@@ -0,0 +1,750 @@
+@@ -0,0 +1,792 @@
 +/* =========================================================================
 + * metalscope: per-request capture and steering.
 + * =========================================================================
@@ -1052,7 +1287,8 @@ index 0000000..f4c5d21
 + *     JLNS  u32 nj, u32 layers[nj]                 the J-lens layers read (right after the header)
 + *     LIDS  u32 n, i32 ids[n]                      the ids flags & 64 reads (right after the header)
 + *     PRMT  u32 n, i32 prompt[n]                   the prompt, before its prefill (the last PRMT holds)
-+ *     STEP  u32 pos0, u32 T, u32 flags (1 output, 2 lens, 4 resid norm, 16 J-lens, 64 output at LIDS),
++ *     STEP  u32 pos0, u32 T, u32 flags (1 output, 2 lens, 4 resid norm, 16 J-lens, 64 output at LIDS,
++ *           128 attention),
 + *           u32 R,
 + *           i32 tokens[T], i32 experts[L][T][k], f32 weights[L][T][k],
 + *           f32 stream_norm[L][T][hc],
@@ -1065,6 +1301,9 @@ index 0000000..f4c5d21
 + *           flags & 1: i32 ids[R][topk], f32 logp[R][topk], f32 entropy[R]
 + *                                                  the row's next-token distribution
 + *           flags & 64: f32 logp[R][n]             that distribution at the LIDS ids
++ *           flags & 128: u32 na, u32 A, u32 C, u32 NR, u32 layers[na], then per row (NR = R):
++ *                  i32 src[na][A], f32 w[na][A], f32 ent[na], i32 src_all[C], f32 w_all[C], f32 ent_all
++ *                                                  each kept row's attention (scope attn A; ds4_scope_attn.inc)
 + *     RWND  u32 pos                                the session dropped positions pos..: the rows
 + *                                                  fed there next replace the ones written
 + *     SUFX  u32 pos, u32 n                         n tokens of text the server inserted into the reply at pos
@@ -1185,6 +1424,27 @@ index 0000000..f4c5d21
 +    ds4_gpu_tensor *nx_logits, *nx_stats;
 +    bool lookup_off;                  /* the n-gram lookup adds nothing: Qwen3.8's PLE, V4.1's Engram (the session's
 +                                         rows are dropped at begin and end) */
++    /* Live attention (scope attn, ds4_scope_attn.inc): the head rows' attention at each attention layer of a forward,
++     * staged by the graph hooks in metalscope's own kernels, reduced on the host at the record. */
++    uint32_t attn_top;                /* A: sources a layer the record keeps (0: off) */
++    uint32_t attn_staged;             /* attention layers staged in this forward: attn_layer[0 .. attn_staged) */
++    uint32_t attn_rows;               /* ... each for the forward's last attn_rows rows (its head rows) */
++    uint32_t attn_layer[DS4_MAX_LAYER];
++    uint32_t attn_nl, attn_heads, attn_nk;  /* what the staging is sized for: layers, heads, keys a row */
++    ds4_gpu_tensor *attn_logits;      /* [HR][heads][nk] f32 scratch: a layer's head rows */
++    ds4_gpu_tensor *attn_pos;         /* [nl][HR][nk] i32: each key's position */
++    ds4_gpu_tensor *attn_w;           /* [nl][HR][nk] f32: the heads' mean probability */
++    ds4_gpu_tensor *attn_cnt;         /* [nl][HR] u32: keys */
++    ds4_gpu_tensor *attn_hstat;       /* [nl][HR][heads][3] f32: max, denominator, entropy */
++    ds4_gpu_tensor *attn_resel[5];    /* Qwen3.8: a selection the engine overwrote, made again (qwen4_scope_attn) */
++    uint32_t *attn_acc;               /* host: [2][attn_acc_cap] position indexes (scope_attn_host) */
++    uint32_t attn_acc_cap;
++    struct scope_attn_rec *attn_rec;  /* host: [DS4_SCOPE_HEAD_ROWS] the record's rows' attention (scope_attn_rows) */
++    /* What the staged rows' keys must look like (scope_attn_reduce): head row r is at position attn_row0 + r and
++     * attends its own position, nothing past it, and attn_expect[r] keys at every layer (0: any count). */
++    uint32_t attn_row0;
++    uint32_t attn_expect[DS4_SCOPE_HEAD_ROWS];
++    bool attn_no_head;                /* V4.1: this decode forward reads no output head (no record row): none staged */
 +};
 +#define DS4_SCOPE_NX_TILE 256u
 +#define DS4_SCOPE_NX_TOP 10u
@@ -1252,7 +1512,10 @@ index 0000000..f4c5d21
 +                            &sc->mixed, &sc->mixed_save,
 +                            &sc->lens_in, &sc->lens_x, &sc->lens_logits, &sc->stats, &sc->steer_vec,
 +                            &sc->jlens_w,
-+                            &sc->rsum, &sc->rsum_last, &sc->rem_q, &sc->nx_logits, &sc->nx_stats};
++                            &sc->rsum, &sc->rsum_last, &sc->rem_q, &sc->nx_logits, &sc->nx_stats,
++                            &sc->attn_logits, &sc->attn_pos, &sc->attn_w, &sc->attn_cnt, &sc->attn_hstat,
++                            &sc->attn_resel[0], &sc->attn_resel[1], &sc->attn_resel[2], &sc->attn_resel[3],
++                            &sc->attn_resel[4]};
 +    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
 +        ds4_gpu_tensor_free(*t[i]);
 +        *t[i] = NULL;
@@ -1262,6 +1525,7 @@ index 0000000..f4c5d21
 +    free(sc->jlens_path);
 +    sc->jlens_path = NULL;
 +    sc->n_jlens = sc->rem_q_rows = sc->before_rows = 0;
++    sc->attn_nl = sc->attn_heads = sc->attn_nk = sc->attn_staged = 0;
 +    sc->jlens_on = false;
 +    sc->rsum_on = false;
 +}
@@ -1269,6 +1533,8 @@ index 0000000..f4c5d21
 +static void scope_destroy(ds4_scope *sc) {
 +    scope_free_gpu(sc);
 +    free(sc->host);
++    free(sc->attn_acc);
++    free(sc->attn_rec);
 +    free(sc->nx_prompt);
 +    ds4_tokens_free(&sc->out);
 +    free(sc);
@@ -1495,6 +1761,8 @@ index 0000000..f4c5d21
 +    scope_flush(sc);
 +}
 +
++#include "ds4_scope_attn.inc"
++
 +/* After a traced forward's batch completed: one STEP record from the staging
 + * (see above), for its first keep rows (an MTP verify keeps the accepted
 + * ones; else keep = T).  logits: the host output logits of the forward's
@@ -1514,13 +1782,17 @@ index 0000000..f4c5d21
 +    const uint32_t R = keep > first ? keep - first : 0u;
 +    const bool head = R > 0, lens = head && nl > 0, out = head && logits != NULL && sc->staged_output;
 +    const bool jl = head && nj > 0, lids = out && sc->n_ids > 0;
-+    const uint32_t flags = (out ? 1u : 0u) | (lens ? 2u : 0u) | (head ? 4u : 0u) | (jl ? 16u : 0u) | (lids ? 64u : 0u);
++    /* the attention of every kept head row (the first R of HR are kept): sc->attn_rec[0 .. R) */
++    const bool at = head && sc->attn_top && scope_attn_rows(sc, HR, R);
++    const uint32_t flags = (out ? 1u : 0u) | (lens ? 2u : 0u) | (head ? 4u : 0u) | (jl ? 16u : 0u) | (lids ? 64u : 0u) |
++                           (at ? 128u : 0u);
 +    uint64_t bytes = 16u + 4u * (uint64_t)keep + 8u * (uint64_t)L * keep * k + 8u * (uint64_t)L * keep * hc;
 +    if (head) bytes += 4u * (uint64_t)R * L;
 +    if (lens) bytes += 8u * (uint64_t)R * nl * K;
 +    if (jl) bytes += 8u * (uint64_t)R * nj * K;
 +    if (out) bytes += (uint64_t)R * (8u * K + 4u);
 +    if (lids) bytes += 4u * (uint64_t)R * sc->n_ids;
++    if (at) bytes += scope_attn_bytes(sc->attn_rec, R);
 +    if (bytes > UINT32_MAX) {
 +        scope_fail(sc, "record too large");
 +        return;
@@ -1606,6 +1878,11 @@ index 0000000..f4c5d21
 +            for (uint32_t j = 0; j < n; j++) lp[(uint64_t)r * n + j] = logits[(uint64_t)r * V + sc->ids[j]] - lse;
 +        }
 +        scope_put(sc, lp, (size_t)R * n * sizeof(float));
++    }
++    if (at) {
++        /* per row, each attention layer's top A and its heads' mean entropy, then the layers' mean row's top C and
++         * entropy */
++        scope_attn_put(sc, sc->attn_rec, R);
 +    }
 +    scope_flush(sc);
 +    sc->staged_head = sc->staged_output = false;
@@ -1762,12 +2039,297 @@ index 0000000..f4c5d21
 +}
 +
 +#endif /* DS4_NO_GPU */
+diff --git a/ds4_scope_attn.inc b/ds4_scope_attn.inc
+new file mode 100644
+index 0000000..2287271
+--- /dev/null
++++ b/ds4_scope_attn.inc
+@@ -0,0 +1,279 @@
++/* metalscope live attention (scope attn A): the attention of each of a
++ * forward's kept head rows (each chose the next token), as STEP flag 128.
++ * Included by ds4_scope.inc.
++ *
++ * The engine's attention kernels keep an online softmax and store no
++ * probabilities, so the graph hooks (qwen4_scope_layer, ds41_scope_layer)
++ * recompute each head row's attention after every attention layer, inside
++ * the forward's own batch, in metalscope's kernels (V4.1: decode forwards
++ * only; a prompt sweep's queries are overwritten by the layer's experts before
++ * its end, so its last row records none): the scaled
++ * logits of every head over exactly the keys the engine attended for that row
++ * (Qwen3.8: positions 0 .. pos while dense, else the engine's own selection;
++ * V4.1: the raw window's rows and the compressed rows the indexer chose), each
++ * head's softmax with its sink in the denominator (so a row's weights may sum
++ * to less than 1, as llama.cpp's), its entropy over the keys, and the heads'
++ * mean per key.  Only those means, the keys' positions and the per-head
++ * statistics are kept: [layer][head row][keys], bounded by the sparse budgets.
++ * At the record the host turns them into what llama.cpp's writer records:
++ *   u32 na, u32 A, u32 C, u32 NR, u32 layers[na], then for each kept row
++ *   (NR = R): i32 src[na][A], f32 w[na][A], f32 ent[na], i32 src_all[C],
++ *   f32 w_all[C], f32 ent_all
++ * per attention layer its A heaviest positions (heaviest first, ties by
++ * position; -1 / 0 past its keys) and the heads' mean entropy (nats); then
++ * the layers' mean row (each layer's row by position, summed, over na) and its
++ * C heaviest and entropy.  Keys at the same position (V4.1: a compressed row
++ * stands at its first position, row * ratio, and may meet a raw row) are
++ * summed into it: a position's weight, not a cell's.  The per-layer entropy is
++ * over the engine's keys (cells) as it computes them. */
++#define DS4_SCOPE_ATTN_ALL 40u
++
++typedef struct scope_attn_rec {
++    uint32_t na, A, C;
++    uint32_t layers[DS4_MAX_LAYER];
++    int32_t src[DS4_MAX_LAYER * DS4_SCOPE_MAX_ATTN];
++    float w[DS4_MAX_LAYER * DS4_SCOPE_MAX_ATTN];
++    float ent[DS4_MAX_LAYER];
++    int32_t src_all[DS4_SCOPE_ATTN_ALL];
++    float w_all[DS4_SCOPE_ATTN_ALL];
++    float ent_all;
++} scope_attn_rec;
++
++/* The attention capture stops for the rest of the request (logged; the trace goes on without flag 128): a staging
++ * allocation or kernel encoding failed, or a row's keys broke what the engine's selection guarantees (a copy of the
++ * engine's arithmetic has drifted from ds4.c). */
++static void scope_attn_drop(ds4_scope *sc, const char *why) {
++    if (!sc->attn_top) return;
++    fprintf(stderr, "ds4: scope: attention capture off for this request: %s\n", why);
++    sc->attn_top = 0;
++    sc->attn_staged = 0;
++}
++
++/* The staging and host buffers given back (a traced request without attn, as the J-lens's). */
++static void scope_attn_release(ds4_scope *sc) {
++    ds4_gpu_tensor **t[] = {&sc->attn_logits, &sc->attn_pos, &sc->attn_w, &sc->attn_cnt, &sc->attn_hstat,
++                            &sc->attn_resel[0], &sc->attn_resel[1], &sc->attn_resel[2], &sc->attn_resel[3],
++                            &sc->attn_resel[4]};
++    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
++        ds4_gpu_tensor_free(*t[i]);
++        *t[i] = NULL;
++    }
++    free(sc->attn_acc);
++    free(sc->attn_rec);
++    sc->attn_acc = NULL;
++    sc->attn_rec = NULL;
++    sc->attn_acc_cap = sc->attn_nl = sc->attn_heads = sc->attn_nk = sc->attn_staged = 0;
++}
++
++/* Element offsets into the staging: slot (attention layer of the forward), head row r < DS4_SCOPE_HEAD_ROWS. */
++static uint64_t scope_attn_at(const ds4_scope *sc, uint32_t slot, uint32_t r) {
++    return ((uint64_t)slot * DS4_SCOPE_HEAD_ROWS + r) * sc->attn_nk;
++}
++
++static uint64_t scope_attn_cnt_at(uint32_t slot, uint32_t r) {
++    return (uint64_t)slot * DS4_SCOPE_HEAD_ROWS + r;
++}
++
++static uint64_t scope_attn_hstat_at(const ds4_scope *sc, uint32_t slot, uint32_t r) {
++    return scope_attn_cnt_at(slot, r) * sc->attn_heads * 3u;
++}
++
++/* Staging for nl attention layers of heads heads, nk keys a row (kept while it fits). */
++static DS4_MAYBE_UNUSED bool scope_attn_fit(ds4_scope *sc, uint32_t nl, uint32_t heads, uint32_t nk) {
++    if (sc->attn_logits && nl <= sc->attn_nl && heads == sc->attn_heads && nk == sc->attn_nk) return true;
++    ds4_gpu_tensor **t[] = {&sc->attn_logits, &sc->attn_pos, &sc->attn_w, &sc->attn_cnt, &sc->attn_hstat};
++    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
++        ds4_gpu_tensor_free(*t[i]);
++        *t[i] = NULL;
++    }
++    const uint64_t rows = (uint64_t)nl * DS4_SCOPE_HEAD_ROWS;
++    sc->attn_logits = ds4_gpu_tensor_alloc((uint64_t)DS4_SCOPE_HEAD_ROWS * heads * nk * 4u);
++    sc->attn_pos = ds4_gpu_tensor_alloc(rows * nk * 4u);
++    sc->attn_w = ds4_gpu_tensor_alloc(rows * nk * 4u);
++    sc->attn_cnt = ds4_gpu_tensor_alloc(rows * 4u);
++    sc->attn_hstat = ds4_gpu_tensor_alloc(rows * heads * 3u * 4u);
++    const bool ok = sc->attn_logits && sc->attn_pos && sc->attn_w && sc->attn_cnt && sc->attn_hstat;
++    sc->attn_nl = ok ? nl : 0u;
++    sc->attn_heads = ok ? heads : 0u;
++    sc->attn_nk = ok ? nk : 0u;
++    if (!ok) scope_attn_drop(sc, "staging allocation failed");
++    return ok;
++}
++
++/* The attention hooks of a forward: whether this one stages (traced, attn on), its staging fitted; a forward's
++ * first attention layer starts the count (begin: attn_staged = 0). */
++static DS4_MAYBE_UNUSED bool scope_attn_on(ds4_scope *sc, uint32_t nl, uint32_t heads, uint32_t nk, uint32_t rows) {
++    if (!sc || !sc->attn_top || !scope_tracing(sc) || rows == 0 || rows > DS4_SCOPE_HEAD_ROWS) return false;
++    if (sc->attn_staged >= nl) return false;          /* more attention layers than the family has: none staged */
++    if (!scope_attn_fit(sc, nl, heads, nk)) return false;
++    sc->attn_rows = rows;
++    return true;
++}
++
++/* The logits of head row r (scratch [HR][heads][nk]): an element offset. */
++static DS4_MAYBE_UNUSED uint64_t scope_attn_logits_at(const ds4_scope *sc, uint32_t r) {
++    return (uint64_t)r * sc->attn_heads * sc->attn_nk;
++}
++
++/* The softmax of a layer's rows head rows (after their logits kernels) into its slot, with the model's sinks when
++ * has_sink. */
++static DS4_MAYBE_UNUSED bool scope_attn_softmax(ds4_scope *sc, uint32_t slot, uint32_t rows, const void *map, uint64_t size,
++                               uint64_t sinks, bool has_sink) {
++#ifdef __APPLE__
++    return ds4_gpu_scope_attn_softmax_tensor(sc->attn_logits, sc->attn_heads, sc->attn_nk, rows, sc->attn_cnt,
++                                             scope_attn_cnt_at(slot, 0), map, size, sinks, has_sink,
++                                             sc->attn_hstat, scope_attn_hstat_at(sc, slot, 0),
++                                             sc->attn_w, scope_attn_at(sc, slot, 0)) != 0;
++#else
++    (void)sc; (void)slot; (void)rows; (void)map; (void)size; (void)sinks; (void)has_sink;
++    return true;
++#endif
++}
++
++/* The k heaviest of n (position, weight) pairs, heaviest first and ties by position (llama.cpp's ms_top_src), into
++ * src/w; -1 / 0 past them.  A weight 0 (or NaN) is no source. */
++static void scope_attn_top(const int32_t *pos, const float *w, uint32_t n, uint32_t k, int32_t *src, float *top) {
++    for (uint32_t j = 0; j < k; j++) {
++        src[j] = -1;
++        top[j] = 0.0f;
++    }
++    uint32_t have = 0;
++    for (uint32_t i = 0; i < n; i++) {
++        const float v = w[i];
++        const int32_t p = pos[i];
++        if (!(v > 0.0f)) continue;    /* a weight 0 (or NaN) is no source, as in ms_top_src */
++        if (have == k &&!(v > top[k - 1u] || (v == top[k - 1u] && p < src[k - 1u]))) continue;
++        uint32_t j = have < k ? have++ : k - 1u;
++        while (j > 0 && (top[j - 1u] < v || (top[j - 1u] == v && src[j - 1u] > p))) {
++            top[j] = top[j - 1u];
++            src[j] = src[j - 1u];
++            j--;
++        }
++        top[j] = v;
++        src[j] = p;
++    }
++}
++
++/* Host scratch for positions < n, all zero between records: per position its index (+ 1) among the layer's unique
++ * positions, and among all layers'.  It grows at least twofold (zeroed), so a growing context reallocates it only
++ * O(log n) times. */
++static void scope_attn_host(ds4_scope *sc, uint32_t n, uint32_t **lay_at, uint32_t **all_at) {
++    if (n > sc->attn_acc_cap) {
++        const uint32_t cap = n > 2u * sc->attn_acc_cap ? (n > 4096u ? n : 4096u) : 2u * sc->attn_acc_cap;
++        free(sc->attn_acc);
++        sc->attn_acc = xcalloc((size_t)cap, 2u * sizeof(uint32_t));
++        sc->attn_acc_cap = cap;
++    }
++    *lay_at = sc->attn_acc;
++    *all_at = sc->attn_acc + sc->attn_acc_cap;
++}
++
++/* Head row r's attention (of HR the forward staged) from the staging, after the batch completed, into out: false
++ * when there is none (attn off, nothing staged, or a staging this record cannot read).  First
++ * the row's keys at every layer against what the engine guarantees them (each attends its own position and nothing
++ * past it; Qwen3.8: the count its dense range or selection has): a mismatch means a copy of ds4.c's arithmetic in
++ * the hooks has drifted, and the capture stops for the request. */
++static bool scope_attn_reduce(ds4_scope *sc, uint32_t HR, uint32_t r, scope_attn_rec *out) {
++    if (!sc->attn_top || !sc->attn_staged || sc->attn_rows != HR || r >= HR) return false;
++    const uint32_t na = sc->attn_staged, A = sc->attn_top, C = DS4_SCOPE_ATTN_ALL, nk = sc->attn_nk;
++    const int32_t *pos = ds4_gpu_tensor_contents(sc->attn_pos);
++    const float *w = ds4_gpu_tensor_contents(sc->attn_w), *hs = ds4_gpu_tensor_contents(sc->attn_hstat);
++    const uint32_t *cnt = ds4_gpu_tensor_contents(sc->attn_cnt);
++    if (!pos || !w || !hs || !cnt) return false;
++    const uint32_t rp = sc->attn_row0 + r, span = rp + 1u;    /* every key is at most the row's own position */
++    for (uint32_t s = 0; s < na; s++) {
++        const uint64_t at = scope_attn_at(sc, s, r);
++        const uint32_t n = cnt[scope_attn_cnt_at(s, r)];
++        bool self = false, ok = n > 0 && n <= nk && (!sc->attn_expect[r] || n == sc->attn_expect[r]);
++        for (uint32_t j = 0; ok && j < n; j++) {
++            ok = pos[at + j] >= 0 && (uint32_t)pos[at + j] <= rp;
++            self = self || (uint32_t)pos[at + j] == rp;
++        }
++        if (!ok || !self) {
++            char why[160];
++            snprintf(why, sizeof(why), "layer %u's keys for position %u (%u, expected %u) are not the engine's",
++                     sc->attn_layer[s], rp, n, sc->attn_expect[r]);
++            scope_attn_drop(sc, why);
++            return false;
++        }
++    }
++    uint32_t *lay_at, *all_at;
++    scope_attn_host(sc, span, &lay_at, &all_at);
++    /* the unique positions of the layer and of all layers, with their sums */
++    int32_t *lpos = scope_host(sc, (size_t)nk * 8u + (size_t)na * nk * 8u);
++    float *lw = (float *)(lpos + nk);
++    int32_t *apos = (int32_t *)(lw + nk);
++    float *aw = (float *)(apos + (size_t)na * nk);
++    uint32_t nall = 0;
++    out->na = na;
++    out->A = A;
++    out->C = C;
++    for (uint32_t s = 0; s < na; s++) {
++        const uint64_t at = scope_attn_at(sc, s, r);
++        const uint32_t n = cnt[scope_attn_cnt_at(s, r)] < nk ? cnt[scope_attn_cnt_at(s, r)] : nk;
++        uint32_t u = 0;
++        for (uint32_t j = 0; j < n; j++) {
++            const uint32_t p = (uint32_t)pos[at + j];
++            if (!lay_at[p]) {
++                lpos[u] = (int32_t)p;
++                lw[u] = 0.0f;
++                lay_at[p] = ++u;
++            }
++            lw[lay_at[p] - 1u] += w[at + j];
++        }
++        for (uint32_t j = 0; j < u; j++) {
++            const uint32_t p = (uint32_t)lpos[j];
++            lay_at[p] = 0;
++            if (!all_at[p]) {
++                apos[nall] = (int32_t)p;
++                aw[nall] = 0.0f;
++                all_at[p] = ++nall;
++            }
++            aw[all_at[p] - 1u] += lw[j];
++        }
++        out->layers[s] = sc->attn_layer[s];
++        scope_attn_top(lpos, lw, u, A, out->src + (uint64_t)s * A, out->w + (uint64_t)s * A);
++        const float *h = hs + scope_attn_hstat_at(sc, s, r);
++        double e = 0.0;
++        for (uint32_t i = 0; i < sc->attn_heads; i++) e += h[3u * i + 2u];
++        out->ent[s] = (float)(e / sc->attn_heads);
++    }
++    double ent = 0.0;
++    for (uint32_t j = 0; j < nall; j++) {
++        all_at[apos[j]] = 0;
++        aw[j] /= (float)na;
++        if (aw[j] > 0.0f) ent -= (double)aw[j] * log((double)aw[j]);
++    }
++    scope_attn_top(apos, aw, nall, C, out->src_all, out->w_all);
++    out->ent_all = (float)ent;
++    return true;
++}
++
++/* The attention of the kept head rows 0 .. R - 1 (of HR) into sc->attn_rec[0 .. R): false unless every one has it. */
++static bool scope_attn_rows(ds4_scope *sc, uint32_t HR, uint32_t R) {
++    if (!sc->attn_top || R == 0 || R > DS4_SCOPE_HEAD_ROWS) return false;
++    if (!sc->attn_rec) sc->attn_rec = xmalloc(DS4_SCOPE_HEAD_ROWS * sizeof(*sc->attn_rec));
++    for (uint32_t r = 0; r < R; r++)
++        if (!scope_attn_reduce(sc, HR, r, sc->attn_rec + r)) return false;
++    return true;
++}
++
++static uint64_t scope_attn_bytes(const scope_attn_rec *a, uint32_t NR) {
++    return 16u + 4u * (uint64_t)a->na +
++           (uint64_t)NR * (8u * (uint64_t)a->na * a->A + 4u * (uint64_t)a->na + 8u * (uint64_t)a->C + 4u);
++}
++
++/* The NR rows of rec, the layers once (every row's are the forward's attention layers). */
++static void scope_attn_put(ds4_scope *sc, const scope_attn_rec *rec, uint32_t NR) {
++    const uint32_t ah[] = {rec->na, rec->A, rec->C, NR};
++    scope_put(sc, ah, sizeof(ah));
++    scope_put(sc, rec->layers, (size_t)rec->na * 4u);
++    for (const scope_attn_rec *a = rec; a < rec + NR; a++) {
++        scope_put(sc, a->src, (size_t)a->na * a->A * 4u);
++        scope_put(sc, a->w, (size_t)a->na * a->A * 4u);
++        scope_put(sc, a->ent, (size_t)a->na * 4u);
++        scope_put(sc, a->src_all, (size_t)a->C * 4u);
++        scope_put(sc, a->w_all, (size_t)a->C * 4u);
++        scope_put(sc, &a->ent_all, 4u);
++    }
++}
 diff --git a/ds4_scope_ds41.inc b/ds4_scope_ds41.inc
 new file mode 100644
-index 0000000..bdf5920
+index 0000000..c1152b3
 --- /dev/null
 +++ b/ds4_scope_ds41.inc
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,243 @@
 +/* metalscope's DeepSeek V4.1 graph hooks (ds4_scope.inc), included by ds4.c
 + * after ds41_moe. */
 +
@@ -1815,23 +2377,142 @@ index 0000000..bdf5920
 +
 +/* A decode forward, after the embedding and inside its batch: the streams
 + * layer 0 reads (staging for its one row). */
-+static bool ds41_scope_step_in(ds41_gpu_graph *g) {
++static bool ds41_scope_step_in(ds41_gpu_graph *g, bool head) {
 +    scope_before_fit(g->scope, 1);
++    g->scope->attn_staged = 0;
++    g->scope->attn_no_head = !head;     /* a prompt row fed alone: its record has no head row for the attention */
 +    return scope_streams_in(g->scope, g->residual, 1);
++}
++
++/* DS4_SCOPE_ATTN_CHECK, debug only: it ends the forward's command batch at every layer, which changes the engine's
++ * batching (submission points, so timing and any batch-dependent path) and is slow; never for serving.  The row's
++ * attention recomputed on
++ * the CPU in double from the same q, ring, compressed rows, selection and sinks (q and keys rounded to f16, as the
++ * engine's attention reads them), against the kernels' logits, log-sum-exp (sink included), entropy and head mean,
++ * and sum_j p_j K_j (V = K) against the engine's attention output on the 448 dims RoPE leaves alone. */
++static DS4_MAYBE_UNUSED bool ds41_scope_attn_check(ds41_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
++                                  uint32_t slot, uint32_t n_raw, uint32_t attended, uint32_t ratio, uint32_t owner) {
++#ifdef __APPLE__
++    ds4_scope *sc = g->scope;
++    const uint32_t H = DS4_N_HEAD, D = DS4_N_HEAD_DIM, nk = sc->attn_nk, pos = g->pos, n = n_raw + attended;
++    if (!ds4_gpu_end_commands()) return false;
++    const float *q = ds4_gpu_tensor_contents(g->q), *ring = ds4_gpu_tensor_contents(g->window[il]);
++    const float *comp = attended ? ds4_gpu_tensor_contents(g->compressed[owner]) : NULL;
++    const int32_t *sel = attended ? ds4_gpu_tensor_contents(g->selected_comp) : NULL;
++    const float *heads = ds4_gpu_tensor_contents(g->heads), *z = ds4_gpu_tensor_contents(sc->attn_logits);
++    const float *w = ds4_gpu_tensor_contents(sc->attn_w), *hs = ds4_gpu_tensor_contents(sc->attn_hstat);
++    const float *sinks = (const float *)((const uint8_t *)m->map + l->attn_sinks->abs_offset);
++    if (!q || !ring || (attended && (!comp || !sel)) || !heads || !z || !w || !hs) {
++        fprintf(stderr, "ds4: scope attn check: buffers are not host-visible\n");
++        return ds4_gpu_begin_commands() != 0;
++    }
++    const float *hst = hs + scope_attn_hstat_at(sc, slot, 0);
++    const uint64_t at = scope_attn_at(sc, slot, 0);
++    const double scale = 1.0 / sqrt((double)D);
++    double *zr = xmalloc((size_t)n * sizeof(double)), *mean = xcalloc(n, sizeof(double));
++    double e_logit = 0, e_lse = 0, e_ent = 0, e_w = 0, e_out = 0, max_out = 0, mass = 0;
++    for (uint32_t h = 0; h < H; h++) {
++        const float *qh = q + (uint64_t)h * D;
++        double mx = sinks[h];
++        for (uint32_t j = 0; j < n; j++) {
++            const float *k = j < n_raw ? ring + (uint64_t)((pos + 1u - n_raw + j) % 128u) * D
++                                       : comp + (uint64_t)sel[j - n_raw] * D;
++            double s = 0;
++            for (uint32_t d = 0; d < D; d++) s += (double)(__fp16)qh[d] * (double)(__fp16)k[d];
++            zr[j] = s * scale;
++            if (zr[j] > mx) mx = zr[j];
++            e_logit = fmax(e_logit, fabs(zr[j] - z[(uint64_t)h * nk + j]));
++        }
++        double s1 = 0, sz = 0;
++        for (uint32_t j = 0; j < n; j++) {
++            s1 += exp(zr[j] - mx);
++            sz += exp(zr[j] - mx) * zr[j];
++        }
++        const double den = s1 + exp(sinks[h] - mx), lse = mx + log(den);
++        const double ent = lse * s1 / den - sz / den;
++        e_lse = fmax(e_lse, fabs(lse - (hst[3u * h] + log((double)hst[3u * h + 1u]))));
++        e_ent = fmax(e_ent, fabs(ent - hst[3u * h + 2u]));
++        mass += s1 / den / H;
++        for (uint32_t d = 0; d < D - 64u; d++) {
++            double acc = 0;
++            for (uint32_t j = 0; j < n; j++) {
++                const float *k = j < n_raw ? ring + (uint64_t)((pos + 1u - n_raw + j) % 128u) * D
++                                           : comp + (uint64_t)sel[j - n_raw] * D;
++                acc += exp(zr[j] - lse) * (double)(__fp16)k[d];
++            }
++            e_out = fmax(e_out, fabs(acc - heads[(uint64_t)h * D + d]));
++            max_out = fmax(max_out, fabs(acc));
++        }
++        for (uint32_t j = 0; j < n; j++) mean[j] += exp(zr[j] - lse) / H;
++    }
++    for (uint32_t j = 0; j < n; j++) e_w = fmax(e_w, fabs(mean[j] - w[at + j]));
++    fprintf(stderr, "ds4: scope attn check: V4.1 layer %u pos %u keys %u (raw %u, compressed %u, ratio %u): "
++            "|dlogit| %.3g |dlse| %.3g |dent| %.3g |dw| %.3g mass %.4f |dout| %.3g of max %.3g\n", il, pos, n, n_raw,
++            attended, ratio, e_logit, e_lse, e_ent, e_w, mass, e_out, max_out);
++    free(zr);
++    free(mean);
++    return ds4_gpu_begin_commands() != 0;
++#else
++    (void)g; (void)m; (void)l; (void)il; (void)slot; (void)n_raw; (void)attended; (void)ratio; (void)owner;
++    return true;
++#endif
++}
++
++/* Live attention (scope attn; ds4_scope_attn.inc) of decode layer il, after the layer and inside its batch: the
++ * row's 64 heads over the keys ds41_attention gave them, the layer's raw ring (its last min(pos + 1, 128) rows) and
++ * the compressed rows the indexer chose (selected_comp, its first min(n_comp, top_k): what the attention reads, and
++ * a non-indexing layer's reuse of the last choice); a compressed row stands at the first position it pools
++ * (row * ratio).  The sinks enter each head's denominator. */
++static bool ds41_scope_attn(ds41_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il) {
++#ifdef __APPLE__
++    ds4_scope *sc = g->scope;
++    /* the ring of 128 raw rows, the owner of the layer's compressed rows, n_comp, attended and n_raw, the scale
++     * 1/sqrt(512): mirrors ds4.c's ds41_attention (its ds4_gpu_dsv41_attention_decode call) and the scale of
++     * ds4_metal.m's ds4_gpu_encode_flash_attention_gathered_heads */
++    const uint32_t H = DS4_N_HEAD, D = DS4_N_HEAD_DIM, top = DS4_N_INDEXER_TOP_K, ring = 128u, pos = g->pos;
++    if (g->tp_world != 1 || !scope_attn_on(sc, sc->n_layer, H, ring + top, 1u)) return true;
++    const uint32_t ratio = ds4_layer_compress_ratio(il);
++    const uint32_t owner = il < 8 ? 0u : il < 14 ? 1u : il < 20 ? 2u : 3u;
++    const uint32_t n_comp = ratio ? (pos + 1u) / ratio : 0u, attended = n_comp < top ? n_comp : top;
++    const uint32_t n_raw = pos + 1u < ring ? pos + 1u : ring, slot = sc->attn_staged;
++    sc->attn_row0 = pos;
++    sc->attn_expect[0] = 0;     /* the count is the kernel's own n_raw + attended: nothing to check it against */
++    const bool ok =
++        ds4_gpu_scope_attn_qk_mqa_tensor(g->q, 0, g->window[il], ring, (pos + 1u - n_raw) % ring, n_raw,
++                                         pos + 1u - n_raw, attended ? g->compressed[owner] : NULL,
++                                         attended ? g->selected_comp : NULL, 0, attended, n_comp, ratio, H, D,
++                                         1.0f / sqrtf((float)D), sc->attn_logits, 0, sc->attn_nk, sc->attn_pos,
++                                         scope_attn_at(sc, slot, 0), sc->attn_cnt, scope_attn_cnt_at(slot, 0)) &&
++        scope_attn_softmax(sc, slot, 1u, m->map, m->size, l->attn_sinks->abs_offset, true);
++    static int check = -1;
++    if (check < 0) check = getenv("DS4_SCOPE_ATTN_CHECK") != NULL;
++    if (!ok || (check && !ds41_scope_attn_check(g, m, l, il, slot, n_raw, attended, ratio, owner))) {
++        scope_attn_drop(sc, "its kernels could not be encoded");
++        return true;
++    }
++    sc->attn_layer[slot] = il;
++    sc->attn_staged = slot + 1u;
++    return true;
++#else
++    (void)g; (void)m; (void)l; (void)il;
++    return true;
++#endif
 +}
 +
 +/* After decode layer il: steer the layer's output (then keep the residual's
 + * BF16 rounding), stage its stream norms and what it changed in them, its row
 + * and collapse weights (the head of the layer's split, where the next layer
-+ * reads them: g->pre holds them only after the last layer). */
-+static bool ds41_scope_layer(ds41_gpu_graph *g, uint32_t il) {
++ * reads them: g->pre holds them only after the last layer), and with scope
++ * attn its attention. */
++static bool ds41_scope_layer(ds41_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il) {
 +    ds4_scope *sc = g->scope;
 +    uint32_t steered = 0;
 +    bool ok = scope_steer(sc, il, g->residual, 1, g->pos, &steered) &&
 +              (!steered || ds41_bf16(g->residual, DS4_N_HC * DS4_N_EMBD));
 +    if (ok && scope_tracing(sc) && il < sc->n_layer)
 +        ok = scope_resid(sc, il, 0, g->residual, 1, g->pos, 1) &&
-+             ds4_gpu_tensor_copy(sc->pre, (uint64_t)il * DS4_N_HC * 4u, g->ffn_split, 0, DS4_N_HC * 4u);
++             ds4_gpu_tensor_copy(sc->pre, (uint64_t)il * DS4_N_HC * 4u, g->ffn_split, 0, DS4_N_HC * 4u) &&
++             (!sc->attn_top || sc->attn_no_head || ds41_scope_attn(g, m, l, il));
 +    return ok;
 +}
 +
@@ -1842,6 +2523,7 @@ index 0000000..bdf5920
 + * steering, its lookup setting and its records on the prompt rows. */
 +static bool ds41_scope_sweep_begin(ds4_scope *sc, uint32_t total_count, bool batch_hc) {
 +    scope_flush_pending(sc, NULL, 0);
++    sc->attn_staged = 0;    /* no attention on a sweep: its rows' queries are gone by the layer's end (prefill_alias) */
 +    if (!batch_hc) {
 +        scope_fail(sc, "V4.1's batched prefill is off (a DS4_METAL_DISABLE_V41_BATCH_* variable is set), and "
 +                       "metalscope hooks only that path: the request fails");
@@ -1893,10 +2575,10 @@ index 0000000..bdf5920
 +}
 diff --git a/ds4_scope_qwen4.inc b/ds4_scope_qwen4.inc
 new file mode 100644
-index 0000000..319e77e
+index 0000000..a979206
 --- /dev/null
 +++ b/ds4_scope_qwen4.inc
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,354 @@
 +/* metalscope's Qwen3.8 graph hooks (ds4_scope.inc), included by ds4.c
 + * before qwen4_graph_attention_tail. */
 +
@@ -1907,6 +2589,7 @@ index 0000000..319e77e
 +static uint32_t qwen4_scope_begin(ds4_scope *sc, uint32_t T, bool all_rows) {
 +    scope_flush_pending(sc, NULL, 0);
 +    scope_before_fit(sc, T);
++    sc->attn_staged = 0;
 +    return all_rows ? T : 1u;
 +}
 +
@@ -2046,12 +2729,216 @@ index 0000000..319e77e
 +    if (all_rows && T > 1u) scope_set_pending(sc, tokens, T, pos0);
 +    else scope_emit_forward(sc, tokens, T, pos0, logits, T);
 +}
++
++/* ---- live attention (scope attn; ds4_scope_attn.inc) ---- */
++
++/* Where row `row` (of T at pos0) found its keys in the attention core that just ran: 0 dense (positions 0 .. its
++ * own), 1 the engine's selection row *sel_row, 2 a selection a later sub-batch overwrote.  Mirrors ds4.c's
++ * qwen4_graph_attention_core_rows (a 3-row verify, verify_rows_exact, runs rows 0-1 then row 2, each sub-batch writing
++ * its sparse rows' selections from index 0; else one core runs all T rows) and qwen4_graph_attention_core (the dense
++ * rows first, qwen4_attention_dense_rows); scope_attn_reduce checks the result against each row's own key count. */
++static DS4_MAYBE_UNUSED int qwen4_scope_attn_keys(const ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t pos0, uint32_t row,
++                                 uint32_t *sel_row) {
++    if (T == 3u && g->verify_rows_exact) {
++        const uint32_t sub0 = row < 2u ? 0u : 2u, subT = row < 2u ? 2u : 1u;
++        const uint32_t nd = qwen4_attention_dense_rows(pos0 + sub0, subT, g->k_blocks);
++        if (row - sub0 < nd) return 0;
++        *sel_row = row - sub0 - nd;
++        return sub0 == 0u && *sel_row == 0u && qwen4_attention_dense_rows(pos0 + 2u, 1u, g->k_blocks) == 0u ? 2 : 1;
++    }
++    const uint32_t nd = qwen4_attention_dense_rows(pos0, T, g->k_blocks);
++    if (row < nd) return 0;
++    *sel_row = row - nd;
++    return 1;
++}
++
++/* A 3-row verify's row whose selection row 2's sub-batch overwrote: the same selection made again by the engine's
++ * own kernels from the same inputs (the row's indexer query, the layer's block keys, the block universe of its
++ * 2-row sub-batch: blocks complete by position pos0 + 1), into metalscope's buffers.  Mirrors the sparse half of
++ * ds4.c's qwen4_graph_attention_core with core_rows' sub-batch universe (ratio 4, nba_sub = (pos0 + 2) / 4). */
++static DS4_MAYBE_UNUSED bool qwen4_scope_attn_reselect(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t pos0, uint32_t row) {
++    ds4_scope *sc = g->scope;
++    const uint64_t sizes[5] = {(uint64_t)g->n_block_cap * 4u, ((uint64_t)g->n_block_cap / 8u + 1u) * 4u,
++                               (uint64_t)g->k_blocks * 4u, (uint64_t)g->sel_stride * 4u, 4u};
++    for (int i = 0; i < 5; i++) {
++        if (sc->attn_resel[i] && ds4_gpu_tensor_bytes(sc->attn_resel[i]) >= sizes[i]) continue;
++        ds4_gpu_tensor_free(sc->attn_resel[i]);
++        sc->attn_resel[i] = ds4_gpu_tensor_alloc(sizes[i]);
++        if (!sc->attn_resel[i]) return false;
++    }
++    const uint64_t iq_row = (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM * sizeof(float);
++    const uint32_t ratio = 4u, p = pos0 + row, nba = (pos0 + 2u) / ratio;
++    ds4_gpu_tensor *iqn = ds4_gpu_tensor_view(g->iqn, (uint64_t)row * iq_row, iq_row);
++    const bool ok = iqn &&
++        ds4_gpu_qwen4_idx_score_tensor(sc->attn_resel[0], sc->attn_resel[1], iqn, g->layer_block_key[il], 1u, nba,
++                                       DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM, p, ratio) &&
++        qwen4_idx_select(sc->attn_resel[2], sc->attn_resel[0], sc->attn_resel[1], nba, 1u, g->k_blocks) &&
++        ds4_gpu_qwen4_idx_expand_tensor(sc->attn_resel[3], sc->attn_resel[4], sc->attn_resel[2], 1u, g->k_blocks,
++                                        ratio, p, g->sel_stride);
++    ds4_gpu_tensor_free(iqn);
++    return ok;
++}
++
++static DS4_MAYBE_UNUSED bool qwen4_scope_attn_check(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T, uint32_t pos0,
++                                                    uint32_t row, uint32_t slot, uint32_t r, int mode,
++                                                    uint32_t sel_row);
++
++/* Attention layer il's head rows (the forward's last nhead), after the layer and inside the forward's batch: each
++ * row's logits over the keys the engine attended, then their softmax into this layer's staging slot. */
++static bool qwen4_scope_attn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T, uint32_t pos0, uint32_t nhead) {
++#ifdef __APPLE__
++    ds4_scope *sc = g->scope;
++    const uint32_t nl = sc->n_layer / DS4_N_FULL_ATTN_INTERVAL, H = DS4_N_HEAD, D = DS4_N_HEAD_DIM;
++    if (!scope_attn_on(sc, nl, H, g->sel_stride, nhead)) return true;
++    static int check = -1;
++    if (check < 0) check = getenv("DS4_SCOPE_ATTN_CHECK") != NULL;
++    const uint32_t slot = sc->attn_staged;
++    const float scale = 1.0f / sqrtf((float)D);    /* mirrors ds4.c's qwen4_graph_attention_dispatch */
++    bool ok = true;
++    sc->attn_row0 = pos0 + T - nhead;
++    for (uint32_t r = 0; ok && r < nhead; r++) {
++        const uint32_t row = T - nhead + r, p = pos0 + row;
++        uint32_t sel_row = 0;
++        const int mode = qwen4_scope_attn_keys(g, T, pos0, row, &sel_row);
++        /* the keys the engine's row has: 0 .. p, or k_blocks whole blocks of 4 and the tail to p
++         * (metal/qwen4.metal's qwen4_idx_expand_row) */
++        sc->attn_expect[r] = mode == 0 ? p + 1u : g->k_blocks * 4u + (p + 1u) % 4u;
++        if (mode == 2) ok = qwen4_scope_attn_reselect(g, il, pos0, row);
++        const ds4_gpu_tensor *sel = mode == 2 ? sc->attn_resel[3] : g->sel_tokens;
++        const ds4_gpu_tensor *n_sel = mode == 2 ? sc->attn_resel[4] : g->n_sel;
++        const uint64_t at = mode == 2 ? 0u : sel_row;
++        ok = ok && ds4_gpu_scope_attn_qk_f16_tensor(g->q, (uint64_t)row * H * D, g->layer_k_cache[il],
++                                                    sel, at * g->sel_stride, n_sel, at, mode == 0 ? p + 1u : 0u,
++                                                    p + 1u, H, DS4_N_HEAD_KV, D, scale, sc->attn_logits,
++                                                    scope_attn_logits_at(sc, r), sc->attn_nk,
++                                                    sc->attn_pos, scope_attn_at(sc, slot, r),
++                                                    sc->attn_cnt, scope_attn_cnt_at(slot, r));
++    }
++    ok = ok && scope_attn_softmax(sc, slot, nhead, NULL, 0, 0, false);
++    for (uint32_t r = 0; ok && check && r < nhead; r++) {
++        const uint32_t row = T - nhead + r;
++        uint32_t sel_row = 0;
++        const int mode = qwen4_scope_attn_keys(g, T, pos0, row, &sel_row);
++        ok = qwen4_scope_attn_check(g, il, T, pos0, row, slot, r, mode, sel_row);
++    }
++    if (!ok) {
++        scope_attn_drop(sc, "its kernels could not be encoded");
++        return true;
++    }
++    sc->attn_layer[slot] = il;
++    sc->attn_staged = slot + 1u;
++    return true;
++#else
++    (void)g; (void)il; (void)T; (void)pos0; (void)nhead;
++    return true;
++#endif
++}
++
++/* metalscope after trunk layer il (ds4.c's call): scope_layer, then on an attention layer its head rows'
++ * attention (scope attn). */
++static bool qwen4_scope_layer(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T, uint32_t pos0, uint32_t nhead) {
++    if (!scope_layer(g->scope, il, g->R, T, pos0, nhead, g->selected, g->weights)) return false;
++    if (!g->scope->attn_top || ds4_qwen4_layer_is_linear(il) || !scope_tracing(g->scope)) return true;
++    return qwen4_scope_attn(g, il, T, pos0, nhead);
++}
++
++/* DS4_SCOPE_ATTN_CHECK, debug only: it ends the forward's command batch at every attention layer, which changes
++ * the engine's batching (submission points, so timing and any batch-dependent path) and is slow; never for serving.
++ * The row's
++ * attention recomputed on the CPU in double from the same q, K cache and keys, against the kernels' logits,
++ * log-sum-exp, entropy and head mean, and its output sum_j p_j V_j (times the engine's gate) against the engine's
++ * own attention output for the row; in a 3-row verify, a reselection against a selection the engine kept. */
++static DS4_MAYBE_UNUSED bool qwen4_scope_attn_check(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T, uint32_t pos0,
++                                                    uint32_t row, uint32_t slot, uint32_t r, int mode,
++                                                    uint32_t sel_row) {
++#ifdef __APPLE__
++    ds4_scope *sc = g->scope;
++    const uint32_t H = DS4_N_HEAD, Hkv = DS4_N_HEAD_KV, D = DS4_N_HEAD_DIM, group = H / Hkv, nk = sc->attn_nk;
++    if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) return false;
++    const float *q = ds4_gpu_tensor_contents(g->q), *gate = ds4_gpu_tensor_contents(g->gate);
++    const float *o = ds4_gpu_tensor_contents(g->attn_o), *z0 = ds4_gpu_tensor_contents(sc->attn_logits);
++    const uint16_t *K = ds4_gpu_tensor_contents(g->layer_k_cache[il]);
++    const uint16_t *V = ds4_gpu_tensor_contents(g->layer_v_cache[il]);
++    const int32_t *pos = ds4_gpu_tensor_contents(sc->attn_pos);
++    const float *w = ds4_gpu_tensor_contents(sc->attn_w), *hs = ds4_gpu_tensor_contents(sc->attn_hstat);
++    const uint32_t *cnt = ds4_gpu_tensor_contents(sc->attn_cnt);
++    const float *z = z0 ? z0 + scope_attn_logits_at(sc, r) : NULL;
++    if (!q || !gate || !o || !z || !K || !V || !pos || !w || !hs || !cnt) {
++        fprintf(stderr, "ds4: scope attn check: buffers are not host-visible\n");
++        return glm_graph_begin_commands_if_needed();
++    }
++    const uint64_t at = scope_attn_at(sc, slot, r);
++    const uint32_t n = cnt[scope_attn_cnt_at(slot, r)];
++    const float *hst = hs + scope_attn_hstat_at(sc, slot, r);
++    const float scale = 1.0f / sqrtf((float)D);
++    double *zr = xmalloc((size_t)n * sizeof(double)), *mean = xcalloc(n, sizeof(double));
++    double e_logit = 0, e_lse = 0, e_ent = 0, e_w = 0, e_out = 0, max_out = 0, wsum = 0;
++    for (uint32_t h = 0; h < H; h++) {
++        const uint32_t kvh = h / group;
++        const float *qh = q + ((uint64_t)row * H + h) * D;
++        double m = -1e300;
++        for (uint32_t j = 0; j < n; j++) {
++            const uint16_t *kr = K + ((uint64_t)pos[at + j] * Hkv + kvh) * D;
++            double s = 0;
++            for (uint32_t d = 0; d < D; d++) s += (double)(qh[d] * scale) * (double)f16_to_f32(kr[d]);
++            zr[j] = s;
++            if (s > m) m = s;
++            e_logit = fmax(e_logit, fabs(s - z[(uint64_t)h * nk + j]));
++        }
++        double l = 0, sz = 0;
++        for (uint32_t j = 0; j < n; j++) {
++            const double ex = exp(zr[j] - m);
++            l += ex;
++            sz += ex * zr[j];
++        }
++        const double lse = m + log(l), ent = lse - sz / l;
++        e_lse = fmax(e_lse, fabs(lse - (hst[3u * h] + log((double)hst[3u * h + 1u]))));
++        e_ent = fmax(e_ent, fabs(ent - hst[3u * h + 2u]));
++        const float *gt = gate + ((uint64_t)row * H + h) * D, *oh = o + ((uint64_t)row * H + h) * D;
++        for (uint32_t d = 0; d < D; d++) {
++            double acc = 0;
++            for (uint32_t j = 0; j < n; j++)
++                acc += exp(zr[j] - lse) * (double)f16_to_f32(V[((uint64_t)pos[at + j] * Hkv + kvh) * D + d]);
++            acc *= 1.0 / (1.0 + exp(-(double)gt[d]));
++            e_out = fmax(e_out, fabs(acc - oh[d]));
++            max_out = fmax(max_out, fabs(acc));
++        }
++        for (uint32_t j = 0; j < n; j++) mean[j] += exp(zr[j] - lse) / H;
++    }
++    for (uint32_t j = 0; j < n; j++) {
++        e_w = fmax(e_w, fabs(mean[j] - w[at + j]));
++        wsum += w[at + j];
++    }
++    char extra[64] = "";
++    if (mode == 1 && T == 3u && g->verify_rows_exact && row < 2u) {
++        const int32_t *es = ds4_gpu_tensor_contents(g->sel_tokens);
++        const uint32_t *en = ds4_gpu_tensor_contents(g->n_sel);
++        const bool rok = glm_graph_begin_commands_if_needed() && qwen4_scope_attn_reselect(g, il, pos0, row) &&
++                         ds4_gpu_end_commands();
++        const int32_t *rs = ds4_gpu_tensor_contents(sc->attn_resel[3]);
++        const uint32_t *rn = ds4_gpu_tensor_contents(sc->attn_resel[4]);
++        bool same = rok && rs && rn && es && en && rn[0] == en[sel_row];
++        for (uint32_t j = 0; same && j < rn[0]; j++) same = rs[j] == es[(uint64_t)sel_row * g->sel_stride + j];
++        snprintf(extra, sizeof(extra), ", reselection %s", same ? "same" : "DIFFERS");
++    }
++    fprintf(stderr, "ds4: scope attn check: layer %u pos %u keys %u (%s%s): |dlogit| %.3g |dlse| %.3g |dent| %.3g "
++            "|dw| %.3g sum w %.6f |dout| %.3g of max %.3g\n", il, pos0 + row, n,
++            mode == 0 ? "dense" : mode == 1 ? "selected" : "reselected", extra, e_logit, e_lse, e_ent, e_w, wsum,
++            e_out, max_out);
++    free(zr);
++    free(mean);
++    return glm_graph_begin_commands_if_needed();
++#else
++    (void)g; (void)il; (void)T; (void)pos0; (void)row; (void)slot; (void)r; (void)mode; (void)sel_row;
++    return true;
++#endif
++}
 diff --git a/ds4_scope_session.inc b/ds4_scope_session.inc
 new file mode 100644
-index 0000000..a5782a4
+index 0000000..cd451df
 --- /dev/null
 +++ b/ds4_scope_session.inc
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,539 @@
 +/* metalscope's session API (ds4_scope.h) and the session paths' hooks,
 + * included by ds4.c after ds4_session_invalidate; the capture itself is
 + * ds4_scope.inc. */
@@ -2290,6 +3177,10 @@ index 0000000..a5782a4
 +                 DS4_SCOPE_MAX_IDS, DS4_N_VOCAB);
 +        return 1;
 +    }
++    if (cfg->attn < 0 || (uint32_t)cfg->attn > DS4_SCOPE_MAX_ATTN) {
++        snprintf(err, errlen, "scope: attn must be 0 to %u sources a layer", DS4_SCOPE_MAX_ATTN);
++        return 1;
++    }
 +    const bool tracing = cfg->trace_path && cfg->trace_path[0];
 +    int nj = 0;
 +    if (tracing && cfg->jlens_path && cfg->jlens_path[0]) {
@@ -2336,6 +3227,8 @@ index 0000000..a5782a4
 +    for (uint32_t i = 0; i < sc->n_ids; i++) sc->ids[i] = cfg->logit_ids[i];
 +    sc->nx_from = tracing && cfg->next_lp > 0 ? (uint32_t)cfg->next_lp : 0u;
 +    sc->lookup_off = cfg->lookup_off;
++    sc->attn_top = tracing ? (uint32_t)cfg->attn : 0u;
++    sc->attn_staged = 0u;
 +    sc->rsum_on = false;
 +    if (tracing && cfg->rsum) {
 +        /* residual sums: zero sums, last rows NaN until computed (as rows a forward skips read back empty) */
@@ -2356,6 +3249,8 @@ index 0000000..a5782a4
 +        sc->rsum_on = true;
 +    }
 +    if (cfg->steer_path && cfg->steer_path[0] && !scope_load_steering(sc, cfg->steer_path, err, errlen)) return 1;
++    if (!sc->attn_top && (sc->attn_logits || sc->attn_resel[0] || sc->attn_acc))
++        scope_attn_release(sc);     /* a request without attn: the attention staging given back */
 +    if (tracing && nj == 0 && sc->jlens_w) {
 +        /* a traced request without the J-lens (/jlens off): give its ~0.8 GB back */
 +        ds4_gpu_tensor_free(sc->jlens_w);
@@ -2848,10 +3743,10 @@ index 681f333..159741c 100644
          } else if (!strcmp(arg, "--kv-disk-space-mb")) {
 diff --git a/ds4_server_scope.inc b/ds4_server_scope.inc
 new file mode 100644
-index 0000000..58ca000
+index 0000000..949a4ba
 --- /dev/null
 +++ b/ds4_server_scope.inc
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,269 @@
 +/* metalscope's request side, included by ds4_server.c before its request
 + * type: the body's "scope" object and a completion's prompt of token ids. The
 + * job side (capture around a request, the tokenize endpoint) is
@@ -2862,7 +3757,7 @@ index 0000000..58ca000
 + *             "steer": "/abs/file", "steer_decode_only": false,
 + *             "jlens": "/abs/file",
 + *             "rsum": {"sink": 4}, "logit_ids": [id, ...], "fresh": false,
-+ *             "next_lp": 0, "lookup": true}
++ *             "next_lp": 0, "lookup": true, "attn": 0}
 + * trace: write the request's capture there; steer: this steering
 + * file (ds4_scope_session.inc, scope_load_steering); jlens: a J-lens to read beside the
 + * logit lens (scope_load_jlens); rsum: every layer's prompt rows from position sink on summed
@@ -2870,7 +3765,8 @@ index 0000000..58ca000
 + * DS4_SCOPE_MAX_IDS); fresh: read the whole prompt (no reuse of the session's rows);
 + * next_lp: from that prompt position on, each prompt token's log-probability
 + * (NXLP) and the row's top 10 (NXTK); lookup false: the n-gram lookup (Qwen3.8's
-+ * PLE, V4.1's Engram) adds nothing (a measurement).  A scoped request reuses the live session's
++ * PLE, V4.1's Engram) adds nothing (a measurement); attn: each forward's last head row's attention, this many
++ * sources a layer (STEP flag 128, at most DS4_SCOPE_MAX_ATTN).  A scoped request reuses the live session's
 + * rows as any request does when they were computed under its steering
 + * (ds4_session_scope_begin), never the disk KV cache.  The three files must lie
 + * in the directory --scope-dir names (scope_request_paths).  Without
@@ -2892,6 +3788,7 @@ index 0000000..58ca000
 +    bool fresh;
 +    int next_lp;
 +    bool lookup_off;
++    int attn;
 +} request_scope;
 +
 +/* ds4_server_scope_job.inc: the prompt a scoped request syncs, once generate_job_inner knows its reuse. */
@@ -3068,6 +3965,8 @@ index 0000000..58ca000
 +            ok = parse_scope_ints(p, o->lens, (int)DS4_SCOPE_MAX_LENS, &o->n_lens);
 +        } else if (!strcmp(key, "logit_ids")) {
 +            ok = parse_scope_ints(p, o->logit_ids, (int)DS4_SCOPE_MAX_IDS, &o->n_logit_ids);
++        } else if (!strcmp(key, "attn")) {
++            ok = json_int(p, &o->attn);    /* range-checked by ds4_session_scope_begin */
 +        } else if (!strcmp(key, "rsum")) {
 +            ok = parse_scope_rsum(p, o);
 +        } else {
@@ -3119,10 +4018,10 @@ index 0000000..58ca000
 +}
 diff --git a/ds4_server_scope_job.inc b/ds4_server_scope_job.inc
 new file mode 100644
-index 0000000..d6ea59e
+index 0000000..4496e24
 --- /dev/null
 +++ b/ds4_server_scope_job.inc
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,142 @@
 +/* metalscope's job side, included by ds4_server.c before generate_job: the
 + * body's "scope" object, the capture and steering around one request, and the
 + * tokenize endpoint. */
@@ -3184,6 +4083,7 @@ index 0000000..d6ea59e
 +        .fresh = j->req.scope.fresh,
 +        .next_lp = j->req.scope.next_lp,
 +        .lookup_off = j->req.scope.lookup_off,
++        .attn = j->req.scope.attn,
 +    };
 +    pthread_mutex_lock(&s->inference_mu);
 +    const int rc = ds4_session_scope_begin(slot->session, &cfg, err, sizeof(err));
@@ -3266,10 +4166,10 @@ index 0000000..d6ea59e
 +}
 diff --git a/metal/scope.metal b/metal/scope.metal
 new file mode 100644
-index 0000000..1e99e06
+index 0000000..d8013f8
 --- /dev/null
 +++ b/metal/scope.metal
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,497 @@
 +// metalscope capture and steering kernels (ds4_metal_scope.inc).
 +
 +// metalscope capture: sum of squares of each row (one threadgroup per row),
@@ -3526,12 +4426,253 @@ index 0000000..1e99e06
 +    if (lane == 0 && i < args.width)
 +        out[(uint64_t)args.out_off + i] += (scratch[c] + scratch[64u + c]) + (scratch[128u + c] + scratch[192u + c]);
 +}
++
++// metalscope live attention (scope attn), beside the engine's own attention:
++// a query row's scaled logits over exactly the keys that row attends, then
++// each head's softmax (its sink in the denominator) with its entropy over the
++// keys, and the heads' mean probability per key.  The engine's kernels keep an
++// online softmax and never store probabilities, so these recompute the logits
++// from the same q and K.  One simdgroup per key, its lanes across the head
++// dimension (coalesced reads), each threadgroup scoring a tile of keys for a
++// group of query heads (Qwen: the 12 sharing a KV head, so each key row is
++// read once; V4.1's 64 heads in groups of 16, so each latent row 4 times).
++// logits[h * nk + j]; pos[j] the key's position; cnt[0] the key count.
++//
++// Qwen3.8 (GQA, K f16 [cap][n_head_kv][head_dim], q pre-scaled as the engine
++// scales it): keys 0 .. dense_n - 1, or sel[j] for j < n_sel[0] (the engine's
++// selection row).  Threadgroup (tile of 8 * KPS keys, kv head): its query
++// heads in threadgroup memory.
++#define SCOPE_ATTN_KPS 8u        // keys per simdgroup in a threadgroup tile (8 simdgroups)
++
++struct ds4_metal_args_scope_attn_qk {
++    uint32_t n_head;
++    uint32_t n_head_kv;
++    uint32_t head_dim;
++    uint32_t dense_n;     // > 0: keys 0 .. dense_n - 1; 0: sel / n_sel
++    uint32_t nk;          // logits row stride, and the most keys a row may have
++    uint32_t k_rows;      // K rows the row may read (0 .. its position): a key past them is -1, never read
++    uint32_t pad1;
++    float    scale;
++};
++
++kernel void kernel_scope_attn_qk_f16(
++        constant ds4_metal_args_scope_attn_qk & args,
++        device const float *q,          // [n_head][head_dim]: the row
++        device const half *k,           // [cap][n_head_kv][head_dim]
++        device const int32_t *sel,      // [nk]: the row's selected key positions
++        device const uint32_t *n_sel,   // [1]
++        device float *logits,           // [n_head][nk]
++        device int32_t *pos,            // [nk]
++        device uint32_t *cnt,           // [1]
++        threadgroup float *qs [[threadgroup(0)]],
++        uint3 tg [[threadgroup_position_in_grid]],
++        uint3 tpg [[threads_per_threadgroup]],
++        uint tid [[thread_index_in_threadgroup]],
++        uint sg [[simdgroup_index_in_threadgroup]],
++        uint lane [[thread_index_in_simdgroup]],
++        uint nsg [[simdgroups_per_threadgroup]]) {
++    const uint nth = tpg.x;
++    const uint kvh = tg.y, D = args.head_dim, D4 = D / 4u, group = args.n_head / args.n_head_kv;
++    const uint n = args.dense_n ? args.dense_n : min(n_sel[0], args.nk);
++    device const float *qh = q + (uint64_t)kvh * group * D;
++    for (uint i = tid; i < group * D; i += nth) qs[i] = qh[i] * args.scale;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    threadgroup const float4 *q4 = (threadgroup const float4 *)qs;
++    const uint j0 = tg.x * nsg * SCOPE_ATTN_KPS;
++    for (uint t = 0; t < SCOPE_ATTN_KPS; t++) {
++        const uint j = j0 + t * nsg + sg;
++        if (j >= n) break;
++        const uint p = args.dense_n ? j : (uint)sel[j];
++        if (kvh == 0 && lane == 0) {
++            pos[j] = p < args.k_rows ? (int32_t)p : -1;    // -1: the host drops the capture
++            if (j == 0) cnt[0] = n;
++        }
++        if (p >= args.k_rows) continue;
++        device const half4 *kr = (device const half4 *)(k + ((uint64_t)p * args.n_head_kv + kvh) * D);
++        float4 kv[4];
++        for (uint i = 0; i < 4u; i++) kv[i] = lane + 32u * i < D4 ? float4(kr[lane + 32u * i]) : float4(0.0f);
++        for (uint g = 0; g < group; g++) {
++            float s = 0.0f;
++            for (uint i = 0; i < 4u; i++) if (lane + 32u * i < D4) s += dot(q4[g * D4 + lane + 32u * i], kv[i]);
++            s = simd_sum(s);
++            if (lane == 0) logits[(uint64_t)(kvh * group + g) * args.nk + j] = s;
++        }
++    }
++}
++
++// DeepSeek V4.1 (MQA: one latent K per key, f32 rows; q and K rounded to f16
++// as the engine's attention reads them, the scale after the dot as there):
++// keys j < n_raw from the raw ring (slot (ring0 + j) % ring_cap, position
++// raw_pos0 + j), then j - n_raw < n_comp compressed rows sel[j - n_raw], or
++// rows 0 .. n_comp - 1 (comp_dense) (position row * ratio: the first position
++// the row pools).  Threadgroup (tile of keys, group of hpt heads in
++// threadgroup memory as f16).
++struct ds4_metal_args_scope_attn_qk_mqa {
++    uint32_t n_head;
++    uint32_t head_dim;
++    uint32_t hpt;         // heads per threadgroup
++    uint32_t nk;
++    uint32_t n_raw;
++    uint32_t ring_cap;
++    uint32_t ring0;
++    uint32_t raw_pos0;
++    uint32_t n_comp;
++    uint32_t ratio;
++    uint32_t comp_dense;   // 1: the compressed rows 0 .. n_comp - 1 (no selection)
++    float    scale;
++    uint32_t comp_rows;    // compressed rows that exist: a row past them is -1, never read
++};
++
++kernel void kernel_scope_attn_qk_mqa_f32(
++        constant ds4_metal_args_scope_attn_qk_mqa & args,
++        device const float *q,          // [n_head][head_dim]
++        device const float *ring,       // [ring_cap][head_dim]
++        device const float *comp,       // [rows][head_dim]
++        device const int32_t *sel,      // [n_comp]
++        device float *logits,           // [n_head][nk]
++        device int32_t *pos,            // [nk]
++        device uint32_t *cnt,           // [1]
++        threadgroup half *qs [[threadgroup(0)]],
++        uint3 tg [[threadgroup_position_in_grid]],
++        uint3 tpg [[threads_per_threadgroup]],
++        uint tid [[thread_index_in_threadgroup]],
++        uint sg [[simdgroup_index_in_threadgroup]],
++        uint lane [[thread_index_in_simdgroup]],
++        uint nsg [[simdgroups_per_threadgroup]]) {
++    const uint nth = tpg.x;
++    const uint D = args.head_dim, D4 = D / 4u, h0 = tg.y * args.hpt;
++    const uint nh = min(args.hpt, args.n_head - h0);
++    const uint n = min(args.n_raw + args.n_comp, args.nk);
++    device const float *qh = q + (uint64_t)h0 * D;
++    for (uint i = tid; i < nh * D; i += nth) qs[i] = (half)qh[i];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    threadgroup const half4 *q4 = (threadgroup const half4 *)qs;
++    const uint j0 = tg.x * nsg * SCOPE_ATTN_KPS;
++    for (uint t = 0; t < SCOPE_ATTN_KPS; t++) {
++        const uint j = j0 + t * nsg + sg;
++        if (j >= n) break;
++        device const float4 *kr;
++        uint p;
++        if (j < args.n_raw) {
++            kr = (device const float4 *)(ring + (uint64_t)((args.ring0 + j) % args.ring_cap) * D);
++            p = args.raw_pos0 + j;
++        } else {
++            const uint c = args.comp_dense ? j - args.n_raw : (uint)sel[j - args.n_raw];
++            kr = (device const float4 *)(comp + (uint64_t)c * D);
++            p = c < args.comp_rows ? c * args.ratio : ~0u;
++        }
++        if (tg.y == 0 && lane == 0) {
++            pos[j] = p != ~0u ? (int32_t)p : -1;    // -1: the host drops the capture
++            if (j == 0) cnt[0] = n;
++        }
++        if (p == ~0u) continue;
++        float4 kv[4];
++        for (uint i = 0; i < 4u; i++) kv[i] = lane + 32u * i < D4 ? float4(half4(kr[lane + 32u * i])) : float4(0.0f);
++        for (uint g = 0; g < nh; g++) {
++            float s = 0.0f;
++            for (uint i = 0; i < 4u; i++) if (lane + 32u * i < D4) s += dot(float4(q4[g * D4 + lane + 32u * i]), kv[i]);
++            s = simd_sum(s);
++            if (lane == 0) logits[(uint64_t)(h0 + g) * args.nk + j] = s * args.scale;
++        }
++    }
++}
++
++// The head rows' softmax statistics, one threadgroup per (head, row): over the
++// row's cnt[row] keys, m the max of the logits and the head's sink (has_sink),
++// l = sum exp(z - m) (+ exp(sink - m)), the entropy -sum p log p over the keys
++// (p = exp(z - m) / l: the sink's mass is in no key).  hstat[row][h] = {m, l,
++// entropy}; logits [row][n_head][nk].
++struct ds4_metal_args_scope_attn_softmax {
++    uint32_t n_head;
++    uint32_t nk;
++    uint32_t has_sink;
++    uint32_t pad;
++};
++
++static inline float scope_tg_max(float v, threadgroup float *sh, uint tid, uint nth) {
++    v = simd_max(v);
++    const uint nsg = (nth + 31u) / 32u;
++    if (tid % 32u == 0) sh[tid / 32u] = v;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float r = -3.0e38f;
++    for (uint i = 0; i < nsg; i++) r = max(r, sh[i]);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    return r;
++}
++
++static inline float scope_tg_sum(float v, threadgroup float *sh, uint tid, uint nth) {
++    v = simd_sum(v);
++    const uint nsg = (nth + 31u) / 32u;
++    if (tid % 32u == 0) sh[tid / 32u] = v;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float r = 0.0f;
++    for (uint i = 0; i < nsg; i++) r += sh[i];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    return r;
++}
++
++kernel void kernel_scope_attn_stats_f32(
++        constant ds4_metal_args_scope_attn_softmax & args,
++        device const float *logits,     // [rows][n_head][nk]
++        device const uint32_t *cnt,     // [rows]
++        device const float *sinks,      // [n_head] (has_sink)
++        device float *hstat,            // [rows][n_head][3]
++        threadgroup float *sh [[threadgroup(0)]],
++        uint3 tg [[threadgroup_position_in_grid]],
++        uint3 tpg [[threads_per_threadgroup]],
++        uint tid [[thread_index_in_threadgroup]]) {
++    const uint nth = tpg.x, h = tg.x, r = tg.y, H = args.n_head;
++    const uint n = min(cnt[r], args.nk);
++    device const float *z = logits + ((uint64_t)r * H + h) * args.nk;
++    float m = -3.0e38f;
++    for (uint j = tid; j < n; j += nth) m = max(m, z[j]);
++    m = scope_tg_max(m, sh, tid, nth);
++    const float sk = args.has_sink ? sinks[h] : -3.0e38f;
++    m = max(m, sk);
++    float s1 = 0.0f, sz = 0.0f;
++    for (uint j = tid; j < n; j += nth) {
++        const float e = exp(z[j] - m);
++        s1 += e;
++        sz += e * z[j];
++    }
++    s1 = scope_tg_sum(s1, sh, tid, nth);
++    sz = scope_tg_sum(sz, sh, tid, nth);
++    if (tid == 0) {
++        const float l = s1 + (args.has_sink ? exp(sk - m) : 0.0f);
++        const float il = l > 0.0f ? 1.0f / l : 0.0f;
++        device float *o = hstat + ((uint64_t)r * H + h) * 3u;
++        o[0] = m;
++        o[1] = l;
++        o[2] = (m + log(l)) * s1 * il - sz * il;
++    }
++}
++
++// The heads' mean probability of each key: w[row][j] = mean_h exp(z - m_h) / l_h,
++// one thread per (key, row).
++kernel void kernel_scope_attn_mean_f32(
++        constant ds4_metal_args_scope_attn_softmax & args,
++        device const float *logits,     // [rows][n_head][nk]
++        device const uint32_t *cnt,     // [rows]
++        device const float *hstat,      // [rows][n_head][3]
++        device float *w,                // [rows][nk]
++        uint3 gid [[thread_position_in_grid]]) {
++    const uint j = gid.x, r = gid.y, H = args.n_head;
++    if (j >= min(cnt[r], args.nk)) return;
++    device const float *z = logits + (uint64_t)r * H * args.nk + j;
++    device const float *st = hstat + (uint64_t)r * H * 3u;
++    float s = 0.0f;
++    for (uint h = 0; h < H; h++) {
++        const float l = st[3u * h + 1u];
++        s += l > 0.0f ? exp(z[(uint64_t)h * args.nk] - st[3u * h]) / l : 0.0f;
++    }
++    w[(uint64_t)r * args.nk + j] = s / (float)H;
++}
 diff --git a/tests/ds4_scope_test.inc b/tests/ds4_scope_test.inc
 new file mode 100644
-index 0000000..0f013ce
+index 0000000..c3760d4
 --- /dev/null
 +++ b/tests/ds4_scope_test.inc
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,527 @@
 +/* metalscope's tests, included by tests/ds4_test.c: the server's scope
 + * options and token-id prompts (ds4_server_scope.inc), and the residual-sum
 + * and steering-removal kernels (metal/scope.metal). */
@@ -4000,9 +5141,67 @@ index 0000000..0f013ce
 +        ds4_gpu_tensor_free(q);
 +    }
 +}
++
++/* metalscope's attention logits never read a key past the rows that exist: a selected position at or past k_rows
++ * (Qwen3.8) or a compressed row at or past comp_rows (V4.1) gets position -1 (the host then drops the capture) and
++ * no logit, the others their logits; rows past the buffers are refused. */
++static void test_metal_scope_attn_bounds(void) {
++    const uint32_t H = 4, Hkv = 2, D = 128, nk = 8, Hm = 16, Dm = 512;
++    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc((uint64_t)Hm * Dm * 4u), *k = ds4_gpu_tensor_alloc(6ull * Hkv * D * 2u);
++    ds4_gpu_tensor *ring = ds4_gpu_tensor_alloc(4ull * Dm * 4u), *comp = ds4_gpu_tensor_alloc(3ull * Dm * 4u);
++    ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(nk * 4u), *nsel = ds4_gpu_tensor_alloc(4u);
++    ds4_gpu_tensor *lg = ds4_gpu_tensor_alloc((uint64_t)Hm * nk * 4u), *pos = ds4_gpu_tensor_alloc(nk * 4u);
++    ds4_gpu_tensor *cnt = ds4_gpu_tensor_alloc(4u);
++    TEST_ASSERT(q && k && ring && comp && sel && nsel && lg && pos && cnt);
++    float *qf = q ? ds4_gpu_tensor_contents(q) : NULL, *lf = lg ? ds4_gpu_tensor_contents(lg) : NULL;
++    __fp16 *kf = k ? ds4_gpu_tensor_contents(k) : NULL;
++    float *rf = ring ? ds4_gpu_tensor_contents(ring) : NULL, *cf = comp ? ds4_gpu_tensor_contents(comp) : NULL;
++    int32_t *sf = sel ? ds4_gpu_tensor_contents(sel) : NULL, *pf = pos ? ds4_gpu_tensor_contents(pos) : NULL;
++    uint32_t *nf = nsel ? ds4_gpu_tensor_contents(nsel) : NULL;
++    TEST_ASSERT(qf && lf && kf && rf && cf && sf && pf && nf);
++    if (qf && lf && kf && rf && cf && sf && pf && nf) {
++        /* Qwen3.8: 6 K rows (row r holds (r + 1) / 64), the selection {0, 2, 5, 9, 3}, k_rows 6 */
++        for (uint32_t i = 0; i < H * D; i++) qf[i] = 1.0f;
++        for (uint32_t i = 0; i < 6u * Hkv * D; i++) kf[i] = (__fp16)((float)(i / (Hkv * D) + 1u) / 64.0f);
++        const int32_t s[] = {0, 2, 5, 9, 3}, want[] = {0, 2, 5, -1, 3};
++        memcpy(sf, s, sizeof(s));
++        *nf = 5;
++        for (uint32_t i = 0; i < Hm * nk; i++) lf[i] = 12345.0f;
++        TEST_ASSERT(ds4_gpu_scope_attn_qk_f16_tensor(q, 0, k, sel, 0, nsel, 0, 0, 6, H, Hkv, D, 1.0f, lg, 0, nk, pos, 0,
++                                                     cnt, 0) != 0);
++        for (uint32_t j = 0; j < 5; j++) {
++            TEST_ASSERT(pf[j] == want[j]);
++            for (uint32_t h = 0; h < H; h++)
++                TEST_ASSERT(want[j] < 0 ? lf[h * nk + j] == 12345.0f
++                                        : fabsf(lf[h * nk + j] - D * (float)(want[j] + 1) / 64.0f) < 1e-3f);
++        }
++        TEST_ASSERT(ds4_gpu_scope_attn_qk_f16_tensor(q, 0, k, NULL, 0, NULL, 0, 4, 7, H, Hkv, D, 1.0f, lg, 0, nk, pos,
++                                                     0, cnt, 0) == 0);
++        /* V4.1: a ring of 4 (row r holds r + 1), 2 raw rows from slot 1 at positions 10, 11, then the compressed rows
++         * {1, 7} of 3 (row c holds c + 10; ratio 4) */
++        for (uint32_t i = 0; i < Hm * Dm; i++) qf[i] = 1.0f / 512.0f;
++        for (uint32_t i = 0; i < 4u * Dm; i++) rf[i] = (float)(i / Dm + 1u);
++        for (uint32_t i = 0; i < 3u * Dm; i++) cf[i] = (float)(i / Dm + 10u);
++        sf[0] = 1;
++        sf[1] = 7;
++        for (uint32_t i = 0; i < Hm * nk; i++) lf[i] = 12345.0f;
++        TEST_ASSERT(ds4_gpu_scope_attn_qk_mqa_tensor(q, 0, ring, 4, 1, 2, 10, comp, sel, 0, 2, 3, 4, Hm, Dm, 1.0f, lg, 0,
++                                                     nk, pos, 0, cnt, 0) != 0);
++        const int32_t wm[] = {10, 11, 4, -1};
++        const float zm[] = {2.0f, 3.0f, 11.0f, 12345.0f};
++        for (uint32_t j = 0; j < 4; j++) {
++            TEST_ASSERT(pf[j] == wm[j]);
++            for (uint32_t h = 0; h < Hm; h++) TEST_ASSERT(fabsf(lf[h * nk + j] - zm[j]) < 1e-2f);
++        }
++        TEST_ASSERT(ds4_gpu_scope_attn_qk_mqa_tensor(q, 0, ring, 4, 1, 2, 10, comp, sel, 0, 2, 4, 4, Hm, Dm, 1.0f, lg,
++                                                     0, nk, pos, 0, cnt, 0) == 0);
++    }
++    ds4_gpu_tensor *all[] = {q, k, ring, comp, sel, nsel, lg, pos, cnt};
++    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) ds4_gpu_tensor_free(all[i]);
++}
 +#endif
 diff --git a/tests/ds4_test.c b/tests/ds4_test.c
-index 684cfbe..b359b13 100644
+index 684cfbe..5617502 100644
 --- a/tests/ds4_test.c
 +++ b/tests/ds4_test.c
 @@ -5243,6 +5243,8 @@ static void test_metal_router_weights_batch_exact(void) {
@@ -4014,17 +5213,18 @@ index 684cfbe..b359b13 100644
  static void test_metal_kernel_group(void) {
      test_metal_f16_matvec_fast_nr0_4();
      test_metal_f16_prefill_matmul();
-@@ -5269,6 +5271,9 @@ static void test_metal_kernel_group(void) {
+@@ -5269,6 +5271,10 @@ static void test_metal_kernel_group(void) {
      test_metal_hc_rms_scale_project_f16_exact();
      test_metal_router_simd_finalize_exact();
      test_metal_router_weights_batch_exact();
 +    test_metal_scope_rows_accum();
 +    test_metal_scope_rows_sumsq();
 +    test_metal_scope_remove_rows();
++    test_metal_scope_attn_bounds();
  #endif
  }
  
-@@ -7311,6 +7316,8 @@ static void test_dspark_verify_depth(void) {
+@@ -7311,6 +7317,8 @@ static void test_dspark_verify_depth(void) {
  #endif
  
  static void test_server_unit_group(void) {

@@ -1,8 +1,9 @@
 """HTTP routes under /scope, mounted on the backend's server: oMLX's FastAPI
-app (omlx/patches.py patch_server) or the ds4 proxy (ds4/proxy.py).
+app (omlx/patches.py patch_server) or the ds4 proxy (hosted/proxy.py).
 
-The routes, in this order below: status, mode and the live stream; a saved reply's routing (/api/traces/{id}/routing)
-and its n-gram lookup's help (/api/lookup); the experts; concepts and steering; the GPU jobs and the J-lens (/api/jobs,
+The routes, in this order below: status, mode and the live stream; a saved reply's routing (/api/traces/{id}/routing),
+the newest saved replies and one's live events again (/api/replies, /api/traces/{id}/events) and its n-gram lookup's
+help (/api/lookup); the experts; concepts and steering; the GPU jobs and the J-lens (/api/jobs,
 /api/concept/learn|calibrate|delete, /api/lens/...). Each route's docstring says what it answers.
 
 Every route here is the same on both backends (the ds4 proxy adds /scope/api/ds4 of its own); what one cannot do it
@@ -17,7 +18,7 @@ also need loopback ``Host`` and, when present, ``Origin`` headers, and must
 not be marked cross-site; see ``middleware._local_only``. A route that reads a body
 takes it only as ``application/json`` (FastAPI refuses a text/plain one), so
 a page cannot send it without a CORS preflight. The ds4 proxy puts the same
-check in front of every route it serves (ds4/proxy.py ``LocalOnly``).
+check in front of every route it serves (hosted/proxy.py ``LocalOnly``).
 
 After those checks, on oMLX with an API key set, every route also needs that key, as oMLX's own API does
 (``Backend.credential``). The ds4 proxy has no key: oMLX's is never sent to its port (client.omlx_key).
@@ -35,7 +36,7 @@ from pathlib import Path
 from typing import Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import config, models, vectors
 from .store import read_index
@@ -61,12 +62,12 @@ router = APIRouter(dependencies=[Depends(_local_only), Depends(_credential)], in
 
 @dataclass(frozen=True)
 class Backend:
-    """The server the routes are mounted on (omlx/backend.py BACKEND, ds4/proxy.py BACKEND), as /scope/api/status
+    """The server the routes are mounted on (omlx/backend.py BACKEND, hosted/proxy.py backend_for), as /scope/api/status
     reports it: ``engine`` its name; ``caps`` what it can do beyond tracing and steering (which both do):
 
         load_copy      a GPU job may unload the served model and load its own MLX copy (concept learn, J-lens learn)
         measure_served a GPU job may measure the served model where it is, chat refused meanwhile (concept learn on
-                       the engine's own requests, engines/ds4.py)
+                       the engine's own requests, hosted/engine.py)
         token_prompts  /v1/completions feeds a prompt of token ids as given (ids from POST /v1/scope/tokenize); a
                        text prompt would be wrapped in the chat template (learn/calibrate.py sends its rendered
                        conversations so)
@@ -175,7 +176,9 @@ def code_stamp(root: Path = IMPORTED_FROM) -> int:
 
 _BOOT = code_stamp()
 # What loads the installed code into a running server, by its engine (status ``stale``).
-RESTART = {"omlx": "metalscope omlx restart", "ds4": "metalscope ds4 stop, then metalscope ds4"}
+def restart(engine: str) -> str:
+    """How to restart the server of ``engine``, to run the metalscope code installed."""
+    return "metalscope omlx restart" if engine == "omlx" else f"metalscope {engine} stop, then metalscope {engine}"
 
 
 @router.get("/api/status")
@@ -206,7 +209,7 @@ def status(request: Request) -> dict:
         traces_dir=str(config.traces_dir()),
         gpu_lock_enforced=bool(backend.gpu_lock_enforced()),
         patches=backend.patches(),
-        stale=RESTART.get(backend.engine, "restart it") if code_stamp() != _BOOT else None,
+        stale=restart(backend.engine) if code_stamp() != _BOOT else None,
     )
 
 
@@ -224,17 +227,17 @@ SHUTTING_DOWN = threading.Event()
 
 @router.get("/api/live")
 async def live(request: Request, client: str | None = None, experts: bool = False, lens: bool = False,
-               writes: bool = False):
+               writes: bool = False, attn: bool = False):
     """Server-sent events, one per token (livestream.py), of every client's traced replies or ``client``'s;
     ``experts`` adds each token's MoE routing, ``lens`` each read layer's top 10, ``writes`` what each layer wrote into
-    each residual stream."""
+    each residual stream, ``attn`` the prompt event and each token's attention."""
     async def events():
         # uvicorn's graceful shutdown waits for open connections, so a stream
         # must end by itself once shutdown starts (SHUTTING_DOWN, set from
         # uvicorn's signal handler by middleware.patch_uvicorn_shutdown).
         # Subscribed here, not in the route: a response closed before its first step never runs this body, so only
         # here does the finally below always follow the subscription.
-        queue = MANAGER.hub.subscribe(asyncio.get_running_loop(), client, experts, lens, writes)
+        queue = MANAGER.hub.subscribe(asyncio.get_running_loop(), client, experts, lens, writes, attn)
         idle = 0
         try:
             yield ": connected\n\n"
@@ -256,7 +259,7 @@ async def live(request: Request, client: str | None = None, experts: bool = Fals
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-# -- a saved reply: its routing and its n-gram lookup's help; the experts
+# -- a saved reply: its routing, its live events again and its n-gram lookup's help; the experts
 
 
 @router.get("/api/traces/{trace_id}/routing")
@@ -272,6 +275,50 @@ def reply_routing(trace_id: str, last: int | None = None) -> dict:
         return layout.reply_routing(entry["path"], last)
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:   # missing or corrupt: not a 500
         raise HTTPException(status_code=404, detail=f"no routing saved for this reply: {exc}")
+
+
+REPLIES_MAX = 20
+
+
+@router.get("/api/replies")
+def replies(last: int = 5) -> dict:
+    """The newest ``last`` saved replies (at most REPLIES_MAX) of the models loaded here whose live events can be
+    rebuilt (the index's ``replay``), automated runs' left out (store.is_automated), oldest first: ``{"replies": [{id,
+    rid, model, conversation, turn, started, n_tokens}]}``; each one's events at /api/traces/{id}/events."""
+    from .store import is_automated
+    if not 1 <= last <= REPLIES_MAX:
+        raise HTTPException(status_code=400, detail=f"last must be 1 to {REPLIES_MAX}")
+    here = {config.short_name(n) for n in _loaded()}
+    picked = [e for e in read_index() if e.get("replay") and config.short_name(e.get("model")) in here
+              and not is_automated(e.get("client"))][:last]
+    return dict(replies=[dict(id=e["id"], rid=e.get("rid"), model=e.get("model"), conversation=e.get("conversation"),
+                              turn=e.get("turn"), started=e.get("time"), n_tokens=e.get("generated_tokens"))
+                         for e in reversed(picked)])
+
+
+@router.get("/api/traces/{trace_id}/events")
+def reply_events(trace_id: str, experts: bool = False, lens: bool = False, writes: bool = False,
+                 attn: bool = False) -> JSONResponse:
+    """One saved reply as the live stream sent it, ``{"events": [start, token ..., end]}`` with the same fields and
+    the same asks as /api/live (livestream.replay; no prefill events): the dock's view of a reply from before it
+    connected. 409 when it cannot be rebuilt: saved without its read-outs, or its model not loaded here (its
+    tokenizer decodes the words). Built in the route's worker thread, its JSON too (returned as a response: nothing is
+    encoded on the event loop, and a long reply's events run to 100 MB and more), reading only the arrays the asks
+    need (store.Trace.opened)."""
+    from .livestream import replay
+    from .store import Trace
+    entry = _find(trace_id)
+    if not entry.get("replay"):
+        raise HTTPException(status_code=409, detail="this reply was saved without its read-outs")
+    tracer = _tracer_named(entry.get("model"))
+    if tracer is None:
+        raise HTTPException(status_code=409, detail=f"that reply is {entry.get('model')}'s, not loaded here")
+    try:
+        with Trace.opened(entry["path"]) as trace:
+            events = replay(trace, tracer, entry["id"], experts, lens, writes, attn)
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:   # missing or corrupt: not a 500
+        raise HTTPException(status_code=404, detail=f"the reply could not be read: {exc}")
+    return JSONResponse(dict(events=events))
 
 
 @router.post("/api/lookup")
@@ -609,7 +656,7 @@ def steer_from_words(body: dict) -> dict:
     (gigabytes): without one yet, the tracer installs as a steered request
     would, loading it once under its lock however many calls wait; the output
     head read through the tracer (``unembed``: the MLX model's, the GGUF's on
-    ds4), the direction cut to the columns a steer writes where the model has
+    ds4 and llama), the direction cut to the columns a steer writes where the model has
     them (``lens_columns``: Inkling 2's running sum). Names that belong to a
     concept are refused, so a word vector cannot replace a profiled direction."""
     from . import concepts as C
@@ -651,7 +698,7 @@ def _edit_band(tracer) -> tuple[int, int]:
     its middle: Pi's pushLayer): the words route's ``band``, the lens steps' ``edit_band``. The workspace band, or the
     adapter's (ModelTracer.edit_band; Inkling 2: the last block's visits, 42-46 of 48)."""
     from . import jlens
-    own = getattr(tracer, "edit_band", None)                        # Ds4Tracer has none: the workspace band
+    own = getattr(tracer, "edit_band", None)                        # HostedTracer has none: the workspace band
     return own() if own else jlens.workspace_band(tracer.n_layers)
 
 
@@ -933,12 +980,24 @@ def concept_learn_plan(request: Request, name: str, model: str | None = None, co
     """What ``/concept learn NAME [--corpus DIR]`` would do (learn.plan.learn_plan, the start's own checks), for Pi's
     confirm text: where NAME's texts come from (``source``) and who wrote existing ones, or why
     it cannot be learned here (with ``corpus``, also why DIR's texts cannot be used; with ``description``, also a
-    blank one), and its notes. The texts themselves stay out."""
+    blank one; on a server that cannot learn, the start's 409), and its notes. The texts themselves stay out."""
+    if _learn_engine(_backend(request)) is None:      # first: no plan runs here (its checks read the texts)
+        return dict(name=name.strip(), taken=NO_LEARN)
     from .learn.plan import learn_plan
     model = _served_here(request, _job_model(model, "learn with", prefer=models.profile_paths))
     plan = learn_plan(name, model, description, corpus or None)
     plan.pop("read")
     return plan
+
+
+NO_LEARN = "/concept learn measures the model on its own copy or where it is served; not available on this server"
+
+
+def _learn_engine(backend) -> str | None:
+    """Where ``concept learn`` measures on this server: "mlx" (its own copy, ``load_copy``), the hosted engine
+    (``measure_served``), or None."""
+    caps = backend.can()
+    return "mlx" if "load_copy" in caps else backend.engine if "measure_served" in caps else None
 
 
 @router.post("/api/concept/learn")
@@ -947,18 +1006,16 @@ async def concept_learn(body: dict, request: Request) -> dict:
     (model: default the loaded model with concept profiles; description: not
     needed for a library concept, or with corpus,
     a directory of texts written elsewhere). On a ``load_copy`` server
-    it unloads that model for the GPU part; on a ``measure_served`` one (ds4) it
+    it unloads that model for the GPU part; on a ``measure_served`` one (a hosted engine: ds4, llama) it
     measures the served model and chat is refused meanwhile; so Pi asks before
     calling this. 409 with the reason when it cannot start."""
     from .learn import spawn
     model = _served_here(request, _job_model(body.get("model"), "learn with", prefer=models.profile_paths))
-    caps = _backend(request).can()
-    engine = "mlx" if "load_copy" in caps else "ds4" if "measure_served" in caps else None
+    engine = _learn_engine(_backend(request))
     if engine is None:
-        raise HTTPException(status_code=409, detail="/concept learn measures the model on its own copy or where it is "
-                                                    "served; not available on this server")
-    # On ds4 the job asks this proxy; on oMLX the server oMLX's settings name (the job's default).
-    url = _self_url(request) if engine == "ds4" else None
+        raise HTTPException(status_code=409, detail=NO_LEARN)
+    # On a hosted engine the job asks this proxy; on oMLX the server oMLX's settings name (the job's default).
+    url = _self_url(request) if engine != "mlx" else None
     return await _off_loop(lambda: spawn.learn(str(body.get("name") or ""), str(body.get("description") or ""), model,
                                                None, engine, url, corpus=str(body.get("corpus") or "") or None))
 

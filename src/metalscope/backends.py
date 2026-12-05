@@ -1,13 +1,14 @@
-"""The two backends as one thing to start, stop and list: oMLX (its app's server, which loads a model when a request
-names it) and ds4 (ds4-server behind metalscope's proxy, `ds4 serve`, run in the background). One model fits at a
-time on a 128 GB Mac and neither server knows of the other's memory (oMLX refuses a load, HTTP 507, while ds4 holds
-its model), so starting one backend's model frees the other's first.
+"""The backends as one thing to start, stop and list: oMLX (its app's server, which loads a model when a request names
+it) and the hosted engines, ds4 and llama.cpp (each engine's server behind metalscope's proxy, `<engine> serve`, run in
+the background; hosted/). One model fits at a time on a 128 GB Mac and no server knows of another's memory (oMLX
+refuses a load, HTTP 507, while ds4 holds its model), so starting one backend's model frees the others' first.
 
-ds4's models are the GGUF files it has served (`ds4/models.json`: each name's file and ds4-server options, written
-by `ds4 serve`) and the servable ones in the GGUF folders (`METALSCOPE_DS4_GGUF`, `ds4 install`'s `gguf/`). A model
-runs at its own maximum context unless told otherwise (`--ctx`): what the GGUF says (Qwen3.8 Flash Next 262,144,
-DeepSeek V4.1 1,048,576; ds4 plans 89.3 and 93.9 GiB for them). oMLX's models are what its /v1/models lists, kept
-(`omlx/models.json`) for when oMLX is not running. `status()` is both, for `metalscope status` and Pi's /model."""
+A hosted engine's models are the GGUF files it has served (`<engine>/models.json`: each name's file and server
+options, written by `<engine> serve`) and the servable ones in its GGUF folders (`METALSCOPE_<ENGINE>_GGUF`, its
+build's `gguf/`). A model runs at its own maximum context unless told otherwise (`--ctx`): what the GGUF says (Qwen3.8
+Flash Next 262,144, DeepSeek V4.1 1,048,576; ds4 plans 89.3 and 93.9 GiB for them). oMLX's models are what its
+/v1/models lists, kept (`omlx/models.json`) for when oMLX is not running. `status()` is every backend, for
+`metalscope status` and Pi's /model."""
 
 from __future__ import annotations
 
@@ -16,7 +17,6 @@ import fcntl
 import http.client
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -32,21 +32,24 @@ from .omlx import admin as omlx_admin
 
 Log = Callable[[str], None]
 CHAT_MODEL_SKIP = ("markitdown", "embed", "rerank", "whisper", "tts")   # oMLX entries that are not chat models (as Pi's)
-DS4_CHAT = dict(reasoning=True, thinking_format="qwen-chat-template")  # ds4-server's thinking switch, every model
-DS4_LOAD_TIMEOUT = 1800.0                                             # V4.1's first load reads 340 GiB
-DEFAULT_CTX = 32768                                                   # ds4-server's context when a GGUF names none
-DS4_SERVER_PORT = 8010                                                # ds4-server behind the proxy (ds4 serve --ds4-port)
-DS4_EXTRA = ("fastapi", "uvicorn", "httpx", "tokenizers")             # what `ds4 serve` imports from the [ds4] extra
-DS4_LOADING = "ds4 loading"                                           # the GPU lock's holder while ds4 loads (free_for_ds4)
-DS4_EXTRA_INSTALL = 'uv tool install --reinstall "metalscope[ds4]"'
+DEFAULT_CTX = 32768                                                   # a server's context when a GGUF names none
+SERVE_EXTRA = ("fastapi", "uvicorn", "httpx", "tokenizers")           # what `<engine> serve` imports (its extra)
+LOADING = "loading"                                                   # the GPU lock's holder while one loads: "ds4 loading NAME"
 
 
-def _ds4_home() -> Path:
-    return config.home() / "ds4"
+def hosted() -> tuple[str, ...]:
+    """The engines behind metalscope's proxy (hosted.hosts()), in the order status lists them."""
+    from .hosted import hosts
+    return tuple(hosts())
+
+
+def _host(engine: str):
+    from .hosted import host
+    return host(engine)
 
 
 def _write_json(path: Path, value) -> None:
-    # A unique temp file per write: `ds4 start` and the serve it spawns both write serving.json.
+    # A unique temp file per write: `<engine> start` and the serve it spawns both write serving.json.
     config.atomic_write(path, json.dumps(value, indent=1))
 
 
@@ -73,50 +76,51 @@ def _command(pid) -> str:
         return ""
 
 
-def is_serve(command: str) -> bool:
-    """A `ds4 serve` process's command line: Python (or the metalscope script) running metalscope's ds4 serve; not a
-    shell, editor or monitor whose command line merely holds those words."""
+def is_serve(command: str, engine: str) -> bool:
+    """An `<engine> serve` process's command line: Python (or the metalscope script) running metalscope's serve for
+    ``engine``; not a shell, editor or monitor whose command line merely holds those words."""
     words = command.split()
     exe = Path(words[0]).name.lower() if words else ""          # a framework Python shows as .../MacOS/Python
     return bool(words) and (exe.startswith("python") or exe == "metalscope") \
-        and "ds4 serve" in command and "metalscope" in command
+        and f"{engine} serve" in command and "metalscope" in command
 
 
-def _is_ds4_server(pid) -> bool:
+def _is_server(engine: str, pid) -> bool:
     words = _command(pid).split()
-    return bool(words) and Path(words[0]).name == "ds4-server"
+    return bool(words) and Path(words[0]).name == _host(engine).server
 
 
-def _ds4_servers() -> list[int]:
-    """metalscope's ds4-servers: the one our `ds4 serve` started (serving.json names it), while that pid still runs a
-    ds4-server, and any run from metalscope's own build (`ds4 serve` starts it by that absolute path: one started by
-    hand from it, or left running when serve was killed, has no pid recorded). Never another one on the machine
-    (another build's)."""
-    from .ds4.build import build_dir
-    pid = config.read_json(_ds4_home() / "serving.json", {}).get("server")
-    ours = [pid] if _alive(pid) and _is_ds4_server(pid) else []
-    return ours + [p for p in ds4_servers_from(build_dir()) if p not in ours]
+def _servers(engine: str) -> list[int]:
+    """metalscope's servers of ``engine``: the one our serve started (serving.json names it), while that pid still runs
+    that server, and any run from metalscope's own build (serve starts it by that absolute path: one started by hand
+    from it, or left running when serve was killed, has no pid recorded). Never another one on the machine (another
+    build's)."""
+    pid = config.read_json(_host(engine).home() / "serving.json", {}).get("server")
+    ours = [pid] if _alive(pid) and _is_server(engine, pid) else []
+    return ours + [p for p in servers_from(engine, _host(engine).build().build_dir()) if p not in ours]
 
 
-def ds4_servers_from(d: Path) -> list[int]:
-    """The ds4-servers running the build in ``d`` (started by its absolute path, as `ds4 serve` starts it)."""
-    exe = str(d.expanduser().resolve() / "ds4-server")
-    return [p for p in _pgrep("-x", "ds4-server") if _command(p).split()[:1] == [exe]]
+def servers_from(engine: str, d: Path) -> list[int]:
+    """The servers of ``engine`` running the build in ``d`` (started by its absolute path, as serve starts it)."""
+    exe = str(_host(engine).build().exe(d.expanduser().resolve()))
+    return [p for p in _pgrep("-x", _host(engine).server) if _command(p).split()[:1] == [exe]]
 
 
-def other_ds4_servers() -> list[int]:
-    """ds4-servers metalscope did not start (or no longer knows of): `ds4 stop` leaves them alone and says so."""
-    ours = set(_ds4_servers())
-    return [p for p in _pgrep("-x", "ds4-server") if p not in ours]
+def other_servers(engine: str) -> list[int]:
+    """Servers of ``engine`` metalscope did not start (or no longer knows of): `stop` leaves them alone and says so."""
+    ours = set(_servers(engine))
+    return [p for p in _pgrep("-x", _host(engine).server) if p not in ours]
 
 
-def require_ds4_extra() -> None:
-    """SystemExit with the install line unless the [ds4] extra's packages are here (`ds4 serve` imports them): checked
-    before anything is stopped or unloaded, so a plain install never frees oMLX's model only to fail at the import."""
+def require_extra(engine: str) -> None:
+    """SystemExit with the install line unless the engine's extra's packages are here (`<engine> serve` imports
+    them): checked before anything is stopped or unloaded, so a plain install never frees oMLX's model only to fail at
+    the import."""
     import importlib.util
-    missing = [m for m in DS4_EXTRA if importlib.util.find_spec(m) is None]
+    missing = [m for m in SERVE_EXTRA if importlib.util.find_spec(m) is None]
     if missing:
-        raise SystemExit(f"ds4 needs metalscope's [ds4] extra (missing {', '.join(missing)}): {DS4_EXTRA_INSTALL}")
+        raise SystemExit(f"{engine} needs metalscope's [{engine}] extra (missing {', '.join(missing)}): "
+                         f'uv tool install --reinstall "metalscope[{engine}]"')
 
 
 def port_taken(port: int) -> bool:
@@ -154,8 +158,8 @@ def require_free_ports(ports: dict) -> None:
 @contextlib.contextmanager
 def switching(log: Log = print, wait: bool = True):
     """One backend switch at a time, across processes (two Pi sessions, a terminal): deciding what runs, stopping the
-    other, and starting the new one, so two models never load at once. ds4's load is held by the GPU lock instead
-    (`free_for_ds4`): its `ds4 serve` is in serving.json (and found by is_serve) from the moment it starts. Each step
+    others, and starting the new one, so two models never load at once. A hosted engine's load is held by the GPU lock
+    instead (`free_for`): its serve is in serving.json (and found by is_serve) from the moment it starts. Each step
     that stops or starts something checks `gpu_free` first. A job's start holds it too (``wait`` False: ValueError
     while a switch is under way), so no job starts between a switch's check and what it stops."""
     path = config.home() / "backends.lock"
@@ -174,13 +178,18 @@ def switching(log: Log = print, wait: bool = True):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def _loading(holder) -> bool:
+    """The GPU lock held by a hosted engine's own load (free_for), from its serve that runs."""
+    return any(holder.what.startswith(f"{e} {LOADING}") and holder.pid in _serve_pids(e) for e in hosted())
+
+
 def gpu_free(act: str = "switch backends") -> None:
     """Whether the served model may be taken away now: refused (SystemExit with its message: "cannot ``act`` now")
     while any job runs (a calibration talks to the served model and holds no lock; a learn job between its GPU
     steps does the same) or a GPU job holds the GPU lock (gpulock.py): it measures the served model, or its own copy
     in the memory a switch would use. Checked inside ``switching``, right before a step that stops or starts
-    something (a switch that changes nothing goes ahead). ds4's own load (`free_for_ds4`) is no refusal: a switch
-    stops it. A job's own window unloads and reloads through the admin API, never through here."""
+    something (a switch that changes nothing goes ahead). A hosted engine's own load (`free_for`) is no refusal: a
+    switch stops it. A job's own window unloads and reloads through the admin API, never through here."""
     from . import gpulock
     from .learn import state
     job = state.running()
@@ -188,22 +197,30 @@ def gpu_free(act: str = "switch backends") -> None:
         raise SystemExit(f"cannot {act} now: {state.running_text(job)}; wait for it or stop it: "
                          f"metalscope jobs cancel {job['job']}")
     holder = gpulock.held()
-    if holder is not None and not (holder.what.startswith(DS4_LOADING) and holder.pid in _serve_pids()):
+    if holder is not None and not _loading(holder):
         raise SystemExit(f"cannot {act} now: {holder.doing()}; try again when it is done")
 
 
-def free_for_ds4(name: str, log: Log = print):
-    """Room for ds4's model, the one path for `ds4 serve` (by hand or from `ds4 start`): refused while another ds4
-    runs, then the GPU lock taken and oMLX's models unloaded under it. Returned held: serve releases it once
-    ds4-server answers or has stopped, so meanwhile oMLX refuses a load (omlx/patches.py patch_engine_pool) that its
-    own memory check might pass while ds4's weights page in."""
+def stop_others(engine: Optional[str], log: Log = print) -> None:
+    """Every hosted engine but ``engine`` stopped (each waits for its server's memory): one model at a time."""
+    for other in hosted():
+        if other != engine:
+            _stop(other, log)
+
+
+def free_for(engine: str, name: str, log: Log = print):
+    """Room for ``engine``'s model, the one path for `<engine> serve` (by hand or from `start`): refused while that
+    engine runs another serve, the other hosted engines stopped, then the GPU lock taken and oMLX's models unloaded
+    under it. Returned held: serve releases it once its server answers or has stopped, so meanwhile oMLX refuses a
+    load (omlx/patches.py patch_engine_pool) that its own memory check might pass while the weights page in."""
     from . import gpulock
-    others = [p for p in _serve_pids() + _ds4_servers() if p != os.getpid()]
+    others = [p for p in _serve_pids(engine) + _servers(engine) if p != os.getpid()]
     if others:
-        raise SystemExit(f"ds4 already runs (pid {others[0]}): metalscope ds4 stop")
+        raise SystemExit(f"{engine} already runs (pid {others[0]}): metalscope {engine} stop")
     gpu_free(f"serve {name}")                     # it unloads oMLX's model, which a job may be talking to
+    stop_others(engine, log)
     try:
-        lock = gpulock.GpuLock(gpulock.Holder(f"{DS4_LOADING} {name}")).acquire()
+        lock = gpulock.GpuLock(gpulock.Holder(f"{engine} {LOADING} {name}")).acquire()
     except gpulock.LockBusy as exc:
         raise SystemExit(str(exc))
     try:
@@ -223,56 +240,35 @@ def memory_free() -> Optional[int]:
         return None
 
 
-# ---------------------------------------------------------------- ds4's models
+# ---------------------------------------------------------------- a hosted engine's models
 
-def gguf_info(path: Path) -> Optional[dict]:
+def gguf_info(path: Path, engine: str) -> Optional[dict]:
     """A GGUF's architecture, its family and its maximum context (its header only: a few ms however large the file);
-    None when it is not a file metalscope's ds4 capture covers (ds4/vocab.py FAMILIES)."""
-    from .ds4.vocab import FAMILIES, read_gguf_meta
+    None when it is not a file ``engine``'s capture covers (Host.families)."""
+    from .hosted.vocab import read_gguf_meta
+    families = _host(engine).families
     try:
         meta = read_gguf_meta(path)
     except (OSError, ValueError, KeyError):
         return None
     arch = meta.get("general.architecture")
-    if arch not in FAMILIES:
+    if arch not in families or _host(engine).unservable(path):
         return None
     ctx = meta.get(f"{arch}.context_length") or meta.get(f"{arch}.max_position_embeddings")
-    return dict(arch=arch, family=FAMILIES[arch], ctx=int(ctx) if ctx else None)
+    return dict(arch=arch, family=families[arch], ctx=int(ctx) if ctx else None)
 
 
-def ds4_chat(family: str) -> dict:
-    """A ds4 model's entry in /scope/api/status ``chat`` (the proxy's, and status() here for a model not served):
-    ds4-server's thinking switch, whether metalscope was run on its family on ds4, and the edit (the proxy takes one
-    for every model: its ``edit_at``)."""
-    return dict(DS4_CHAT, tested=tested("ds4", family), edit=True)
-
-
-def _ram() -> int:
-    try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    except (OSError, ValueError):
-        return 128 << 30
-
-
-def default_args(arch: str, gguf: Path) -> list[str]:
-    """ds4-server options a model needs when it was never served with its own: Qwen3.8's MTP head (faster decoding);
-    V4.1 streams its experts from the SSD when the file is larger than the machine can hold (341 GiB on 128 GB)."""
-    if arch == "qwen4exp":
-        return ["--mtp"]
-    if arch == "deepseek41" and gguf.stat().st_size > 0.6 * _ram():
-        return ["--ssd-streaming"]
-    return []
-
-
-def strip_ctx(args: list[str]) -> tuple[list[str], Optional[int]]:
-    """ds4-server options without the context size, and that size (the model's own is the default, not a remembered one)."""
+def strip_ctx(args: list[str], engine: str) -> tuple[list[str], Optional[int]]:
+    """The server options without the context size, and that size (the model's own is the default, not a remembered
+    one): ``engine``'s options for it (Host.ctx_options), spaced or with =."""
+    opts = _host(engine).ctx_options
     out, ctx, i = [], None, 0
     while i < len(args):
         a = args[i]
-        if a in ("--ctx", "-c") and i + 1 < len(args):
+        if a in opts and i + 1 < len(args):
             ctx, i = int(args[i + 1]), i + 2
             continue
-        if a.startswith("--ctx="):
+        if a.split("=", 1)[0] in opts and "=" in a:
             ctx = int(a.split("=", 1)[1])
         else:
             out.append(a)
@@ -280,51 +276,52 @@ def strip_ctx(args: list[str]) -> tuple[list[str], Optional[int]]:
     return out, ctx
 
 
-def register(name: str, gguf: Path, args: list[str]) -> None:
-    """Remember a ds4 model: its name, file and ds4-server options, and that it was served last (`ds4 serve` calls this
-    once ds4-server answers, so options that fail to load are not kept, nor a model that never loaded; Pi lists it
-    from now on)."""
-    path = _ds4_home() / "models.json"
+def register(engine: str, name: str, gguf: Path, args: list[str]) -> None:
+    """Remember a model of ``engine``: its name, file and server options, and that it was served last (serve calls
+    this once its server answers, so options that fail to load are not kept, nor a model that never loaded; Pi lists
+    it from now on)."""
+    path = _host(engine).home() / "models.json"
     reg = config.read_json(path, {})
-    entry = dict(gguf=str(Path(gguf).expanduser().resolve()), args=strip_ctx(args)[0])
+    entry = dict(gguf=str(Path(gguf).expanduser().resolve()), args=strip_ctx(args, engine)[0])
     if reg.get(name) != entry:
         reg[name] = entry
         _write_json(path, reg)
-    _write_json(_ds4_home() / "last.json", dict(name=name))
+    _write_json(_host(engine).home() / "last.json", dict(name=name))
 
 
-def gguf_dirs() -> list[Path]:
-    from .ds4.build import build_dir
-    env = os.environ.get("METALSCOPE_DS4_GGUF", "")
-    return [Path(p).expanduser() for p in env.split(os.pathsep) if p] + [build_dir() / "gguf"]
+def gguf_dirs(engine: str) -> list[Path]:
+    env = config.env(f"{engine.upper()}_GGUF") or ""
+    return [Path(p).expanduser() for p in env.split(os.pathsep) if p] + [_host(engine).build().build_dir() / "gguf"]
 
 
-def ds4_models() -> list[dict]:
-    """Every ds4 model: the remembered ones whose file is there, then the servable GGUFs in the GGUF folders not
-    remembered yet (named as `ds4 serve` names them, the file name and -ds4). Each: name, gguf, args, ctx, arch."""
+def models(engine: str) -> list[dict]:
+    """Every model of ``engine``: the remembered ones whose file is there, then the servable GGUFs in its GGUF folders
+    not remembered yet (named as serve names them, the file name and -<engine>). Each: name, gguf, args, ctx, arch."""
+    host = _host(engine)
     out, seen = [], set()
-    for name, e in config.read_json(_ds4_home() / "models.json", {}).items():
+    for name, e in config.read_json(_host(engine).home() / "models.json", {}).items():
         gguf = Path(e.get("gguf", ""))
-        info = gguf_info(gguf) if gguf.is_file() else None
+        info = gguf_info(gguf, engine) if gguf.is_file() else None
         if info:
             out.append(dict(name=name, gguf=str(gguf), args=list(e.get("args") or []), **info))
             seen.add(str(gguf))
-    for d in gguf_dirs():
+    for d in gguf_dirs(engine):
         for gguf in sorted(d.glob("*.gguf")) if d.is_dir() else []:
             gguf = gguf.resolve()
             if str(gguf) in seen:
                 continue
-            info = gguf_info(gguf)
+            info = gguf_info(gguf, engine)
             if info:
-                out.append(dict(name=f"{gguf.stem}-ds4", gguf=str(gguf), args=default_args(info["arch"], gguf), **info))
+                out.append(dict(name=f"{gguf.stem}-{engine}", gguf=str(gguf), args=host.default_args(info["arch"], gguf),
+                                **info))
                 seen.add(str(gguf))
     return out
 
 
-def ds4_model(spec: str, name: Optional[str] = None) -> dict:
-    """A ds4 model by its name, or by a GGUF file's path (named `name`, else as `ds4 serve` names it)."""
-    models = ds4_models()
-    hit = next((m for m in models if m["name"] == spec), None)
+def model(engine: str, spec: str, name: Optional[str] = None) -> dict:
+    """A model of ``engine`` by its name, or by a GGUF file's path (named `name`, else as serve names it)."""
+    have = models(engine)
+    hit = next((m for m in have if m["name"] == spec), None)
     if hit:
         return hit
     path = Path(spec).expanduser()
@@ -332,69 +329,72 @@ def ds4_model(spec: str, name: Optional[str] = None) -> dict:
         if not path.is_file():
             raise SystemExit(f"{path}: no such file")
         path = path.resolve()
-        info = gguf_info(path)
+        info = gguf_info(path, engine)
         if not info:
-            raise SystemExit(f"{path.name}: not a model metalscope's ds4 capture covers (Qwen3.8 Flash Next, DeepSeek V4.1)")
-        known = next((m for m in models if m["gguf"] == str(path) and (name is None or m["name"] == name)), None)
-        return known or dict(name=name or f"{path.stem}-ds4", gguf=str(path), args=default_args(info["arch"], path), **info)
-    names = ", ".join(m["name"] for m in models) or "none yet (a GGUF file's path serves one)"
-    raise SystemExit(f"no ds4 model {spec!r}; ds4's models: {names}")
+            raise SystemExit(_host(engine).unservable(path) or
+                             f"{path.name}: not a model metalscope's {engine} capture covers ({_host(engine).covers})")
+        known = next((m for m in have if m["gguf"] == str(path) and (name is None or m["name"] == name)), None)
+        return known or dict(name=name or f"{path.stem}-{engine}", gguf=str(path),
+                             args=_host(engine).default_args(info["arch"], path), **info)
+    names = ", ".join(m["name"] for m in have) or "none yet (a GGUF file's path serves one)"
+    raise SystemExit(f"no {engine} model {spec!r}; {engine}'s models: {names}")
 
 
-# ---------------------------------------------------------------- ds4's server
+# ---------------------------------------------------------------- a hosted engine's server
 
-def write_serving(name: str, ctx: Optional[int], pid: Optional[int] = None, server: Optional[int] = None) -> None:
-    """`ds4 serve` running: which process serves what (`ds4 stop`, `status` and Pi read it; gone when serve exits).
-    Written by `ds4 start` as it spawns serve (pid: serve's) and again by serve itself, then with the ds4-server it
-    started (server: its pid, the one `ds4 stop` stops)."""
+def write_serving(engine: str, name: str, ctx: Optional[int], pid: Optional[int] = None,
+                  server: Optional[int] = None) -> None:
+    """`<engine> serve` running: which process serves what (`stop`, `status` and Pi read it; gone when serve exits).
+    Written by `start` as it spawns serve (pid: serve's) and again by serve itself, then with the server it started
+    (server: its pid, the one `stop` stops)."""
     rec = dict(pid=pid or os.getpid(), name=name, ctx=ctx)
     if server is not None:
         rec["server"] = server
-    _write_json(_ds4_home() / "serving.json", rec)
+    _write_json(_host(engine).home() / "serving.json", rec)
 
 
-def clear_serving() -> None:
-    path = _ds4_home() / "serving.json"
+def clear_serving(engine: str) -> None:
+    path = _host(engine).home() / "serving.json"
     if config.read_json(path, {}).get("pid") == os.getpid():
         path.unlink(missing_ok=True)
 
 
-def _serve_pids() -> list[int]:
-    """`ds4 serve` processes: the recorded one (while that pid still runs serve: a stale record's pid may be another
-    process's by now), and any other running one (started by hand while another serve held the record)."""
-    st = config.read_json(_ds4_home() / "serving.json", {})
-    pids = [st["pid"]] if _alive(st.get("pid")) and is_serve(_command(st["pid"])) else []
-    return pids + [p for p in _pgrep("-f", "ds4 serve") if p not in pids and is_serve(_command(p))]
+def _serve_pids(engine: str) -> list[int]:
+    """`<engine> serve` processes: the recorded one (while that pid still runs serve: a stale record's pid may be
+    another process's by now), and any other running one (started by hand while another serve held the record)."""
+    st = config.read_json(_host(engine).home() / "serving.json", {})
+    pids = [st["pid"]] if _alive(st.get("pid")) and is_serve(_command(st["pid"]), engine) else []
+    return pids + [p for p in _pgrep("-f", f"{engine} serve") if p not in pids and is_serve(_command(p), engine)]
 
 
-def _proxy_models(url: str = client.DS4_URL) -> Optional[list[dict]]:
-    try:   # the standard library: a plain install (no ds4 extra) has no httpx
+def _proxy_models(url: str) -> Optional[list[dict]]:
+    try:   # the standard library: a plain install (no serve extra) has no httpx
         with urllib.request.urlopen(f"{url}/v1/models", timeout=2.0) as r:
             return json.loads(r.read()).get("data", [])
     except (OSError, ValueError, http.client.HTTPException):   # URLError, HTTPError (not 200), timeouts; not HTTP
         return None
 
 
-def ds4_serving() -> Optional[dict]:
-    """What ds4 serves now: name, ctx, ready (the proxy answers; it opens once the model is loaded); None when no
-    `ds4 serve` runs."""
-    pids = _serve_pids()
+def serving(engine: str) -> Optional[dict]:
+    """What ``engine`` serves now: name, ctx, ready (the proxy answers; it opens once the model is loaded); None when no
+    `<engine> serve` runs."""
+    pids = _serve_pids(engine)
     if not pids:
         return None
-    st = config.read_json(_ds4_home() / "serving.json", {})
+    st = config.read_json(_host(engine).home() / "serving.json", {})
     st = st if st.get("pid") in pids else {}
-    data = _proxy_models()
+    data = _proxy_models(_host(engine).url())
     if data:
         m = data[0]
         return dict(pid=pids[0], name=m.get("id"), ctx=m.get("max_model_len"), ready=True)
     return dict(pid=pids[0], name=st.get("name"), ctx=st.get("ctx"), ready=False)
 
 
-def ds4_stop(log: Log = print, timeout: float = 90.0) -> bool:
-    """Stop `ds4 serve` (it stops its ds4-server) and wait until ds4-server has exited and its memory is free;
+def stop(engine: str, log: Log = print, timeout: float = 90.0) -> bool:
+    """Stop `<engine> serve` (it stops its server) and wait until the server has exited and its memory is free;
     False when nothing was running."""
     with switching(log):
-        return _ds4_stop(log, timeout)
+        return _stop(engine, log, timeout)
 
 
 def _signal(pids, sig) -> None:
@@ -403,20 +403,20 @@ def _signal(pids, sig) -> None:
             os.kill(pid, sig)
 
 
-def _ds4_stop(log: Log = print, timeout: float = 90.0) -> bool:
-    pids = _serve_pids()
-    servers = _ds4_servers()                          # read now: serve removes its record as it exits
+def _stop(engine: str, log: Log = print, timeout: float = 90.0) -> bool:
+    pids = _serve_pids(engine)
+    servers = _servers(engine)                        # read now: serve removes its record as it exits
 
     def running() -> list[int]:
-        return [p for p in servers if _alive(p) and _is_ds4_server(p)]
+        return [p for p in servers if _alive(p) and _is_server(engine, p)]
     if not pids and not servers:
-        (_ds4_home() / "serving.json").unlink(missing_ok=True)      # a stale record
+        (_host(engine).home() / "serving.json").unlink(missing_ok=True)      # a stale record
         return False
     gpu_free()
     _signal(pids, signal.SIGINT)
     end = time.monotonic() + timeout
     while time.monotonic() < end and (any(_alive(p) for p in pids) or running()):
-        if not any(_alive(p) for p in pids):          # serve gone (killed), its ds4-server left behind
+        if not any(_alive(p) for p in pids):          # serve gone (killed), its server left behind
             _signal(running(), signal.SIGTERM)
         time.sleep(0.5)
     left = running()
@@ -424,20 +424,16 @@ def _ds4_stop(log: Log = print, timeout: float = 90.0) -> bool:
     end = time.monotonic() + 15                       # its memory is free once it has exited
     while left and running() and time.monotonic() < end:
         time.sleep(0.2)
-    (_ds4_home() / "serving.json").unlink(missing_ok=True)
-    log("ds4 stopped" + (" (ds4-server killed)" if left else ""))
+    (_host(engine).home() / "serving.json").unlink(missing_ok=True)
+    log(f"{engine} stopped" + (f" ({_host(engine).server} killed)" if left else ""))
     return True
 
 
-# ds4-server's own messages, after its log's timestamp: "1120 03:14:15 ds4-server: unknown option: --x".
-DS4_SAID = re.compile(r"^(?:\d{4} \d\d:\d\d:\d\d )?ds4-server: ")
-
-
-def _log_tail(name: str = "ds4-server.log", n: int = 6, said: Optional[re.Pattern] = None) -> str:
+def _log_tail(engine: str, name: str, n: int = 6, said=None) -> str:
     """A log's last ``n`` lines. With ``said``: when the last line it matches is not among them (ds4-server prints
     its whole usage text after a bad option), that line first, then the last 3."""
     try:
-        lines = (_ds4_home() / name).read_text(errors="replace").splitlines()
+        lines = (_host(engine).home() / name).read_text(errors="replace").splitlines()
     except OSError:
         return ""
     tail = lines[-n:]
@@ -447,102 +443,115 @@ def _log_tail(name: str = "ds4-server.log", n: int = 6, said: Optional[re.Patter
     return "\n".join("  " + x for x in tail)
 
 
-def _why_stopped(since: Optional[float] = None) -> str:
-    """ds4-server's last lines (a failed load; its own error first, ``_log_tail``) when it ran since ``since``, then
+def _why_stopped(engine: str, since: Optional[float] = None) -> str:
+    """The server's last lines (a failed load; its own error first, ``_log_tail``) when it ran since ``since``, then
     serve's own (a GGUF refused, oMLX not freed, a port taken): the reason last, as Pi keeps a switch's last lines."""
-    path = _ds4_home() / "ds4-server.log"
+    host = _host(engine)
+    log_name = f"{host.server}.log"
+    path = _host(engine).home() / log_name
     try:
         ran = since is None or path.stat().st_mtime >= since
     except OSError:
         ran = False
-    return (f"ds4-server ({path}):\n{_log_tail(said=DS4_SAID)}\n" if ran else "") + \
-        f"`ds4 serve` ({_ds4_home() / 'serve.log'}):\n{_log_tail('serve.log')}"
+    return (f"{host.server} ({path}):\n{_log_tail(engine, log_name, said=host.said)}\n" if ran else "") + \
+        f"`{engine} serve` ({_host(engine).home() / 'serve.log'}):\n{_log_tail(engine, 'serve.log')}"
 
 
-def ds4_start(spec: Optional[str] = None, name: Optional[str] = None, ctx: Optional[int] = None,
-              args: Optional[list[str]] = None, wait: bool = True, log: Log = print) -> dict:
-    """Serve a ds4 model in the background: a different ds4 model stopped, then `ds4 serve` started (it unloads oMLX's
-    models first: free_for_ds4) at the model's own maximum context (or `ctx`); with `wait`, until it answers, else until it loads. No
-    `spec`: the model ds4 serves or last served, else its only one. Refused before anything is stopped or unloaded when
-    the [ds4] extra is missing, and before oMLX's model is unloaded when the proxy's or ds4-server's port is taken."""
-    require_ds4_extra()
+def start(engine: str, spec: Optional[str] = None, name: Optional[str] = None, ctx: Optional[int] = None,
+          args: Optional[list[str]] = None, wait: bool = True, log: Log = print) -> dict:
+    """Serve a model of ``engine`` in the background: a different model of it and the other hosted engines stopped,
+    then `<engine> serve` started (it unloads oMLX's models first: free_for) at the model's own maximum context (or
+    `ctx`); with `wait`, until it answers, else until it loads. No `spec`: the model it serves or last served, else
+    its only one. Refused before anything is stopped or unloaded when the engine's extra is missing, an option is
+    refused (Host.check_options) or the GGUF is not its checkpoint's shape (Host.check_shape), and before the other
+    engines are stopped when the proxy's or the server's port is taken. Serving it already, the other hosted engines
+    are stopped all the same (a record left by one whose pid was reused is removed: Pi reads it)."""
+    host = _host(engine)
+    require_extra(engine)
     if spec is None:
-        cur = ds4_serving()
-        last = config.read_json(_ds4_home() / "last.json", {}).get("name")
-        models = ds4_models()
-        spec = (cur or {}).get("name") or last or (models[0]["name"] if len(models) == 1 else None)
+        cur = serving(engine)
+        last = config.read_json(_host(engine).home() / "last.json", {}).get("name")
+        have = models(engine)
+        spec = (cur or {}).get("name") or last or (have[0]["name"] if len(have) == 1 else None)
         if spec is None:
-            raise SystemExit("which model? " + (", ".join(m["name"] for m in models) or
-                                                "none yet: metalscope ds4 PATH.gguf serves one"))
+            raise SystemExit("which model? " + (", ".join(m["name"] for m in have) or
+                                                f"none yet: metalscope {engine} PATH.gguf serves one"))
     try:
-        m = ds4_model(spec, name)
+        m = model(engine, spec, name)
     except SystemExit:
         # A model on its first load is remembered only once it has loaded (register): the one loading is that name.
-        cur = ds4_serving()
+        cur = serving(engine)
         if not (cur and cur["name"] == spec and args is None and ctx in (None, cur["ctx"])):
             raise
         m = dict(name=spec, args=[], ctx=cur["ctx"])
-    changed = False                               # other ds4-server options than the model runs with: a restart
+    changed = False                               # other server options than the model runs with: a restart
     if args is not None:
-        new, given = strip_ctx(args)
+        new, given = strip_ctx(args, engine)
         changed, m["args"] = new != m["args"], new
         ctx = ctx or given
+    host.check_options(m["args"], Path(m["gguf"]) if m.get("gguf") else None)
     asked = ctx                                   # a context asked for; else whatever the model runs at is right
     ctx = ctx or m["ctx"] or DEFAULT_CTX          # the model's maximum
     with switching(log):
-        cur = ds4_serving()
+        cur = serving(engine)
         same = cur and cur["name"] == m["name"] and not changed and (asked is None or cur["ctx"] in (None, asked))
         if not same and "gguf" not in m:
-            raise SystemExit(f"ds4 stopped while loading {m['name']} for the first time: give its GGUF path")
-        if not same:
-            from .ds4.build import refuse_stale
-            refuse_stale()                        # before anything is stopped: serve would only exit while loading
+            raise SystemExit(f"{engine} stopped while loading {m['name']} for the first time: give its GGUF path")
+        if same:
+            stop_others(engine, log)
+        else:
+            host.build().refuse_stale()           # before anything is stopped: serve would only exit while loading
+            host.check_shape(Path(m["gguf"]), m["name"])
             gpu_free()
-            if cur:
-                _ds4_stop(log)                    # its ports are ours until it has stopped
-            require_free_ports({urllib.parse.urlsplit(client.DS4_URL).port: "metalscope's ds4 proxy",
-                                DS4_SERVER_PORT: "ds4-server"})
-            cmd = [sys.executable, "-m", "metalscope.cli", "ds4", "serve", m["gguf"], "--name", m["name"],
-                   "--", *m["args"], "--ctx", str(ctx)]
-            with open(config.rotated_log(_ds4_home() / "serve.log"), "ab") as out:
+            _stop(engine, log)                    # its ports are ours until it has stopped (a killed serve's server too)
+            require_free_ports({urllib.parse.urlsplit(host.url()).port: f"metalscope's {engine} proxy",
+                                host.server_port: host.server})
+            stop_others(engine, log)
+            cmd = [sys.executable, "-m", "metalscope.cli", engine, "serve", m["gguf"], "--name", m["name"],
+                   "--", *m["args"], host.ctx_options[0], str(ctx)]
+            _host(engine).home().mkdir(parents=True, exist_ok=True)
+            with open(config.rotated_log(_host(engine).home() / "serve.log"), "ab") as out:
                 out.write(f"\n==== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(cmd)}\n".encode())
                 out.flush()
                 proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                         start_new_session=True)
-            write_serving(m["name"], ctx, pid=proc.pid)
-            log(f"ds4 loading {m['name']} at {ctx:,} context (log {_ds4_home() / 'ds4-server.log'})")
+            write_serving(engine, m["name"], ctx, pid=proc.pid)
+            log(f"{engine} loading {m['name']} at {ctx:,} context (log {_host(engine).home() / (host.server + '.log')})")
     try:
         if same:
-            log(f"ds4 already serves {m['name']}" + ("" if cur["ready"] else " (loading)"))
+            log(f"{engine} already serves {m['name']}" + ("" if cur["ready"] else " (loading)"))
             if wait and not cur["ready"]:
-                _wait_ds4(m["name"], None, log)
+                _wait(engine, m["name"], None, log)
             return dict(m, ctx=cur["ctx"] or ctx)
-        _wait_ds4(m["name"], proc, log, loading=not wait)
+        _wait(engine, m["name"], proc, log, loading=not wait)
         return dict(m, ctx=ctx)
     except KeyboardInterrupt:           # serve runs in its own session: only the wait stops
-        log(f"ds4 goes on loading {m['name']} in the background (metalscope ds4 stop stops it)")
+        log(f"{engine} goes on loading {m['name']} in the background (metalscope {engine} stop stops it)")
         raise
 
 
-def _wait_ds4(name: str, proc: Optional[subprocess.Popen], log: Log, timeout: float = DS4_LOAD_TIMEOUT,
-              loading: bool = False) -> None:
-    """Until ds4 answers; with ``loading``, until ds4-server is loading (oMLX freed: serve records its pid then)."""
+def _wait(engine: str, name: str, proc: Optional[subprocess.Popen], log: Log, timeout: Optional[float] = None,
+          loading: bool = False) -> None:
+    """Until ``engine`` answers; with ``loading``, until its server is loading (oMLX freed: serve records its pid
+    then)."""
+    host = _host(engine)
+    timeout = host.load_timeout if timeout is None else timeout
     t0, since = time.monotonic(), (time.time() if proc is not None else None)
     said = t0
     while time.monotonic() - t0 < timeout:
-        if loading and config.read_json(_ds4_home() / "serving.json", {}).get("server"):
+        if loading and config.read_json(_host(engine).home() / "serving.json", {}).get("server"):
             return
-        data = _proxy_models()
+        data = _proxy_models(host.url())
         if data and data[0].get("id") == name:
-            log(f"ds4 serves {name} on {client.DS4_URL} ({time.monotonic() - t0:.0f} s)")
+            log(f"{engine} serves {name} on {host.url()} ({time.monotonic() - t0:.0f} s)")
             return
-        if (proc is not None and proc.poll() is not None) or (proc is None and not _serve_pids()):
-            raise SystemExit(f"ds4 stopped while loading {name}; the logs end:\n{_why_stopped(since)}")
+        if (proc is not None and proc.poll() is not None) or (proc is None and not _serve_pids(engine)):
+            raise SystemExit(f"{engine} stopped while loading {name}; the logs end:\n{_why_stopped(engine, since)}")
         if time.monotonic() - said >= 20:
             log(f"  loading {name}… {time.monotonic() - t0:.0f} s")
             said = time.monotonic()
         time.sleep(1.0)
-    raise SystemExit(f"ds4 did not answer within {timeout:.0f} s; the logs end:\n{_why_stopped(since)}")
+    raise SystemExit(f"{engine} did not answer within {timeout:.0f} s; the logs end:\n{_why_stopped(engine, since)}")
 
 
 # ---------------------------------------------------------------- oMLX
@@ -576,7 +585,8 @@ def free_omlx(log: Log = print) -> None:
 
 
 def omlx_start(model: Optional[str] = None, log: Log = print) -> None:
-    """Start oMLX's server if it is not running; with a model, ds4 stopped first (its memory) and the model loaded."""
+    """Start oMLX's server if it is not running; with a model, the hosted engines stopped first (their memory) and the
+    model loaded."""
     with switching(log):
         try:
             _omlx_start(model, log)
@@ -585,8 +595,8 @@ def omlx_start(model: Optional[str] = None, log: Log = print) -> None:
 
 
 def _omlx_start(model: Optional[str], log: Log) -> None:
-    # oMLX is started (no model loads) and asked for ``model`` before ds4 is stopped: a name it does not have never
-    # frees ds4's model. The list from when it last ran (chat models only, maybe old) only says why it starts.
+    # oMLX is started (no model loads) and asked for ``model`` before a hosted engine is stopped: a name it does not
+    # have never frees that engine's model. The list from when it last ran (chat models only, maybe old) only says why it starts.
     a = _admin()
     up = a.answering()
     if model and not up:
@@ -611,7 +621,7 @@ def _omlx_start(model: Optional[str], log: Log) -> None:
             raise SystemExit(str(exc))
         if model not in state:
             raise SystemExit(f"oMLX has no model {model!r} (its models: {', '.join(state)})")
-        _ds4_stop(log)
+        stop_others(None, log)
         if state[model].get("loaded"):
             log(f"{model} already loaded")
         else:
@@ -619,15 +629,23 @@ def _omlx_start(model: Optional[str], log: Log) -> None:
             omlx_admin.load(a, model, log=log)
 
 
+OMLX_STOP_GRACE = 10.0     # seconds `omlx stop` is given before the port's process is sent SIGTERM
+
+
 def omlx_stop(log: Log = print) -> bool:
-    """Stop oMLX's server (the app's `omlx stop`); False when it was not running. As ``ds4_stop``: one at a time with a
-    switch, refused under a GPU job."""
+    """Stop oMLX's server (the app's `omlx stop`); False when it was not running. As ``stop``: one at a time with a
+    switch, refused under a GPU job. With oMLX's menu-bar app not running, `omlx stop` says "stopped" and leaves the
+    server up (0.8.4, 0.8.5): the local port's process is then sent SIGTERM."""
     with switching(log):
         a = _admin()
         if not a.listening():
             return False
         gpu_free("stop oMLX")
         subprocess.run([str(omlx_admin.OMLX_CLI), "stop", "--timeout", "60"], capture_output=True, timeout=90)
+        pid = None if a.wait(up=False, timeout=OMLX_STOP_GRACE) else omlx_admin._pid(a.base_url)
+        if pid and "omlx" in Path(_command(pid).split(" ")[0]).name.lower():   # never another server on the port
+            log(f"`omlx stop` left it running; sending SIGTERM to pid {pid}")
+            _signal([int(pid)], signal.SIGTERM)
         if not a.wait(up=False, timeout=60):
             raise SystemExit(f"oMLX still answering at {a.base_url}")
     log("oMLX stopped")
@@ -671,32 +689,36 @@ def omlx_models() -> dict:
 
 def require_served(name: str) -> None:
     """ValueError (client.not_served) unless a backend can answer for ``name`` now: oMLX running and listing it (it
-    loads a model it lists when a request names it), or the ds4 proxy serving it. ``concept learn`` and ``calibrate``
-    check this first; otherwise they would fall back to oMLX and fail later with a less clear error."""
+    loads a model it lists when a request names it), or a hosted engine's proxy serving it. ``concept learn`` and
+    ``calibrate`` check this first; otherwise they would fall back to oMLX and fail later with a less clear error."""
     want = config.short_name(name)
     omlx = omlx_models()
     if omlx["up"] and want in (config.short_name(m["name"]) for m in omlx["models"]):
         return
-    cur = ds4_serving()
-    if cur and cur.get("name") and config.short_name(cur["name"]) == want:
-        return
+    for engine in hosted():
+        cur = serving(engine)
+        if cur and cur.get("name") and config.short_name(cur["name"]) == want:
+            return
     raise ValueError(client.not_served(name))
 
 
-def model_lines(engines: tuple = ("omlx", "ds4")) -> list[str]:
+def model_lines(engines: Optional[tuple] = None) -> list[str]:
     """A table of the models each backend has, nothing loaded (doctor, the end of an install), a heading then a row
     per model: tested here or not (models.TESTED), its J-lens (yes, off, no), the concepts learned for it, whether its
     server takes the dock's one-token edit (`?`: not known). oMLX's models as it lists them, or as last seen.
-    Information only: whatever goes wrong is one line, never an error."""
+    ``engines``: omlx and hosted names (default every one). Information only: whatever goes wrong is one line, never an
+    error."""
     try:
-        from . import jlens, models
+        from . import jlens, models as checkpoints
+        engines = ("omlx", *hosted()) if engines is None else engines
         have = [("oMLX", m) for m in omlx_models()["models"]] if "omlx" in engines else []
-        have += [("ds4", dict(name=m["name"], **ds4_chat(m["family"]))) for m in ds4_models()] if "ds4" in engines else []
+        for engine in (e for e in hosted() if e in engines):
+            have += [(engine, dict(name=m["name"], **_host(engine).chat_format(m["family"]))) for m in models(engine)]
         word = lambda v: "?" if v is None else "yes" if v else "no"
         rows = [("backend", "model", "tested", "J-lens", "concepts", "edit")] if have else []
         for engine, m in have:
             lens = "yes" if jlens.find_for(m["name"]) else "off" if jlens.pick_jlens(m["name"]) else "no"
-            rows.append((engine, m["name"], word(m.get("tested")), lens, str(len(models.profile_paths(m["name"]))),
+            rows.append((engine, m["name"], word(m.get("tested")), lens, str(len(checkpoints.profile_paths(m["name"]))),
                          word(m.get("edit"))))
         wide = [max(len(r[i]) for r in rows) for i in range(6)] if rows else []
         return ["  ".join(c.ljust(w) for c, w in zip(r, wide)).rstrip() for r in rows]
@@ -704,15 +726,20 @@ def model_lines(engines: tuple = ("omlx", "ds4")) -> list[str]:
         return [f"the models could not be listed: {type(exc).__name__}: {exc}"]
 
 
+def hosted_status(engine: str) -> dict:
+    """One hosted engine for status: running or not, its models (with the context each runs at), what is loaded."""
+    host = _host(engine)
+    cur = serving(engine)
+    return dict(up=cur is not None, ready=bool(cur and cur["ready"]), url=host.url(),
+                serving=cur["name"] if cur else None,
+                orphaned=[] if cur else _servers(engine),        # its serve gone (killed), the model still in memory
+                models=[dict(name=m["name"], ctx=(cur["ctx"] if cur and cur["name"] == m["name"] and cur["ctx"] else m["ctx"]),
+                             gguf=m["gguf"], args=m["args"], loaded=bool(cur and cur["name"] == m["name"]),
+                             **host.chat_format(m["family"]))
+                        for m in models(engine)])
+
+
 def status() -> dict:
-    """Both backends: running or not, each one's models (with the context each runs at) and what is loaded; memory."""
-    omlx = omlx_models()
-    cur = ds4_serving()
-    ds4 = dict(up=cur is not None, ready=bool(cur and cur["ready"]), url=client.DS4_URL,
-               serving=cur["name"] if cur else None,
-               orphaned=[] if cur else _ds4_servers(),        # its serve gone (killed), the model still in memory
-               models=[dict(name=m["name"], ctx=(cur["ctx"] if cur and cur["name"] == m["name"] and cur["ctx"] else m["ctx"]),
-                            gguf=m["gguf"], args=m["args"], loaded=bool(cur and cur["name"] == m["name"]),
-                            **ds4_chat(m["family"]))
-                       for m in ds4_models()])
-    return dict(omlx=omlx, ds4=ds4, memory_free=memory_free(), mode=config.load_settings()["mode"])
+    """Every backend: running or not, each one's models (with the context each runs at) and what is loaded; memory."""
+    return dict(omlx=omlx_models(), **{e: hosted_status(e) for e in hosted()}, memory_free=memory_free(),
+                mode=config.load_settings()["mode"])

@@ -425,11 +425,11 @@ _KERNEL_MODULES = ("kernels", "fused", "verify_experts", "expert_mma")
 @contextmanager
 def _fit_paths(mod, unit_rms=None):
     """oMLX's Inkling 2 (``mod``: its model.py) on the paths a fit takes, inside the block: each Metal kernel's plain-MLX
-    one (no kernel has gradients: its module sees ``_PlainMx``; oMLX 0.8.4's NAX banded attention, which asks no
-    device, off), the layers' halves uncompiled, the experts looked up by MLX's own ``gather_qmm`` (a copy oMLX's engine
+    one (no kernel has gradients: its module, model.py too for its own expert kernel, sees ``_PlainMx``; oMLX 0.8.4's
+    NAX banded attention, which asks no device, off), the layers' halves uncompiled, the experts looked up by MLX's own ``gather_qmm`` (a copy oMLX's engine
     loaded has it rerouted to a Metal kernel) and, given, ``unit_rms`` as the model's."""
     lookup = sys.modules.get("omlx.patches.m5_gather_qmm")       # its reroute asks _nax_host (None: not asked yet)
-    swaps = [(getattr(mod, m), "mx", _PlainMx()) for m in _KERNEL_MODULES if hasattr(mod, m)]
+    swaps = [(m, "mx", _PlainMx()) for m in [mod, *(getattr(mod, k) for k in _KERNEL_MODULES if hasattr(mod, k))]]
     swaps += [(mod, "_COMPILED_MAX_TOKENS", 0)] + ([(mod, "_unit_rms", unit_rms)] if unit_rms else [])
     swaps += [(lookup, "_nax_host", False)] if lookup is not None else []
     if hasattr(mod.kernels, "nax_attention"):

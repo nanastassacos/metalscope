@@ -20,7 +20,8 @@ from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed  # noqa: E402
 
 from metalscope import adapters, vectors  # noqa: E402
 from metalscope.adapters import inkling2  # noqa: E402
-from metalscope.capture import CaptureConfig, CaptureSession  # noqa: E402
+from metalscope.capture import CaptureSession  # noqa: E402
+from metalscope.config import CaptureConfig  # noqa: E402
 from metalscope.hooks import add_hook  # noqa: E402
 from metalscope.mtp import window_starts  # noqa: E402
 

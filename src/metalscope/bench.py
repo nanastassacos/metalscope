@@ -116,7 +116,8 @@ def pick(backend: Optional[str], model: Optional[str] = None) -> tuple[client.Cl
     if not found:
         raise SystemExit(f"no {backend or 'backend'} serves {model or 'a model'}: start one first (metalscope status)")
     if len(found) > 1:
-        raise SystemExit("both backends serve a model: pick one with --backend omlx or --backend ds4")
+        from .hosted import hosts
+        raise SystemExit(f"more than one backend serves a model: pick one with --backend {', '.join(['omlx', *hosts()])}")
     return found[0], config.short_name(model or found[0].served()[0])
 
 

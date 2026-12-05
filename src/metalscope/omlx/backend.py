@@ -14,19 +14,38 @@ from .patches import _refuses_edit, _safe, edit_caps, patch_state
 _SERVER = None                 # oMLX's server module (set by patch_server); its engine pool lists the served models
 
 
+def _tokenizer_source(d, cfg: dict) -> str | None:
+    """The source of a tokenizer that renders chats in Python and takes ``enable_thinking`` (tokenizer_config's
+    ``auto_map``, the slow one then the fast one: Qwen4's), read as text, never run."""
+    auto = cfg.get("auto_map", {}).get("AutoTokenizer") if isinstance(cfg.get("auto_map"), dict) else None
+    for name in auto if isinstance(auto, list) else [auto]:
+        if isinstance(name, str) and "." in name:
+            try:
+                src = (d / f"{name.rsplit('.', 1)[0]}.py").read_text()
+            except OSError:
+                continue
+            if "enable_thinking" in src:
+                return src
+    return None
+
+
 @functools.lru_cache(maxsize=256)
-def _chat_template(model_path: str) -> str | None:
-    """A model directory's chat template: chat_template.jinja, else tokenizer_config.json's (a string, or a list of
-    named templates, all joined)."""
+def _chat_template_text(model_path: str) -> str | None:
+    """The text ``chat_format`` reads for a model directory: chat_template.jinja, else tokenizer_config.json's
+    template (a string, or a list of named templates, all joined), else its Python tokenizer's source
+    (``_tokenizer_source``)."""
     from pathlib import Path
     d = Path(model_path)
     try:
         return (d / "chat_template.jinja").read_text()
     except OSError:
         pass
-    t = config.read_json(d / "tokenizer_config.json", {}).get("chat_template")
+    cfg = config.read_json(d / "tokenizer_config.json", {})
+    t = cfg.get("chat_template")
     if isinstance(t, list):
         t = "\n".join(str(x.get("template") or "") for x in t if isinstance(x, dict))
+    if t is None:
+        return _tokenizer_source(d, cfg)
     return t if isinstance(t, str) else None
 
 
@@ -57,7 +76,7 @@ def chat_formats() -> dict:
     try:
         pool = _SERVER.get_server_state().engine_pool
         entries = ((mid, pool.get_entry(mid)) for mid in pool.get_model_ids())
-        return {mid: dict(chat_format(_chat_template(str(e.model_path)) if e.model_path else None),
+        return {mid: dict(chat_format(_chat_template_text(str(e.model_path)) if e.model_path else None),
                           tested=models.tested("omlx", getattr(e, "config_model_type", None)), **edit(e))
                 for mid, e in entries if e is not None}
     except Exception:

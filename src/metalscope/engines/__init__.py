@@ -21,10 +21,12 @@ its log-probability given the ones before it, and each of those rows' NEXT_TOP l
 (lookup.py: the dock's engram inspection). Only for a model with a lookup. Each engine can be called off mid-read
 (``Stopped``): MLX between its chunks (``run``), ds4 by dropping its request (``stop``).
 
-``MlxEngine.load`` loads a copy of the checkpoint in this process (engines/mlx.py), ``Ds4Engine.open(served)``
-measures on the model ds4-server serves (engines/ds4.py). Either way the engine's ``checkpoint`` is the served name's checkpoint (models.py), whose vectors and profiles the
-measurements read and write; the strength table a dose multiplies is the served name's own (``served``). Opening one
-checks its shape against the checkpoint's (``checked``).
+``MlxEngine.load`` loads a copy of the checkpoint in this process (engines/mlx.py), ``HostedEngine.open(host, served)``
+measures on the model a hosted engine's server serves (hosted/engine.py: ds4-server, llama-server; llama.cpp reads
+no last layer and steers from layer 1: ``residual_layers``, ``steer_from``). Either way the engine's ``checkpoint`` is
+the served name's checkpoint (models.py), whose vectors and profiles the measurements read and write; the strength
+table a dose multiplies is the served name's own (``served``). Opening one checks its shape against the checkpoint's
+(``checked``).
 """
 
 from __future__ import annotations
@@ -101,6 +103,12 @@ class Engine:
     tok: Tokenizer
     block: Optional[int] = None                 # a push spans this many layers from it on (Inkling 2); None: one
     steer_layers: Optional[list[int]] = None    # the selection sweep's candidate steer layers; None: every 4th
+    steer_from: int = 0                         # the first layer an add can go after (llama.cpp: 1)
+    last_layer_read: bool = True                # residuals reads the last layer (llama.cpp: no; Host.last_layer_read)
+
+    def residual_layers(self) -> list[int]:
+        """The layers ``residuals`` reads: every one, the last only where the engine reads it."""
+        return list(range(self.shape.n_layers - (not self.last_layer_read)))
 
     def residuals(self, prompts_ids: list[list[int]], layers: list[int], sink: int = SINK,
                   adds: Optional[dict[int, np.ndarray]] = None) -> tuple[np.ndarray, np.ndarray]:

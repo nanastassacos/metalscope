@@ -313,7 +313,7 @@ def test_lens_status_lists_every_candidate_ranked_by_held_out_hit10(home):
 
 def child_run(monkeypatch, home, src, **kw):
     """lens_fit_gpu.run on the tiny llama (a real fit, real scoring); its stdout lines."""
-    monkeypatch.setattr(F, "load_model", lambda path, loader: (tiny_llama(), Tok()))
+    monkeypatch.setattr(F, "load_model", lambda path, loader, trust_remote_code: (tiny_llama(), Tok()))
     buf = io.StringIO()
     with redirect_stdout(buf):
         out = F.run("/ckpt", "m", source=str(src), window=24, max_depth=120, **kw)

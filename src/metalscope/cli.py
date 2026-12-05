@@ -1,25 +1,26 @@
 """metalscope: trace, steer and read the models a local backend serves on Apple Silicon (in Pi: /scope help).
 
-Backends (one serves a model at a time; starting one's model frees the other's):
+Backends (one serves a model at a time; starting one's model frees the others'):
 
     metalscope status [--json]             each backend: running or not, its models (and context), what is loaded
-    metalscope omlx [MODEL] · omlx start|stop      start oMLX (MODEL: ds4 stopped first, MODEL loaded) · stop it
-    metalscope ds4 [MODEL|GGUF] · ds4 start|stop   serve a ds4 model in the background at its full context (oMLX's
-                                           model unloaded first) · stop it
+    metalscope omlx [MODEL] · omlx start|stop      start oMLX (MODEL: the others stopped first, MODEL loaded) · stop it
+    metalscope ds4|llama [MODEL|GGUF] · start|stop   serve a GGUF model in the background at its full context (the
+                                           others' models freed first) · stop it
     metalscope omlx install | uninstall    hook into oMLX.app (then metalscope omlx restart) · remove the hook
     metalscope omlx status | restart [--model ID] | load ID | unload ID | settings ID key=value
-    metalscope ds4 install | serve GGUF [-- OPTS]   build ds4 with metalscope's patch · serve in the foreground
-    metalscope uninstall                   back to stock: ds4 stopped, the oMLX hook and Pi package removed (data kept)
+    metalscope ds4|llama install | serve GGUF [-- OPTS]   build it with metalscope's patch · serve in the foreground
+    metalscope uninstall                   back to stock: engines stopped, the oMLX hook and Pi package removed (data kept)
 
 Front ends: this command line and Pi:
 
     metalscope pi install | remove         the Pi extension (/model lists both backends' models; picking one starts it)
+    metalscope top [omlx|ds4|llama|URL]    the dock in a terminal of its own: every client's traced replies (needs node)
 
 Every day:
 
     metalscope on | off · steering on|off  trace every client's requests · let requests steer (Pi's /steer does)
     metalscope doctor [--app PATH] [--live]  check every piece is wired up (--live: trace and steer on each backend)
-    metalscope bench [--backend omlx|ds4] [--quick] [--json FILE]   time the served model, tracing off and on
+    metalscope bench [--backend omlx|ds4|llama] [--quick] [--json FILE]   time the served model, tracing off and on
     metalscope traces | status | keep SIZE | auto | prune | pin|unpin ID   traces under a size budget (10GB default)
     metalscope jobs | jobs cancel [JOB]    the GPU job running or last, then the last ten · stop one
     metalscope model list | show NAME | link SERVED CKPT   checkpoints: the data every served copy shares
@@ -67,6 +68,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import client, config, doctor
+from .hosted import host as hosted_host, hosts
 from .omlx import admin as omlx_admin, install as omlx_install
 
 def _set_mode(mode: str) -> None:
@@ -92,22 +94,26 @@ def cmd_status(args) -> None:
     if args.json:
         print(json.dumps(st))
         return
-    o, d = st["omlx"], st["ds4"]
+    o = st["omlx"]
     ctx = lambda n: f"{n:,}" if n else "?"
     print(f"oMLX  {'running' if o['up'] else 'stopped'}  {o['url']}" + (f" · tracing {o['tracing']}" if o.get("tracing") else ""))
     for m in o["models"]:
         print(f"  {m['name']:<36} {ctx(m['ctx']):>9}" + ("  loaded" if m.get("loaded") else ""))
-    state = (f"serving {d['serving']}" if d["ready"] else f"loading {d['serving'] or ''}".rstrip()) if d["up"] else \
-        f"not serving: ds4-server pid {', '.join(map(str, d['orphaned']))} left running" if d["orphaned"] else "stopped"
-    print(f"ds4   {state}  {d['url']}")
-    for m in d["models"]:
-        print(f"  {m['name']:<36} {ctx(m['ctx']):>9}" + ("  " + ("serving" if d["ready"] else "loading") if m["loaded"] else ""))
-    if not d["models"]:
-        print("  no models yet (metalscope ds4 PATH.gguf serves one)")
+    engines = backends.hosted()
+    for engine in engines:
+        d, server = st[engine], hosted_host(engine).server
+        state = (f"serving {d['serving']}" if d["ready"] else f"loading {d['serving'] or ''}".rstrip()) if d["up"] else \
+            f"not serving: {server} pid {', '.join(map(str, d['orphaned']))} left running" if d["orphaned"] else "stopped"
+        print(f"{engine:<5} {state}  {d['url']}")
+        for m in d["models"]:
+            print(f"  {m['name']:<36} {ctx(m['ctx']):>9}" + ("  " + ("serving" if d["ready"] else "loading") if m["loaded"] else ""))
+        if not d["models"]:
+            print(f"  no models yet (metalscope {engine} PATH.gguf serves one)")
     mem = f"memory {st['memory_free']}% free · " if st["memory_free"] is not None else ""
     print(f"{mem}tracing {st['mode']} (global) · traces {config.traces_dir()}")
-    on = [name for name, up in (("omlx", o["up"]), ("ds4", d["up"] or d["orphaned"])) if up]
-    print("\nswitch  metalscope omlx MODEL · metalscope ds4 MODEL   (the other backend's model is freed first)")
+    on = ["omlx"] * o["up"] + [e for e in engines if st[e]["up"] or st[e]["orphaned"]]
+    print("\nswitch  " + " · ".join(f"metalscope {e} MODEL" for e in ("omlx", *engines))
+          + "   (the other backends' models are freed first)")
     if on:
         print("stop    " + " · ".join(f"metalscope {name} stop" for name in on))
     print("Pi      /model lists every model here; picking one starts it")
@@ -130,6 +136,12 @@ def cmd_pi(args) -> None:
               "starts its backend), then /scope")
     else:
         print(f"removed the Pi package {config.PI_PACKAGE}")
+
+
+def cmd_top(args) -> None:
+    """The dock in a terminal of its own (top.py)."""
+    from . import top
+    top.run(args.url)
 
 
 def cmd_bench(args) -> None:
@@ -653,48 +665,50 @@ def cmd_omlx(args) -> None:
         raise SystemExit(f"error: {exc}")
 
 
-def cmd_ds4(args) -> None:
-    """The ds4 backend: building it (install), serving a model with it (start in the background, serve in the
-    foreground), stopping it."""
+def cmd_hosted(args) -> None:
+    """A hosted engine (ds4, llama): building it (install), serving a model with it (start in the background, serve in
+    the foreground), stopping it."""
+    engine = args.engine
     if args.action in ("start", "stop"):
         from . import backends
         if args.action == "start":
-            backends.ds4_start(args.model, name=args.name, ctx=args.ctx, args=args.ds4_args, wait=not args.no_wait)
-        elif not backends.ds4_stop():
-            others = backends.other_ds4_servers()
-            print("metalscope's ds4 was not running" + (
-                f" (left alone: ds4-server pid {', '.join(map(str, others))}, not started by metalscope)" if others else ""))
+            backends.start(engine, args.model, name=args.name, ctx=args.ctx, args=args.server_args, wait=not args.no_wait)
+        elif not backends.stop(engine):
+            others = backends.other_servers(engine)
+            print(f"metalscope's {engine} was not running" + (
+                f" (left alone: {hosted_host(engine).server} pid {', '.join(map(str, others))}, not started by "
+                "metalscope)" if others else ""))
         return
+    build = hosted_host(engine).build()
     if args.action == "install":
-        from .ds4 import build
-        build.install(args.dir, source=args.source, force=args.force)
+        build.install(args.dir, source=args.source, force=args.force, **({"cuda": True} if getattr(args, "cuda", False) else {}))
         from . import backends
-        for line in backends.model_lines(("ds4",)):
+        for line in backends.model_lines((engine,)):
             print(line)
     elif args.action == "serve":
-        from .backends import require_ds4_extra
-        from .ds4.build import find_dir
-        require_ds4_extra()                         # before the proxy's imports: one line, not a traceback
-        from .ds4.proxy import serve
-        serve(args.gguf, args.name, args.port, find_dir(args.ds4_dir), args.ds4_port, args.ds4_args or [])
+        from .backends import require_extra
+        require_extra(engine)                       # before the proxy's imports: one line, not a traceback
+        import importlib
+        serve = importlib.import_module(f"metalscope.{engine}.proxy").serve
+        serve(args.gguf, args.name, args.port, build.find_dir(args.server_dir), args.server_port, args.server_args or [])
 
 
 def cmd_uninstall(args) -> None:
-    """Back to stock engines: ds4 stopped, the oMLX hook removed (a running oMLX restarted without it), the Pi package
+    """Back to stock engines: ds4 and llama stopped, the oMLX hook removed (a running oMLX restarted without it), the Pi package
     removed. Deletes no data. Refused while a job runs; a step that fails is said, the rest still run (exit 1)."""
     from . import backends
-    from .ds4 import build
     backends.gpu_free("uninstall")                  # before anything changes: names the job and how to stop it
     failed = []
 
     def fail(line: str) -> None:
         print(line)
         failed.append(line)
-    try:
-        if not backends.ds4_stop():
-            print("metalscope's ds4: not running")
-    except SystemExit as exc:
-        fail(f"ds4: could not stop it ({exc})")
+    for engine in backends.hosted():
+        try:
+            if not backends.stop(engine):
+                print(f"metalscope's {engine}: not running")
+        except SystemExit as exc:
+            fail(f"{engine}: could not stop it ({exc})")
     try:
         removed = omlx_install.uninstall(omlx_install.DEFAULT_APP, log=lambda line: None)
     except SystemExit:                              # no oMLX.app and no manifest: no hook
@@ -723,8 +737,8 @@ def cmd_uninstall(args) -> None:
             cmd_pi(argparse.Namespace(action="remove"))
         except SystemExit as exc:
             fail(f"Pi package: {exc}")
-    print(f"kept: your data in {doctor.tilde(str(config.home()))}, the ds4 build and its models in "
-          f"{doctor.tilde(str(build.build_dir()))}")
+    builds = " and ".join(f"{e} in {doctor.tilde(str(hosted_host(e).build().build_dir()))}" for e in backends.hosted())
+    print(f"kept: your data in {doctor.tilde(str(config.home()))}, the builds and their models ({builds})")
     print("last step: uv tool uninstall metalscope")
     if failed:
         raise SystemExit(1)
@@ -816,11 +830,58 @@ class _Version(argparse.Action):
         parser.exit()
 
 
+HOSTED_TEXT = {
+    "ds4": dict(what="the ds4 backend (antirez/ds4)", repo="antirez/ds4", tools="git, make and Xcode's command-line tools",
+                example="-- --ctx 32768 --ssd-streaming"),
+    "llama": dict(what="the llama.cpp backend (llama-server)", repo="ggml-org/llama.cpp",
+                  tools="git, cmake and a C++ compiler", example="-- -c 32768 -ngl 99"),
+}
+
+
+def _hosted_parser(sub, engine: str):
+    """``metalscope ENGINE install | start | stop | serve`` for a hosted engine; its subcommands' parser."""
+    host = hosted_host(engine)
+    text, build, server = HOSTED_TEXT[engine], host.build(), host.server
+    p = sub.add_parser(engine, help=f"{text['what']}: build it, serve a model with it")
+    p.set_defaults(func=cmd_hosted, engine=engine)
+    acts = p.add_subparsers(dest="action", required=True)
+    sp = acts.add_parser("install", help=f"fetch {engine} at the commit metalscope's patch is for, apply it, build {server}",
+                         description=f"Fetch {text['repo']} at the commit metalscope's patch is made for, apply the "
+                                     f"patch and build {server} ({text['tools']}). Done once; again only when "
+                                     "metalscope's patch changed.")
+    sp.add_argument("--dir", type=Path, default=None,
+                    help=f"where to build (default ~/.local/share/metalscope/{engine}, or METALSCOPE_{engine.upper()}_DIR)")
+    sp.add_argument("--source", default=getattr(build, f"{engine.upper()}_REPO"),
+                    help=f"{engine}'s repository, or a local clone of it")
+    sp.add_argument("--force", action="store_true", help="build again even when the build is current")
+    if engine == "llama":
+        sp.add_argument("--cuda", action="store_true", help="build for an NVIDIA card (Linux; the CUDA toolkit)")
+    sp = acts.add_parser("start", help=f"serve a {engine} model in the background (metalscope {engine} [MODEL] for short)",
+                         description=f"Serve a {engine} model in the background at its full context: the other "
+                                     f"backends' models freed and a different {engine} model stopped first; waits until "
+                                     f"it answers. MODEL is a {engine} model's name (metalscope status) or a GGUF file; "
+                                     f"none: the one served last. Options after -- go to {server} and are kept for the "
+                                     "model once it loads; -- alone clears them.")
+    sp.add_argument("model", nargs="?", default=None)
+    sp.add_argument("--name", default=None, help=f"for a GGUF file: the model id clients see (default: the file name and -{engine})")
+    sp.add_argument("--ctx", type=int, default=None, help="context size (default: the model's maximum)")
+    sp.add_argument("--no-wait", action="store_true", help="return once it is loading")
+    acts.add_parser("stop", help=f"stop {engine} (the proxy and {server})")
+    sp = acts.add_parser("serve", help=f"start {server} and the metalscope proxy in front of it, in the foreground",
+                         description=f"Start {server} (the metalscope build) on --{engine}-port and the metalscope "
+                                     f"proxy on --port; options after -- go to {server} (e.g. {text['example']}).")
+    sp.add_argument("gguf", type=Path)
+    sp.add_argument("--name", default=None, help=f"the model id clients see (default: the file name and -{engine})")
+    sp.add_argument("--port", type=int, default=urllib.parse.urlsplit(host.url()).port)
+    sp.add_argument(f"--{engine}-dir", dest="server_dir", type=Path, default=None,
+                    help=f"a {engine} build with metalscope's patch (default: metalscope {engine} install's)")
+    sp.add_argument(f"--{engine}-port", dest="server_port", type=int, default=host.server_port)
+    return acts
+
+
 def main(argv=None) -> None:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="replace")    # a terminal that is not UTF-8 shows ? for a mark, no traceback
-    from .backends import DS4_SERVER_PORT
-    from .ds4.build import DS4_REPO
     ap =argparse.ArgumentParser(prog="metalscope", usage="metalscope [-h] COMMAND ...", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action=_Version, nargs=0, help="the installed version")
@@ -892,7 +953,7 @@ def main(argv=None) -> None:
     sp.add_argument("name", nargs="?", help="served model name or checkpoint (default: every one)")
     how = sp.add_mutually_exclusive_group()
     how.add_argument("--rebuild", action="store_true", help="count it afresh from the saved traces")
-    how.add_argument("--clear", action="store_true", help="delete it (it is made from your chats)")
+    how.add_argument("--clear", action="store_true", help="delete it (it is made from your chats); the saved chats stay uncounted until --rebuild")
     sp = experts_sub.add_parser("layout", help="the expert map the dock's grids are laid out by, from the newest traces")
     sp.add_argument("name", nargs="?", help="served model name or checkpoint (default: every one with a routed reply)")
     sp.add_argument("--rebuild", action="store_true", help="build it again where one is built")
@@ -910,7 +971,7 @@ def main(argv=None) -> None:
                                      "one-word edit, the engram inspection (best effort: other requests to the server "
                                      "skew the numbers)")
     p.set_defaults(func=cmd_bench)
-    p.add_argument("--backend", choices=["omlx", "ds4"], default=None, help="when both serve a model")
+    p.add_argument("--backend", choices=["omlx", *hosts()], default=None, help="when more than one serves a model")
     p.add_argument("--model", default=None, help="when the server serves several (default: the first)")
     p.add_argument("--repeats", type=_positive, default=None, help="replies timed per setting, after one warm-up "
                                                                     "(median; default 3)")
@@ -932,7 +993,7 @@ def main(argv=None) -> None:
     _model_cmd(concept_sub, "show", concept=True, help="summary of a stored profile")
     sp = _model_cmd(concept_sub, "learn", concept="the new concept's name (letters, digits, _ . -)",
                     name_help="served model name (vectors, norms and profile are stored under it; on oMLX unloaded during "
-                              "the run if loaded, on ds4 chat refused while it is measured)",
+                              "the run if loaded, on ds4 and llama chat refused while it is measured)",
                     help="a new concept from one line: the served model writes the corpus, then one GPU job "
                          "profiles, tests and labels it, and a kept one is calibrated in chat; a library concept "
                          "(concept list) needs no description")
@@ -941,17 +1002,17 @@ def main(argv=None) -> None:
     sp.add_argument("--corpus", metavar="DIR", default=None,
                     help="concept.json, pos.txt, neg.txt, task.json written elsewhere, instead of the model writing them: "
                          "copied into the model's folder; their structure must hold, pair-rule breaks are only reported")
-    sp.add_argument("--engine", default="auto", choices=["auto", "mlx", "ds4"],
-                    help="mlx: a copy of the checkpoint, oMLX's model unloaded meanwhile; ds4: the model ds4 serves as "
-                         "NAME, chat refused while it is measured; auto: mlx with --model, else ds4 when it serves "
-                         "NAME, else mlx")
-    sp.add_argument("--url", default=None, help="the server the corpus writer and the calibration ask, and on ds4 its proxy "
-                                                "(default: oMLX's, or the ds4 proxy's)")
+    sp.add_argument("--engine", default="auto", choices=["auto", "mlx", *hosts()],
+                    help="mlx: a copy of the checkpoint, oMLX's model unloaded meanwhile; ds4, llama: the model it serves "
+                         "as NAME, chat refused while it is measured; auto: mlx with --model, else ds4 or llama when it "
+                         "serves NAME, else mlx")
+    sp.add_argument("--url", default=None, help="the server the corpus writer and the calibration ask, and on ds4 or llama "
+                                                "its proxy (default: oMLX's, or the engine's proxy's)")
     sp.add_argument("--model", default=None, help="checkpoint path to load (--engine mlx; default: the served model's own, "
                                                   "from oMLX)")
     sp.add_argument("--loader", default="auto", choices=["auto", "mlx_lm", "omlx"], help="auto: mlx_lm when it has the architecture, else oMLX's loader under its Python")
     sp.add_argument("--writer", default=None, help="served model that writes the corpus (default: the same as name; on ds4 "
-                                                   "only that)")
+                                                   "or llama only that)")
     _copy_args(sp)
     # A string: the job hands it on to its GPU run's command line (learn/job.py).
     sp.add_argument("--sweep-layers", default="", help="layers for the selection sweep (default every 4th, or the model's own)")
@@ -965,7 +1026,8 @@ def main(argv=None) -> None:
     sp.add_argument("name", help="served model name")
     sp.add_argument("--max-tokens", type=int, default=4000, help="per reply, thinking included (another budget runs its "
                                                                     "own plain conversations)")
-    sp.add_argument("--url", default=None, help="the server to ask (default: the one serving NAME, oMLX's or the ds4 proxy's)")
+    sp.add_argument("--url", default=None, help="the server to ask (default: the one serving NAME, oMLX's or a hosted "
+                                                "engine's proxy)")
     _job_args(sp, help="run as a job with a state Pi follows (/concept calibrate starts it so)")
     _model_cmd(concept_sub, "delete", concept=True, help="move the concept's texts, vector, profile and calibrations on NAME's "
                "checkpoint to ~/.metalscope/trash (moving the folder back restores it); when no model has it, its "
@@ -1025,11 +1087,18 @@ def main(argv=None) -> None:
     server.append(sp)
     for sp in server:
         sp.add_argument("--url", default=None, help="oMLX base URL (default from ~/.omlx/settings.json)")
+    p = sub.add_parser("top", help="the dock in a terminal of its own: every client's traced replies on one server",
+                       description="The dock full-screen, outside Pi: it follows every client's traced replies on one "
+                                   "server (watch only). Its header lists the servers it knows; ctrl+n the next that "
+                                   "answers; ctrl+c leaves.")
+    p.add_argument("url", nargs="?", default=None, metavar="SERVER",
+                   help="omlx, ds4, llama or a URL (default: METALSCOPE_URL, else the first of them that answers)")
+    p.set_defaults(func=cmd_top)
     p = sub.add_parser("pi", help="the Pi front end: install or remove the extension")
     p.set_defaults(func=cmd_pi)
     p.add_argument("action", choices=["install", "remove"])
     sub.add_parser("uninstall", help="back to stock engines; your data stays",
-                   description="Back to stock engines: stop ds4, remove the oMLX hook (restarting a running oMLX), "
+                   description="Back to stock engines: stop ds4 and llama, remove the oMLX hook (restarting a running oMLX), "
                                "remove the Pi package. Deletes no data. Then: uv tool uninstall metalscope"
                    ).set_defaults(func=cmd_uninstall)
     p = sub.add_parser("model", help="checkpoints: list them, show a served name's, link a served name to one")
@@ -1047,54 +1116,25 @@ def main(argv=None) -> None:
                                           "same name already. A link that stopped part way finishes when run again.")
     sp.add_argument("served", help="the served model's name (as clients see it)")
     sp.add_argument("checkpoint", help="the checkpoint's name (metalscope model list)")
-    p = sub.add_parser("ds4", help="the ds4 backend (antirez/ds4): build it, serve a model with it")
-    p.set_defaults(func=cmd_ds4)
-    ds4_sub = p.add_subparsers(dest="action", required=True)
-    sp = ds4_sub.add_parser("install", help="fetch ds4 at the commit metalscope's patch is for, apply it, build ds4-server",
-                            description="Fetch antirez/ds4 at the commit metalscope's patch is made for, apply the patch "
-                                        "and build ds4-server (git, make and Xcode's command-line tools). Done once; "
-                                        "again only when metalscope's patch changed.")
-    sp.add_argument("--dir", type=Path, default=None,
-                    help="where to build (default ~/.local/share/metalscope/ds4, or METALSCOPE_DS4_DIR)")
-    sp.add_argument("--source", default=DS4_REPO, help="ds4's repository, or a local clone of it")
-    sp.add_argument("--force", action="store_true", help="build again even when the build is current")
-    sp = ds4_sub.add_parser("start", help="serve a ds4 model in the background (metalscope ds4 [MODEL] for short)",
-                            description="Serve a ds4 model in the background at its full context: oMLX's loaded model "
-                                        "unloaded and a different ds4 model stopped first; waits until it answers. MODEL "
-                                        "is a ds4 model's name (metalscope status) or a GGUF file; none: the one served "
-                                        "last. Options after -- go to ds4-server and are kept for the model once it loads; -- alone clears them.")
-    sp.add_argument("model", nargs="?", default=None)
-    sp.add_argument("--name", default=None, help="for a GGUF file: the model id clients see (default: the file name and -ds4)")
-    sp.add_argument("--ctx", type=int, default=None, help="context size (default: the model's maximum)")
-    sp.add_argument("--no-wait", action="store_true", help="return once it is loading")
-    ds4_sub.add_parser("stop", help="stop ds4 (the proxy and ds4-server)")
-    sp = ds4_sub.add_parser("serve", help="start ds4-server and the metalscope proxy in front of it, in the foreground",
-                            description="Start ds4-server (the metalscope build) on --ds4-port and the metalscope proxy "
-                                        "on --port; options after -- go to ds4-server (e.g. -- --ctx 32768 --ssd-streaming).")
-    sp.add_argument("gguf", type=Path)
-    sp.add_argument("--name", default=None, help="the model id clients see (default: the file name and -ds4)")
-    sp.add_argument("--port", type=int, default=urllib.parse.urlsplit(client.DS4_URL).port)
-    sp.add_argument("--ds4-dir", type=Path, default=None,
-                    help="a ds4 build with metalscope's patch (default: metalscope ds4 install's)")
-    sp.add_argument("--ds4-port", type=int, default=DS4_SERVER_PORT)
-    words, ds4_args = list(sys.argv[1:] if argv is None else argv), None      # None: no --, the remembered options
+    hosted_subs = {e: _hosted_parser(sub, e) for e in hosts()}
+    words, server_args = list(sys.argv[1:] if argv is None else argv), None   # None: no --, the remembered options
     # `metalscope` alone: what runs; `metalscope help [COMMAND ...]`: the overview, or that command's options.
     if not words:
         words = ["status"]
-    elif words[0] == "help":                     # its options only: nothing after -- (that would be ds4-server's,
+    elif words[0] == "help":                     # its options only: nothing after -- (that would be the server's,
         rest = words[1:words.index("--")] if "--" in words else words[1:]   # and the command would run)
         words = [w for w in rest if w != "help"] + ["--help"]
     # `metalscope omlx` / `metalscope ds4 MODEL`: start (a word that is not one of their subcommands is the model).
-    if words and words[0] in ("omlx", "ds4"):
-        acts = (omlx_sub if words[0] == "omlx" else ds4_sub).choices
+    if words and (words[0] == "omlx" or words[0] in hosted_subs):
+        acts = (omlx_sub if words[0] == "omlx" else hosted_subs[words[0]]).choices
         if len(words) == 1 or (words[1] not in acts and words[1] not in ("-h", "--help")):
             words.insert(1, "start")
-    # ds4 serve / start: what follows -- is ds4-server's, not ours (argparse would take its flags).
-    if words[:1] == ["ds4"] and words[1:2] in (["serve"], ["start"]) and "--" in words:
+    # <engine> serve / start: what follows -- is the server's, not ours (argparse would take its flags).
+    if words[:1] and words[0] in hosted_subs and words[1:2] in (["serve"], ["start"]) and "--" in words:
         cut = words.index("--")
-        words, ds4_args = words[:cut], words[cut + 1:]
+        words, server_args = words[:cut], words[cut + 1:]
     args = ap.parse_args(words)
-    args.ds4_args = ds4_args
+    args.server_args = server_args
     config.private_home()
     try:
         args.func(args)

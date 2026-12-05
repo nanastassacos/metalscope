@@ -45,6 +45,17 @@ test("confirmText on ds4: the model keeps being served, chat is refused, one fac
 	assert.doesNotMatch(lines.join("\n"), /unload/);
 });
 
+test("confirmText on llama: as on ds4, the engine named, the model's measured times (else llama's range)", () => {
+	const lines = confirmText("fluffy", "", "Qwen3.5-2B-Q4_K_M-llama", "llama", { source: "shipped", texts: "texts: by hand", description: "Soft." }).split("\n");
+	assert.deepEqual(lines.slice(2, 9), ["A GPU job measures it on Qwen3.5-2B-Q4_K_M-llama in llama.", "llama keeps serving Qwen3.5-2B-Q4_K_M-llama.",
+		"The measuring takes up to about 2 min.", "Then the chat calibration: about 18 min.", "About 20 min in all, measured on Qwen3.5 2B.",
+		"While it measures the model, chat requests are refused with the job's message.", "A reply in progress finishes first."]);
+	assert.doesNotMatch(lines.join("\n"), /unload|ds4/);
+	const other = confirmText("fluffy", "", "Mine-llama", "llama", { source: "shipped", texts: "texts: by hand", description: "Soft." });
+	assert.match(other, /The measuring takes up to about \d+ to \d+ min\./);
+	assert.doesNotMatch(other, /measured on/);
+});
+
 test("confirmText: each case says whose texts are used, one fact per line", () => {
 	const fable = "texts: hand-written by Claude Fable 5.1 (2026-10-05)";
 	// The texts already on the model, from an earlier run: none written; on ds4 the measuring alone said.
@@ -85,8 +96,16 @@ test("a ds4 learn job: chat paused while it holds the lock", () => {
 		assert.match(learnWidgetLines({ ...st, phase }, 1000)[0], / · chat paused$/, phase);
 	for (const phase of ["writing", "calibrating"])
 		assert.doesNotMatch(learnWidgetLines({ ...st, phase }, 1000)[0], /chat paused/, phase);
+	// Any hosted engine's window holds chat alike.
+	assert.match(learnWidgetLines({ ...st, window: "llama", phase: "presence" }, 1000)[0], / · chat paused$/);
 	// oMLX with nothing unloaded: chat runs whatever the phase.
 	assert.doesNotMatch(learnWidgetLines({ ...st, window: undefined, served_was_loaded: false, phase: "presence" }, 1000)[0], /chat paused/);
+});
+
+test("a hosted engine's hold and release say nothing of the result: left out of its entry, whatever the engine", () => {
+	const steps = ["hold ds4", "hold llama", "presence", "release"].map((label) => ({ label, status: "done" as const, summary: "x", started: 0, ended: 5 }));
+	const st: LearnState = { kind: "learn", job: "j", name: "fluffy", phase: "done", outcome: "done", origin: "pi", window: "llama", steps };
+	assert.deepEqual(trimJob(st).steps!.map((s) => s.label), ["presence"]);
 });
 
 test("a failed learn job's command: the name alone for texts on the model, --corpus for supplied ones, else its description", () => {

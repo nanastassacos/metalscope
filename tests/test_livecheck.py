@@ -66,8 +66,9 @@ def events(rid, experts=True, lens_by="jlens", stream="shares"):
     tops = dict(l=[24, 31], k=10, i=[1], w=["a"], c=[0] * 20, p=[0] * 20)
     writes = lambda i: dict(writes=[0.5] * 12, write_k=4, **(dict(shares=[0, 0.1, 0.2]) if stream == "shares"
                                                              or stream == "some" and i % 2 else {}))
-    return [dict(type="token", rid=rid, i=i, text=f"t{i}", p=0.9, lens_by=lens_by, lens=[[24, 1, "a"], [31, 2, "b"]],
-                 lens_logit=[[24, 1, "a"], [31, 2, "b"], [47, 3, "c"]], lens10=tops, lens10_logit=tops,
+    lenses = dict(lens_by=lens_by, lens=[[24, 1, "a"], [31, 2, "b"]], lens_logit=[[24, 1, "a"], [31, 2, "b"], [47, 3, "c"]],
+                  lens10=tops, lens10_logit=tops) if lens_by else {}
+    return [dict(type="token", rid=rid, i=i, text=f"t{i}", p=0.9, **lenses,
                  **(dict(experts=[1, 2], expert_w=[200, 55], expert_k=2) if experts else {}),
                  **(writes(i) if stream in ("shares", "writes", "some") else {})) for i in range(N_TOK)]
 
@@ -92,8 +93,8 @@ class FakeServer:
             return self.state["concepts"]
         if path.startswith("/scope/api/lens/layers"):      # with a J-lens, the band the word edit acts over
             band = self.state.get("band", [18, 44]) if self.state.get("lens_by", "jlens") == "jlens" else None
-            return dict(model="M", at=self.state.get("at", 0), steps=[dict(name="small", n=2, layers=[24, 31, 47])],
-                        **({"edit_band": band} if band else {}))
+            steps = [] if self.state.get("lens_by", "jlens") is None else [dict(name="small", n=2, layers=[24, 31, 47])]
+            return dict(model="M", at=self.state.get("at", 0), steps=steps, **({"edit_band": band} if band else {}))
         if "/routing" in path:
             L = self.state["moe"]
             n, k = N_TOK - 1, 2 if L else 0
@@ -258,7 +259,7 @@ def test_the_edit_removes_the_word_over_the_servers_band(server, capsys):
     (dict(steered_text="plain"), False, "  ✓ steered by calm@0.3/24: applied (calm@0.3/24); the reply is the same"),
     (dict(concepts=concepts()), False, "  · no concept profiled for M"),
     (dict(concepts=concepts(dict(name="calm", reader=dict(layer=24)), steer_enabled=False)), False, "steering is off"),
-    (dict(moe=0), False, "  · no experts (a dense model)"),
+    (dict(moe=0), False, "  · no expert routing (a dense model, or a server that reads none)"),
     (dict(stream=None), False, "  · no layer writes (a model that records none): RESIDUAL STREAM not checked"),
     (dict(stream="writes"), False, "  ✓ layer writes on 12/12 tokens of the feed (3 layers x 4 streams), no shares"),
     (dict(stream="lost"), True, "  ✗ layer writes on 0/12 tokens of the feed"),
@@ -275,11 +276,23 @@ def test_what_fails_and_what_is_only_noted(server, capsys, change, fails, says):
     assert ok is not fails and says in out, out
 
 
+def test_a_server_that_reads_no_lens_is_not_a_failure_and_its_lenses_are_not_turned_on(server, capsys):
+    """llama-server so far: LENS lists no step and no token carries a lens row; the lens rows and steps are said not
+    checked (with the lenses off nothing is set either), routing and the edit too (no routing, no edit_at)."""
+    server.update(lens_by=None, moe=0, caps=["token_prompts"], at=config.LENS_OFF)
+    ok, out, found = check(server, capsys)
+    assert ok and "✗" not in out, out
+    assert "  · this server reads no lens: the lens rows not checked" in out
+    assert "  · this server reads no lens: LENS's steps not checked" in out and "the lenses are off here" not in out
+    assert "steps_set" not in server and found["lens rows"] == [None] and found["lens layers"] == [None]
+    assert "  ✓ steered by calm@0.3/24: applied" in out and "  · the server lists no edit_at" in out
+
+
 def test_no_backend_serving_is_not_a_failure(monkeypatch):
     monkeypatch.setattr(client, "serving", lambda: [])
     lines = []
     assert livecheck.run(log=lines.append) and lines[1:] == [
-        "Live", "  · no backend serves a model: start oMLX with one, or metalscope ds4 serve MODEL.gguf"]
+        "Live", "  · no backend serves a model: start oMLX with one, or metalscope ds4|llama serve MODEL.gguf"]
 
 
 def test_two_backends_end_with_the_table(monkeypatch):

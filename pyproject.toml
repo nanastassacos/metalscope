@@ -1,7 +1,7 @@
 [project]
 name = "metalscope"
-version = "0.1.2"
-description = "Look inside local LLMs as they are served on Apple Silicon: traces, lenses, experts, steering (oMLX and ds4 backends, a Pi front end)"
+version = "0.1.3"
+description = "Look inside local LLMs as they are served on Apple Silicon: traces, lenses, experts, steering (oMLX, ds4 and llama.cpp backends; Pi and a terminal of its own, metalscope top)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -29,8 +29,9 @@ Issues = "https://github.com/nanastassacos/metalscope/issues"
 metalscope = "metalscope.cli:main"
 
 [project.optional-dependencies]
-# The ds4 backend's proxy (metalscope ds4 serve): its web server and client, a GGUF's tokenizer.
+# A hosted engine's proxy (metalscope ds4 serve, metalscope llama serve): its web server and client, a GGUF's tokenizer.
 ds4 = ["fastapi", "uvicorn", "httpx", "tokenizers"]
+llama = ["fastapi", "uvicorn", "httpx", "tokenizers"]
 # concept pull OWNER/REPO: downloading a package from Hugging Face.
 share = ["huggingface_hub"]
 dev = ["mlx-lm; sys_platform == 'darwin'", "pytest", "fastapi", "httpx", "uvicorn", "tokenizers"]
@@ -39,16 +40,25 @@ dev = ["mlx-lm; sys_platform == 'darwin'", "pytest", "fastapi", "httpx", "uvicor
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.hooks.custom]
+# hatch_build.py: no wheel or sdist without top's bundle (built there when stale, if the folder has its dev packages).
+
 [tool.hatch.build.targets.wheel]
-# The package carries its front end (frontends/pi, TypeScript Pi loads as is) and the ds4 patch (ds4/metalscope.patch,
-# with ds4's licence beside it, ds4/LICENSE.ds4).
+# The package carries its front ends (frontends/pi, TypeScript Pi loads as is; frontends/top as its one bundled file,
+# git-ignored, built by `python -m metalscope.top` before `uv build`: hatch_build.py checks) and the ds4 patch
+# (ds4/metalscope.patch, with ds4's licence beside it, ds4/LICENSE.ds4).
 packages = ["src/metalscope"]
-exclude = ["**/node_modules", "**/.pi-modules", "src/metalscope/frontends/pi/test", "src/metalscope/frontends/pi/package-lock.json", "**/__pycache__"]
+artifacts = ["src/metalscope/frontends/top/dist/top.mjs"]
+exclude = ["**/node_modules", "**/.pi-modules", "src/metalscope/frontends/pi/test", "src/metalscope/frontends/pi/package-lock.json", "**/__pycache__",
+           "src/metalscope/frontends/top/*.ts", "src/metalscope/frontends/top/*.json", "src/metalscope/frontends/top/test*"]
 
 [tool.hatch.build.targets.sdist]
 # A source release: the package, its tests, the readme, the command reference (a test reads it), licence and
-# lockfile; none of the repository's working files.
-only-include = ["src/metalscope", "tests", "pyproject.toml", "README.md", "docs/commands.md", "LICENSE", "uv.lock"]
+# lockfile, the build hook and top's bundle (a wheel built from the sdist carries it); none of the repository's working
+# files.
+only-include = ["src/metalscope", "tests", "pyproject.toml", "hatch_build.py", "README.md", "docs/commands.md", "LICENSE",
+                "uv.lock"]
+artifacts = ["src/metalscope/frontends/top/dist/top.mjs"]
 exclude = ["**/node_modules", "**/.pi-modules", "**/__pycache__", "tests/test_make_public_tree.py"]
 
 [tool.ruff]
@@ -69,3 +79,4 @@ ignore = ["E701", "E702", "E731", "E741", "B023", "B904", "B905"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-rs"   # each skip and its reason: a test that never runs shows
+markers = ["mlx: computes with MLX (test_mlx_free runs the hosted tests without the ones marked)"]

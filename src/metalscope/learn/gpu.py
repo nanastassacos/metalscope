@@ -3,7 +3,7 @@
 Run as a child process of the job (``python -m metalscope.learn.gpu ...``),
 which holds the GPU lock and passes it down by inheriting its file
 descriptor. Steps, on one engine (an MLX copy of the model, engines/mlx.py, or
-the model ds4-server serves, engines/ds4.py):
+the model a hosted engine's server serves, hosted/engine.py):
 
 1. presence: ``concepts.profile`` (held-out d′ per layer,
    the writer and carrier, the vector, saved under the concept's name);
@@ -12,9 +12,9 @@ the model ds4-server serves, engines/ds4.py):
    room to move (the model already picks one side everywhere): the run stops
    here, the profile written with presence and ``learn.untestable``, why the
    concept can't be steered (``decide.untestable``);
-3. selection sweep on the selection half (every usable item when too few for a test half): every 4th layer (the
-   engine's ``steer_layers`` where it names them: Inkling 2's two) x a few doses,
-   concept against two random controls; ``reader_layer`` gives the steer
+3. selection sweep on the selection half (every usable item when too few for a test half): every 4th layer below
+   the last, from the engine's ``steer_from`` (llama.cpp: 4 up), or its ``steer_layers`` (Inkling 2's two) x a few
+   doses, concept against two random controls; ``reader_layer`` gives the steer
    layer L and dose d. None (no layer and dose kept the answers well formed):
    the run stops here too (``learn.no_reader``);
 4. the fluency ladder (``generation`` on four selection items): the edge,
@@ -27,7 +27,7 @@ Writes a normal profile (``write_profile``) with a ``learn`` section, so
 stdout as lines starting with ``@@`` followed by JSON, which the job turns
 into its state file. Safety: MLX memory and cache limits, and a watchdog
 that exits on critical memory pressure, swap growth or the job's death (on
-ds4 the job's death only: the memory is ds4-server's).
+a hosted engine the job's death only: the memory is its server's).
 """
 from __future__ import annotations
 
@@ -78,12 +78,14 @@ def _limit_memory(limit_gb: float, cache_gb: float = 4.0) -> None:
 
 def child_parser(prog: str, model_required: bool = True) -> argparse.ArgumentParser:
     """The arguments every GPU child takes from its job (``OmlxWindow.child_args``); a child adds its own.
-    ``model_required`` False: a child that can run on the model ds4 serves (``--engine ds4``, no copy)."""
+    ``model_required`` False: a child that can run on the model a hosted engine serves (``--engine ds4|llama``, no
+    copy)."""
     ap = argparse.ArgumentParser(prog=prog)
     ap.add_argument("model_name")
     ap.add_argument("--model", required=model_required, default=None)
     ap.add_argument("--loader", default="mlx_lm", choices=["mlx_lm", "omlx"])
     ap.add_argument("--memory-limit-gb", type=float, default=None)
+    ap.add_argument("--trust-remote-code", action="store_true", help="run the checkpoint's own Python (oMLX's loader)")
     return ap
 
 
@@ -94,9 +96,9 @@ def _stopped(*_):
 @contextmanager
 def child(args):
     """What every GPU child runs in: the watchdog, MLX's memory limits, and a plain copy under oMLX's loader (no
-    server patches). On ds4 (``args.engine``) the memory is ds4-server's: the watchdog only follows the job, and
-    SIGTERM (a cancel) unwinds, so the engine removes its request files."""
-    if getattr(args, "engine", "mlx") == "ds4":
+    server patches). On a hosted engine (``args.engine``: ds4, llama) the memory is its server's: the watchdog only
+    follows the job, and SIGTERM (a cancel) unwinds, so the engine removes its request files."""
+    if getattr(args, "engine", "mlx") != "mlx":
         signal.signal(signal.SIGTERM, _stopped)
         dog = gpulock.Watchdog(log=log, pressure=lambda: None, swap=lambda: None)
     else:
@@ -125,6 +127,11 @@ def run(engine, name: str, seed: int = 0, sweep_layers: list[int] | None = None,
     concept = C.load_concept(model_name, name)       # the model's own texts, the only ones it learns from
     if concept.task is None:
         raise SystemExit(f"{name} has no task.json")
+    have = engine.residual_layers()                  # the vector's layers
+    bad = [l for l in sweep_layers or () if not engine.steer_from <= l <= have[-1]]
+    if bad:                                          # before the GPU work: the sweep would steer where nothing is
+        raise SystemExit(f"--sweep-layers {bad[0]}: {engine.kind} steers after layers {engine.steer_from} to "
+                         f"{have[-1]}")
     t0 = time.perf_counter()
 
     # 1. Presence.
@@ -174,7 +181,7 @@ def measure_push(engine, concept, prof: dict, vec, table: dict, sel: dict, seed:
     # 3. The selection sweep: steer layer and dose.
     choose = sel["selection"] if sel["testable"] else sel["fallback"]
     sweep_layers = sweep_layers or engine.steer_layers or \
-        [l for l in range(n_layers) if l % 4 == 0 and l + 1 < n_layers]
+        [l for l in range(engine.steer_from, n_layers - 1) if l % 4 == 0]
     sel_prompts = C.prompts_for(tok, sublist(concept.task, choose))
     emit(stage="selection sweep", n=0, total=len(sweep_layers) * len(strengths) * len(sel_prompts) * (1 + len(SEEDS)))
     sw = C.sweep(engine, vec, table, sel_prompts, sweep_layers, list(strengths), SEEDS, on_progress=progress("selection sweep"))
@@ -236,9 +243,11 @@ def measure_push(engine, concept, prof: dict, vec, table: dict, sel: dict, seed:
 def main(argv=None) -> None:
     ap = child_parser("metalscope.learn.gpu", model_required=False)
     ap.add_argument("name")
-    ap.add_argument("--engine", default="mlx", choices=["mlx", "ds4"],
-                    help="mlx: a copy of --model; ds4: the model the ds4 proxy at --url serves as model_name")
-    ap.add_argument("--url", default=None, help="the ds4 proxy (default client.DS4_URL)")
+    from ..hosted import hosts
+    ap.add_argument("--engine", default="mlx", choices=["mlx", *hosts()],
+                    help="mlx: a copy of --model; a hosted engine (ds4, llama): the model its proxy at --url serves as "
+                         "model_name")
+    ap.add_argument("--url", default=None, help="the hosted engine's proxy (default the engine's own: Host.url())")
     ap.add_argument("--sweep-layers", default="")
     ap.add_argument("--strengths", default="", help="the selection sweep's doses, comma-separated (default SELECT_STRENGTHS)")
     ap.add_argument("--seed", type=int, default=0)
@@ -248,12 +257,13 @@ def main(argv=None) -> None:
     with child(args):
         layers = [int(x) for x in args.sweep_layers.split(",") if x.strip()] or None
         strengths = tuple(float(x) for x in args.strengths.split(",") if x.strip()) or SELECT_STRENGTHS
-        if args.engine == "ds4":
+        if args.engine != "mlx":
             from ..engines import EngineUnavailable
-            from ..engines.ds4 import Ds4Engine
+            from ..hosted import host
+            from ..hosted.engine import HostedEngine
             emit(stage="connecting")
             try:
-                engine = Ds4Engine.open(args.model_name, args.url)
+                engine = HostedEngine.open(host(args.engine), args.model_name, args.url)
             except EngineUnavailable as exc:
                 raise SystemExit(str(exc)) from None
             try:
@@ -263,7 +273,7 @@ def main(argv=None) -> None:
             return
         from ..engines.mlx import MlxEngine
         emit(stage="loading the model")
-        run(MlxEngine.load(args.model, args.model_name, args.loader), args.name, args.seed, layers, strengths)
+        run(MlxEngine.load(args.model, args.model_name, args.loader, args.trust_remote_code), args.name, args.seed, layers, strengths)
 
 
 if __name__ == "__main__":

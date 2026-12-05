@@ -93,7 +93,8 @@ steers one token only: any other steer naming one is refused (`a word changes on
 a whole reply`). The options after
 `;` are the request's, given once: `layers=` (for parts that name none; without it, a concept's steer layer, the
 one `NAME` alone uses; a 400 when learn found none; a vector with no profile, such as a word's, at all its layers),
-`positions=all|decode` (default all). `random~` is per
+`positions=all|decode` (default all; decode: from the prompt's last row on, the row that picks the first reply
+token). `random~` is per
 part, and each control part draws its own Gaussian base. Every part is constant: the same vector at
 every position it covers.
 

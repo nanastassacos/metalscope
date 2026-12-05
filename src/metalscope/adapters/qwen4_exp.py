@@ -1,4 +1,5 @@
-"""Adapter for Qwen3.8 Flash Next (``qwen4_exp``) as vendored by oMLX >= 0.7.
+"""Adapter for Qwen3.8 Flash Next (``qwen4_exp``) as vendored by oMLX >= 0.7, and Qwen4 35B A3B (``qwen4_moe``), which
+oMLX 0.8.5 runs on the same vendored code.
 
 Two things differ from a conventional decoder:
 
@@ -17,6 +18,9 @@ logit lens is ``lm_head(recorded)`` with no approximation.
 
 from __future__ import annotations
 
+import logging
+import sys
+
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -24,8 +28,10 @@ from ..capture import CaptureSession
 from . import generic
 from ..mtp import mtp_decode
 
+log = logging.getLogger("metalscope")
+
 NAME = "qwen4_exp"
-MODEL_TYPES = ("qwen4_exp",)       # config.json model_type of the checkpoints this adapter serves
+MODEL_TYPES = ("qwen4_exp", "qwen4_moe")   # config.json model_types it serves (oMLX 0.8.5 runs Qwen4 on this code)
 
 
 def fit_setup() -> list[str]:
@@ -70,6 +76,83 @@ def _apply_write(out) -> mx.array:
     return hyper + injection.reshape(*hyper.shape)
 
 
+def _qsa_keys(attn: nn.Module, x: mx.array, cache, position_ids, R: int, S: int):
+    """At the call (generic.install_attention's ``select``): None while every block fits Qwen Sparse Attention's
+    budget (dense), else what builds the keys QSA lets the call's last R rows attend at the step's end (_qsa_select).
+    How oMLX selected them is read here: an MTP verify window under its row-exact mode (armed for the forward only)
+    runs each row as a decode step, on a QSAKVCache."""
+    ix = attn.indexer
+    if S // ix.compress_ratio <= ix.block_topk:
+        return None
+    lang = sys.modules.get(type(ix).__module__)
+    armed = getattr(lang, "_row_exact_verify_armed", lambda: False)()
+    row_exact = R == 1 or (armed and type(cache) is getattr(lang, "QSAKVCache", None))
+    return lambda: _qsa_select(ix, lang, x[:, -R:], cache, position_ids, R, S, armed, row_exact)
+
+
+def _qsa_missing(inner: nn.Module) -> list:
+    """What _qsa_select reads of the vendored Flash Next's own pieces (private: an oMLX update may rename them) that this
+    one lacks, by name: install then records no attention on the model, rather than fail every long step of every
+    trace (a hook failure marks it partial). Nothing with no QSA indexer."""
+    ix = next((l["self_attn"].indexer for l in inner.layers if "self_attn" in l and "indexer" in l["self_attn"]), None)
+    if ix is None:
+        return []
+    lang = sys.modules.get(type(ix).__module__)
+    qsa = sys.modules.get(type(ix).__module__.rsplit(".", 1)[0] + ".qsa_fast")
+    need = ((ix, "_apply_rope"), (ix, "_pooled_selection_mask"), (lang, "_row_exact_verify_armed"),
+            (lang, "_target_verify_linear"), (getattr(lang, "QSAKVCache", None), "pooled_indexer_keys"),
+            (qsa, "decode_block_selection_tokens"), (qsa, "_portable_indexer_head_scores"))
+    return [name for owner, name in need if not hasattr(owner, name)]
+
+
+def _qsa_select(ix: nn.Module, lang, x: mx.array, cache, position_ids, R: int, S: int, armed: bool, row_exact: bool):
+    """The keys QSA lets the rows x (the call's last R of S keys) attend, picked by the layer's own indexer from its
+    own block bank (the cache's, already pooled by the call), as its attention picked them: each row's positions
+    [R, n] and which of them it attends (None: all), so only those keys are read. The indexer's small projection is
+    the one thing computed again, as the call computed it (a verify window's, row by row: ``_target_verify_linear``).
+    A decode row, or a row-exact window's rows each, as oMLX's decode steps select: the row's head scores against its
+    own completed blocks (the gathered arms' product on a QSAKVCache with text positions, else the masked arms'
+    one-row product per head), the top blocks by qsa_fast's decode kernel, the unfinished block's tail; a row within
+    the budget every key up to it. Other rows (a short prompt's; a window on another cache) by the indexer's mask over
+    all of them, ``_pooled_selection_mask``."""
+    ratio, topk, hd = ix.compress_ratio, ix.block_topk, ix.head_dim
+    linear = getattr(lang, "_target_verify_linear", None) if armed else None
+    qk = (linear(ix.index_qk_proj, x) if linear else ix.index_qk_proj(x)).reshape(1, R, ix.n_heads + ix.kv_heads, hd)
+    q = ix.q_layernorm(qk[:, :, :ix.n_heads]).transpose(0, 2, 1, 3)                     # [1, heads, R, hd]
+    q = ix._apply_rope(q, mx.arange(S - R, S)[None] if position_ids is None else position_ids[..., -R:])
+    pooled = cache.pooled_indexer_keys(ratio, ix.k_layernorm, ix._apply_rope, cache_tag=ix)
+    qsa = sys.modules.get(type(ix).__module__.rsplit(".", 1)[0] + ".qsa_fast")
+    pick = getattr(qsa, "decode_block_selection_tokens", None)
+    score = getattr(qsa, "_portable_indexer_head_scores", None)
+    if row_exact and pick and score:
+        gathered = type(cache) is getattr(lang, "QSAKVCache", None) and (position_ids is None or position_ids.ndim == 2)
+        rows = []
+        for r in range(R):
+            keys = S - R + r + 1
+            blocks = keys // ratio
+            if blocks <= topk:
+                rows.append(mx.arange(keys, dtype=mx.int32))
+                continue
+            qr = q[:, :, r:r + 1]
+            head = score(qr.transpose(0, 2, 1, 3), pooled[:, :blocks], hd) if gathered else \
+                qr.astype(mx.float32) @ pooled[:, None, :blocks].astype(mx.float32).swapaxes(-1, -2)
+            tokens = pick(head, head_dim=hd, key_tokens=keys, compress_ratio=ratio, block_topk=topk)
+            if tokens is None:
+                break
+            rows.append(tokens.reshape(-1).astype(mx.int32))
+        else:
+            if R == 1:
+                return rows[0][None], None
+            n = (topk + 1) * ratio          # a row attends at most its block_topk blocks and an unfinished one's tail
+            return (mx.stack([mx.pad(t, (0, n - t.shape[0])) for t in rows]),
+                    mx.stack([mx.arange(n) < t.shape[0] for t in rows]))
+    mask = ix._pooled_selection_mask(q, pooled, S - R, S).reshape(R, S)
+    # The keys a row attends first, then others (not attended) to fill the width.
+    n = min(S, (topk + 1) * ratio)
+    keys = mx.argpartition(-mask.astype(mx.int32), kth=n - 1, axis=-1)[:, :n].astype(mx.int32)
+    return keys, mx.take_along_axis(mask, keys, axis=-1)
+
+
 def install(session: CaptureSession, model: nn.Module) -> None:
     cfg = session.config
     inner = generic.text_model(model)
@@ -106,6 +189,12 @@ def install(session: CaptureSession, model: nn.Module) -> None:
         # logits are recomputed from the MoE block's actual input (its rule: routing.py). MTP verify windows call
         # the MoE through _VERIFIER._feed_forward, bypassing mlp.__call__; its input is mlp_hyper_connection's output.
         generic.install_router(session, inner, "mlp_hyper_connection" if mtp_decode(model) else None)
+    missing = _qsa_missing(inner)
+    if missing:
+        log.warning("metalscope: no attention recorded on %s: its QSA lacks %s (an oMLX update renamed them?)",
+                    type(model).__name__, ", ".join(missing))
+    else:
+        generic.install_attention(session, inner, _qsa_keys)
 
     if cfg.logits_topk:
         session.hook(model, generic.output_hook(session, generic.vocab_size(model)))

@@ -20,7 +20,8 @@ models without routing are left out. A file lock orders the writers (oMLX and th
 the file is replaced atomically, so a reader sees the old one or the new one. A failure logs once and skips.
 
 The tally is derived from the user's chats (token counts carry names and project words): it lives only in the data
-home, never in the repo, a package or a concept pack; ``metalscope experts tally --clear`` deletes it.
+home, never in the repo, a package or a concept pack; ``metalscope experts tally --clear`` deletes it, and the
+traces saved before it stay uncounted (``experts-tally.cleared``) until ``--rebuild`` counts every saved trace again.
 No token text is stored: the routes decode ids with the model's own tokenizer.
 
 Scores: an expert's token mix P~(t|e) = (c + a P(t)) / (n_e + a),
@@ -56,6 +57,7 @@ log = logging.getLogger("metalscope")
 K_TOP = 3                 # a token counts for its K_TOP strongest experts
 SHIFT = 20                # token ids below 2**20 (a key is expert << SHIFT | token)
 FILE = "experts-tally.npz"
+CLEARED = "experts-tally.cleared"   # {"time": t}: catch_up leaves out the traces from before the last --clear
 VERSION = 1
 LIFT_PRIOR = 2.0          # the smoothed lift's pseudo-count, on observed and expected alike
 MIN_COUNT = {"all": 3, "session": 2}   # a token listed for an expert: at least this many of it
@@ -298,8 +300,8 @@ def add(entry: dict) -> bool:
     path = tally_path(entry["model"])
     with config.file_lock(path.with_suffix(".lock")):
         old = _stored_or_none(path)
-        if old is not None and entry["id"] in old.ids:
-            return False
+        if old is not None and entry["id"] in old.ids or not _after(entry, cleared_at(entry["model"])):
+            return False                  # counted, or from before a clear (still queued by a server's catch_up)
         acc = Acc()
         if old is not None:
             acc.seen = old.seen
@@ -315,6 +317,7 @@ def rebuild(model: str) -> dict:
     entries = [e for e in reversed(read_index()) if counted(e) and of(e.get("model")) == ckpt]
     path = tally_path(model)
     with config.file_lock(path.with_suffix(".lock")):
+        (path.parent / CLEARED).unlink(missing_ok=True)
         acc = Acc()
         for e in entries:
             try:
@@ -346,13 +349,47 @@ def _clear(path: Path) -> bool:
 
 
 def clear(model: str) -> bool:
-    return _clear(tally_path(model))
+    """The checkpoint's tally deleted; while saved traces it would count remain, the time is kept (CLEARED) so that
+    neither the next server's catch_up nor a running one's queue counts them back. No folder made where there was
+    none. Whether there was a tally."""
+    d = models.model_dir(model)
+    kept, had = d.is_dir(), _clear(tally_path(model))
+    ckpt, of = models.checkpoint_of(model), models.checkpoint_lookup()
+    if kept and any(counted(e) and of(e.get("model")) == ckpt for e in read_index()):
+        _mark(d, time.time())
+    return had
+
+
+def _mark(d: Path, t: float) -> None:
+    d.mkdir(parents=True, exist_ok=True)
+    (d / CLEARED).write_text(json.dumps(dict(time=t)))
+
+
+def _cleared(d: Path) -> float:
+    try:
+        return float(json.loads((d / CLEARED).read_text())["time"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
+
+
+def cleared_at(model: str) -> float:
+    """When the checkpoint's tally was last cleared (0: never, or rebuilt since)."""
+    return _cleared(models.model_dir(model))
+
+
+def _after(entry: dict, since: float) -> bool:
+    """A trace the last clear (at ``since``, 0: none) leaves countable: saved after it."""
+    return not since or entry.get("time", 0) > since
 
 
 def move(served: str, checkpoint: str) -> bool:
     """``model link``: a served name's own tally (counted while it was a checkpoint of its own) added into
-    ``checkpoint``'s, then deleted. Whether there was one."""
+    ``checkpoint``'s, then deleted; its clear, if later than ``checkpoint``'s, kept as ``checkpoint``'s (the copy's
+    old traces stay uncounted; so do ``checkpoint``'s own from before it, not yet counted). Whether there was one."""
     src, dst = (models.models_dir() / n / FILE for n in (served, checkpoint))
+    if _cleared(src.parent) > _cleared(dst.parent):
+        _mark(dst.parent, _cleared(src.parent))
+    (src.parent / CLEARED).unlink(missing_ok=True)
     if not src.exists():
         return False
     with config.file_lock(dst.with_suffix(".lock")), config.file_lock(src.with_suffix(".lock")):
@@ -436,15 +473,16 @@ _CAUGHT: set = set()
 
 def catch_up(model: str, on: Optional[Updater] = None) -> None:
     """Once per checkpoint and data home in this process (its first tally read or update): the newest CATCH_UP saved
-    traces the tally would count but has not, queued on ``on`` (the server's UPDATER), oldest first. ``--rebuild``
-    counts all."""
+    traces the tally would count but has not, from after its last --clear, queued on ``on`` (the server's UPDATER),
+    oldest first. ``--rebuild`` counts all."""
     key, on = (str(config.home()), models.checkpoint_of(model)), on or UPDATER
     if on is None or key in _CAUGHT:
         return
     _CAUGHT.add(key)
     st, of = stored(model), models.checkpoint_lookup()
-    have = st.ids if st else set()
-    todo = [e for e in read_index() if counted(e) and e["id"] not in have and of(e.get("model")) == key[1]][:CATCH_UP]
+    have, since = st.ids if st else set(), cleared_at(model)
+    todo = [e for e in read_index() if counted(e) and e["id"] not in have and of(e.get("model")) == key[1]
+            and _after(e, since)][:CATCH_UP]
     for e in reversed(todo):
         on.submit(e)
 

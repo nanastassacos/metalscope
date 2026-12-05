@@ -1,5 +1,5 @@
 """An earlier reply answered again from one token (``X-Scope-Edit``, steer.parse_edit), on either engine: ``answer``
-puts it together, the engine (ds4/proxy.py, omlx/edit.py) runs its two completions.
+puts it together, the engine (hosted/proxy.py, omlx/edit.py) runs its two completions.
 
 The reply's tokens before the edited one stay as the engine sampled them, ids and all (``Recorded``, the trace
 manager's ``kept``, keeps the newest traced requests' ids). The edited token is one greedy completion of a prompt of
@@ -167,6 +167,15 @@ def raw_text(s: str) -> bytes:
         return s.encode("utf-8", "replace")
 
 
+def token_bytes(choice: dict) -> bytes:
+    """A completion choice's text as bytes: its tokens' when the engine sends them (llama-server's logprobs, asked for
+    with Host.stream_bytes: its text has a character split at the join replaced), else ``raw_text``."""
+    got = (choice.get("logprobs") or {}).get("content") if isinstance(choice.get("logprobs"), dict) else None
+    if isinstance(got, list) and got and all(isinstance(t, dict) and isinstance(t.get("bytes"), list) for t in got):
+        return bytes(b for t in got for b in t["bytes"])
+    return raw_text(choice.get("text") or "")
+
+
 def event(line: bytes):
     """An SSE ``data:`` line's JSON, its bytes that are not UTF-8 kept as surrogates (``raw_text``); None when it is
     not JSON."""
@@ -213,7 +222,7 @@ async def chat_stream(raw: Optional[AsyncIterator[bytes]], kept: bytes, text: Ch
                     return
                 used = int((ev.get("usage") or {}).get("completion_tokens") or used)
                 for ch in ev.get("choices") or []:
-                    for c in deltas(raw_text(ch.get("text") or "")):
+                    for c in deltas(token_bytes(ch)):
                         yield c
                     finish = ch.get("finish_reason") or finish
     for c in deltas(b"", True):

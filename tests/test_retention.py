@@ -13,7 +13,8 @@ import pytest
 from metalscope import cli, config, doctor, retention as R, steer, store
 from metalscope.live import TraceManager
 from metalscope.store import Trace, append_index, read_index
-from tests.helpers import Tok, tiny_llama, wait_saved
+from tests.helpers import Tok, tiny_llama
+from tests.hosted_helpers import wait_saved
 
 
 def make(i, client=None, model="m", steer_label="s@1", size=1000, t=None, day="2026-10-01"):

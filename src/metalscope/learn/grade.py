@@ -89,7 +89,8 @@ def _entries(value):
 
 
 def server_ask(server, model: str, thinking: bool = THINKING) -> Callable[[str], str]:
-    """Ask through a server's chat API (``server``: a client.Client), greedy, the reply's answer (not its thinking).
+    """Ask through a server's chat API (``server``: a client.Client), greedy, the reply's answer (not its thinking);
+    how the last reply ended in ``ask.said`` (finish_reason, completion tokens), for a log line.
     A server that parses thinking returns it apart and the answer as the content; one that does not leaves the thought
     in the content, and when that was cut at the token budget it is a draft, no answer. A model that thinks anyway
     gets the thinking budget."""
@@ -101,6 +102,7 @@ def server_ask(server, model: str, thinking: bool = THINKING) -> Callable[[str],
                         headers=UNTRACED)
         choice = (d.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
+        ask.said = dict(finish=choice.get("finish_reason"), tokens=(d.get("usage") or {}).get("completion_tokens"))
         cut = bool(thinking) and choice.get("finish_reason") == "length" and not msg.get("reasoning_content")
         return answer_text(msg.get("content") or "", cut)
     return ask

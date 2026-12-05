@@ -34,6 +34,9 @@ def test_through_a_server_a_thought_cut_off_in_the_content_is_no_answer():
     assert G.server_ask(Server("[1, 2", "length", "hm"), "m", thinking=True)("p") == "[1, 2"
     assert G.server_ask(Server("hm</think>[1]"), "m", thinking=True)("p") == "[1]"
     assert G.server_ask(s, "m")("p") == draft and s.bodies[-1]["temperature"] == 0 and not G.THINKING
+    ask = G.server_ask(s, "m")
+    ask("p")
+    assert ask.said == dict(finish="length", tokens=None)                    # how it ended, for a failed grading's log
 
 
 def test_thinking_off_on_a_model_with_no_switch_asks_its_lowest_effort():
@@ -59,7 +62,7 @@ def test_thinking_off_on_a_model_with_no_switch_asks_its_lowest_effort():
 
 def test_the_learn_job_has_no_grading_step():
     from metalscope.learn import job as J
-    for steps, weights in ((J.LearnJob.STEPS, J.LearnJob.WEIGHTS), (J.LearnJob.DS4_STEPS, J.LearnJob.DS4_WEIGHTS)):
+    for steps, weights in ((J.LearnJob.STEPS, J.LearnJob.WEIGHTS), (J.LearnJob.SERVED_STEPS, J.LearnJob.SERVED_WEIGHTS)):
         keys = [k for k, _, _ in steps]
         assert keys[keys.index("ladder") + 1] == "test" and "grades" not in keys
         assert "grading" not in weights and sum(weights.values()) == pytest.approx(1.0)

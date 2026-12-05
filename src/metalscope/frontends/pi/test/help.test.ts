@@ -40,7 +40,8 @@ test("/scope help: one screen: start, the dock's keys, steer, learn a concept, t
 	// The concepts topic: each backend's range, then its measured runs, from the same table.
 	const concepts = guideLines("concepts").join("\n");
 	assert.match(concepts, /chat working\. Measured: Qwen3\.6 5 min, then 20 min \(26 min in all\)\./);
-	assert.match(concepts, /chat working\. Measured: DeepSeek V4\.1 60 to 90 min, then 3 to 6 h \(4 to 7\.5 h in all\)\./);
+	assert.match(concepts, /On ds4 and llama: chat refused while it measures the served model; then the chat calibration, chat working\. ds4: 60 to 90 min, then 3 to 6 h\. Measured: DeepSeek V4\.1 60 to 90 min, then 3 to 6 h \(4 to 7\.5 h in all\)\./);
+	assert.match(concepts, /of chat requests on oMLX, 3 to 6 h on ds4, 18 to 44 min on llama; chat works meanwhile\./);
 	// No web page anywhere in the help.
 	const all = [...overviewHelp(), ...TOPICS.flatMap((t) => guideLines(t.name)), ...COMMANDS.flatMap((c) => commandHelpLines(c.cmd))].join("\n");
 	assert.doesNotMatch(all, /web page|browser|\/scope open|Layer by layer|Experts tab|Steering tab/);

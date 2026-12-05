@@ -9,7 +9,8 @@ import pytest
 from metalscope import concepts as C, vectors
 from metalscope import models, steer
 from metalscope.engines.mlx import MlxEngine, MlxTokenizer
-from tests.helpers import fake_profile, generation_rung, tiny_llama, write_norms
+from tests.helpers import fake_profile, generation_rung, tiny_llama
+from tests.hosted_helpers import write_norms
 
 D = 64
 

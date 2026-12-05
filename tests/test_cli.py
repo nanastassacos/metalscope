@@ -10,14 +10,15 @@ import pytest
 from metalscope import cli, config, doctor as D
 from metalscope.engines import mlx
 from metalscope.omlx import install as omlx_install
-from tests.helpers import fake_profile, write_norms
+from tests.helpers import fake_profile
+from tests.hosted_helpers import write_norms
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path))
 
-    def no_load(path, loader="mlx_lm"):
+    def no_load(path, loader="mlx_lm", trust_remote_code=False):
         raise AssertionError(f"loaded a model from {path}")
     monkeypatch.setattr(mlx, "load_model", no_load)
     return tmp_path
@@ -357,8 +358,9 @@ def test_concept_jobs_refuse_a_model_no_backend_serves(home, monkeypatch):
     lists = dict(up=True, models=[dict(name="Qwen3.6-35B-A3B-MLX-4bit")])
     serving = dict(name="DeepSeek-V4.1-Flash-ds4-q2")
     monkeypatch.setattr(backends, "omlx_models", lambda: lists)
-    monkeypatch.setattr(backends, "ds4_serving", lambda: serving)
-    said = "Qwen-gone is not being served: start it with `metalscope omlx Qwen-gone` or `metalscope ds4 Qwen-gone`"
+    monkeypatch.setattr(backends, "serving", lambda engine: serving if engine == "ds4" else None)
+    said = ("Qwen-gone is not being served: start it with `metalscope omlx Qwen-gone`, `metalscope ds4 Qwen-gone` or "
+            "`metalscope llama Qwen-gone`")
     for argv in (["concept", "learn", "fluffy", "Qwen-gone"], ["concept", "calibrate", "fluffy", "Qwen-gone"]):
         with pytest.raises(SystemExit, match="^error: " + re.escape(said) + "$"):
             cli.main(argv)
@@ -443,7 +445,7 @@ def test_the_overview_is_short_and_starts_with_how_to_start(monkeypatch, capsys)
     assert out.startswith("usage: metalscope [-h] COMMAND ...")
     assert out.index("Backends") < out.index("Front ends") < out.index("Every day:") < out.index("The J-lens") \
         < out.index("Research")
-    assert len(out.splitlines()) <= 60
+    assert len(out.splitlines()) <= 61
     assert "--origin" not in out and "--need-gb" not in out and "positional arguments" not in out
 
 
@@ -499,11 +501,11 @@ def uninstall(home, monkeypatch):
     state = dict(ds4=True, hook=True, omlx_up=True, loaded=True, restart=None, pi=True)
     calls = []
 
-    def ds4_stop(log=print):
-        calls.append("ds4 stop")
-        if state["ds4"]:
+    def stop(engine, log=print):
+        calls.append(f"{engine} stop")
+        if engine == "ds4" and state["ds4"]:
             log("ds4 stopped")
-        return state["ds4"]
+        return engine == "ds4" and state["ds4"]
 
     def hook_uninstall(app, log=print):
         calls.append("omlx uninstall")
@@ -516,7 +518,7 @@ def uninstall(home, monkeypatch):
         calls.append("omlx restart")
         if state["restart"]:
             raise state["restart"]
-    monkeypatch.setattr(backends, "ds4_stop", ds4_stop)
+    monkeypatch.setattr(backends, "stop", stop)
     monkeypatch.setattr(omlx_install, "uninstall", hook_uninstall)
     monkeypatch.setattr(omlx_admin, "Admin", lambda **kw: types.SimpleNamespace(
         listening=lambda: state["omlx_up"], trace_status=lambda: {} if state["loaded"] else None))
@@ -545,14 +547,17 @@ def uninstall(home, monkeypatch):
 
 def _kept() -> list[str]:
     from metalscope.ds4 import build
-    return [f"kept: your data in {D.tilde(str(config.home()))}, the ds4 build and its models in "
-            f"{D.tilde(str(build.build_dir()))}", "last step: uv tool uninstall metalscope"]
+    from metalscope.llama import build as llama
+    return [f"kept: your data in {D.tilde(str(config.home()))}, the builds and their models (ds4 in "
+            f"{D.tilde(str(build.build_dir()))} and llama in {D.tilde(str(llama.build_dir()))})",
+            "last step: uv tool uninstall metalscope"]
 
 
 def test_uninstall_stops_ds4_removes_the_hook_restarts_omlx_and_removes_the_pi_package(uninstall, capsys):
     out, code, calls = uninstall(capsys)
-    assert code == 0 and calls == ["ds4 stop", "omlx uninstall", "omlx restart", f"pi remove {config.PI_PACKAGE}"]
-    assert out == ["ds4 stopped", "oMLX hook removed", "restarting oMLX without metalscope", "oMLX restarted",
+    assert code == 0 and calls == ["ds4 stop", "llama stop", "omlx uninstall", "omlx restart",
+                                   f"pi remove {config.PI_PACKAGE}"]
+    assert out == ["ds4 stopped", "metalscope's llama: not running", "oMLX hook removed", "restarting oMLX without metalscope", "oMLX restarted",
                    f"removed the Pi package {config.PI_PACKAGE}", *_kept()]
 
 
@@ -573,11 +578,12 @@ def test_uninstall_refuses_while_a_job_runs_and_touches_nothing(uninstall, capsy
 def test_uninstall_with_nothing_installed_says_so_for_each_step_and_exits_0(uninstall, capsys):
     uninstall.state.update(ds4=False, hook=SystemExit("no oMLX.app at /Applications/oMLX.app"), loaded=False, pi=None)
     out, code, calls = uninstall(capsys)
-    assert code == 0 and calls == ["ds4 stop", "omlx uninstall"]
-    assert out == ["metalscope's ds4: not running", "oMLX hook: not installed", "Pi: not on PATH", *_kept()]
+    assert code == 0 and calls == ["ds4 stop", "llama stop", "omlx uninstall"]
+    assert out == ["metalscope's ds4: not running", "metalscope's llama: not running", "oMLX hook: not installed",
+                   "Pi: not on PATH", *_kept()]
     uninstall.state.update(hook=False, pi=False)
     out, code, calls = uninstall(capsys)
-    assert code == 0 and out[1:3] == ["oMLX hook: not installed", "Pi package: not in `pi list`"]
+    assert code == 0 and out[2:4] == ["oMLX hook: not installed", "Pi package: not in `pi list`"]
 
 
 def test_uninstall_whose_omlx_restart_fails_still_removes_the_pi_package_and_exits_1(uninstall, capsys):
@@ -585,26 +591,26 @@ def test_uninstall_whose_omlx_restart_fails_still_removes_the_pi_package_and_exi
     uninstall.state["restart"] = omlx_admin.ServerError("server not answering at http://127.0.0.1:8008 after 180s")
     out, code, calls = uninstall(capsys)
     assert code == 1 and calls[-1] == f"pi remove {config.PI_PACKAGE}"
-    assert out[3] == ("oMLX restart failed (server not answering at http://127.0.0.1:8008 after 180s): restart oMLX "
+    assert out[4] == ("oMLX restart failed (server not answering at http://127.0.0.1:8008 after 180s): restart oMLX "
                       "by hand to finish")
-    assert out[4:] == [f"removed the Pi package {config.PI_PACKAGE}", *_kept()]
+    assert out[5:] == [f"removed the Pi package {config.PI_PACKAGE}", *_kept()]
 
 
 def test_uninstall_restarts_omlx_only_when_a_running_server_still_has_metalscope(uninstall, capsys):
     import subprocess
     uninstall.state["omlx_up"] = False
     out, code, calls = uninstall(capsys)
-    assert code == 0 and "omlx restart" not in calls and out[1] == "oMLX hook removed"
+    assert code == 0 and "omlx restart" not in calls and out[2] == "oMLX hook removed"
     uninstall.state.update(omlx_up=True, hook=False, loaded=False)
     out, code, calls = uninstall(capsys)
-    assert code == 0 and "omlx restart" not in calls and out[1] == "oMLX hook: not installed"
+    assert code == 0 and "omlx restart" not in calls and out[2] == "oMLX hook: not installed"
     uninstall.state["loaded"] = True                 # the hook removed earlier, the server not restarted since
     out, code, calls = uninstall(capsys)
-    assert code == 0 and "omlx restart" in calls and out[1:4] == [
+    assert code == 0 and "omlx restart" in calls and out[2:5] == [
         "oMLX hook: not installed", "restarting oMLX without metalscope", "oMLX restarted"]
     uninstall.state["hook"] = subprocess.CalledProcessError(1, "python3")      # a damaged app: said, the rest still runs
     out, code, calls = uninstall(capsys)
-    assert code == 1 and "omlx restart" not in calls and out[1].startswith("oMLX hook: could not remove it")
+    assert code == 1 and "omlx restart" not in calls and out[2].startswith("oMLX hook: could not remove it")
     assert calls[-1] == f"pi remove {config.PI_PACKAGE}"
 
 
@@ -807,12 +813,14 @@ def test_doctor_on_a_healthy_setup_prints_each_section_in_order_and_ends_all_goo
     status = healthy(monkeypatch)
     out, code = doctor(capsys)
     heads = [line for line in out.splitlines() if line and not line.startswith(" ")]
-    assert code == 0 and heads == ["oMLX", "ds4", "Pi", "Models", "Traces", "all good"], out
+    assert code == 0 and heads == ["oMLX", "ds4", "llama", "Pi", "Models", "Traces", "all good"], out
     assert "\n\nds4\n" in out and out.endswith("\n\nall good\n") and "✗" not in out and "  ! " not in out
     assert out.startswith("oMLX\n")
     omlx, ds4, pi = (out.index(f"{h}\n") for h in ("oMLX", "\nds4", "\nPi"))
     assert omlx < out.index("  ✓ server    http://127.0.0.1:8008 · tracing on · no model loaded\n") < ds4
     assert ds4 < out.index("  ✓ build     ") < out.index("  ✓ server    http://127.0.0.1:8009 · tracing on · Q-ds4\n") < pi
+    llama = out.index("\nllama\n")
+    assert ds4 < llama < out.index("  · build     not built: metalscope llama install builds llama.cpp 59b7165 + ") < pi
     status["http://127.0.0.1:8008"]["engine"] = "ds4"         # a server goes under the engine it reports
     out, code = doctor(capsys)
     assert out.index("\nds4\n") < out.index("  ✓ server    http://127.0.0.1:8008") < out.index("\nPi\n")

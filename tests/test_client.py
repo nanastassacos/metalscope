@@ -70,8 +70,8 @@ def servers(monkeypatch):
     return sent
 
 
-def test_candidates_are_omlx_then_ds4_unless_metalscope_url_names_one(servers, monkeypatch):
-    assert client.candidates() == ["http://omlx", client.DS4_URL]
+def test_candidates_are_omlx_then_ds4_then_llama_unless_metalscope_url_names_one(servers, monkeypatch):
+    assert client.candidates() == ["http://omlx", client.DS4_URL, client.LLAMA_URL]
     monkeypatch.setenv("METALSCOPE_URL", "http://elsewhere:9000/")
     assert client.candidates() == ["http://elsewhere:9000"]
 

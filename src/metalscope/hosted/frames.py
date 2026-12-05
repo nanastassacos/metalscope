@@ -1,4 +1,5 @@
-"""Reading the capture file ds4 writes for one request (the metalscope patch's ds4_scope*.inc).
+"""Reading the capture file an engine's metalscope patch writes for one request (docs/capture-format.md): ds4's
+(ds4_scope*.inc), llama-server's (ms-scope.cpp).
 
 The file is a header, then records appended as the request runs: the prompt
 (PRMT), one per forward pass (STEP: per layer each row's routing, its streams' norms and what the layer changed in
@@ -6,7 +7,7 @@ each stream, then the head's reads), a rewind (RWND), text the server inserted i
 sums (RSUM), each prompt token's log-probability and each row's top 10 (NXLP and NXTK, scope ``next_lp``) and the
 reply at the end (END_).
 ``ScopeReader`` reads whatever has been written so far and keeps its place, so the proxy can follow a request live. PRMT is the whole prompt; the first STEP starts past 0 when the
-request reused the rows ds4's session held. Any other tag is skipped by its length.
+request reused the rows the engine's session held. Any other tag is skipped by its length.
 """
 
 from __future__ import annotations
@@ -20,10 +21,13 @@ import numpy as np
 
 MAGIC = b"DS4SCOPE"
 VERSION = 6
-FAMILIES = {1: "qwen4", 2: "deepseek41"}
+# The header's family: one id per family, across engines (ds4 writes 1 and 2; llama-server 3 and 4, the GGUF's
+# architecture).
+FAMILIES = {1: "qwen4", 2: "deepseek41", 3: "qwen35", 4: "qwen35moe"}
+DONE = "done"     # END_'s finish on a normal stop (a stop token, a stop word, max_tokens), on every engine
 MAX_REMOVE = 8   # directions a removal projects out at one layer (the patch's DS4_SCOPE_MAX_REMOVE)
-OUT, LENS, RESID, JLENS, AT_IDS = 1, 2, 4, 16, 64   # STEP flags
-STOPPED = "; trace stopped: "   # END_'s finish, then why, when ds4 stopped recording partway (the reply went on)
+OUT, LENS, RESID, JLENS, AT_IDS, ATTN = 1, 2, 4, 16, 64, 128   # STEP flags
+STOPPED = "; trace stopped: "   # END_'s finish, then why, when the engine stopped recording partway (the reply went on)
 
 
 @dataclass
@@ -37,6 +41,24 @@ class Header:
     n_vocab: int
     topk: int
     lens: list[int]   # logit-lens layers
+
+
+@dataclass
+class Attention:
+    """The attention of a STEP's last ``NR`` head rows (scope ``attn``; every kept row of an MTP verify), per row:
+    each attention layer's softmax averaged over its heads, its heaviest sources (positions; -1 past the row's
+    cells) and the heads' mean entropy; and the same for the layers' mean row."""
+    layers: list[int]
+    src: np.ndarray       # [NR, na, A] int32, heaviest first
+    w: np.ndarray         # [NR, na, A] float32
+    ent: np.ndarray       # [NR, na] float32, nats: each layer's heads' mean entropy
+    src_all: np.ndarray   # [NR, C] int32: the layers' mean row
+    w_all: np.ndarray     # [NR, C] float32
+    ent_all: np.ndarray   # [NR] float32: that row's entropy, nats
+
+    @property
+    def NR(self) -> int:
+        return int(self.ent_all.shape[0])
 
 
 @dataclass
@@ -60,6 +82,7 @@ class Step:
     jlens_ids: Optional[np.ndarray] = None     # [R, nj, topk]
     jlens_logp: Optional[np.ndarray] = None
     out_at_ids: Optional[np.ndarray] = None    # [R, n]: the next-token log-probabilities at the LIDS ids
+    attn: Optional[Attention] = None           # the last NR head rows' attention (flags & 128)
 
     @property
     def T(self) -> int:
@@ -95,13 +118,14 @@ class End:
 
     @property
     def stopped(self) -> Optional[str]:
-        """Why ds4 stopped recording before the request ended (its records after that are missing), or None."""
+        """Why the engine stopped recording before the request ended (its records after that are missing), or None."""
         return self.finish.split(STOPPED, 1)[1] if STOPPED in self.finish else None
 
 
 @dataclass
 class ScopeReader:
     path: Path
+    engine: str = "the engine"   # the engine that writes it (ds4), as messages name it
     header: Optional[Header] = None
     prompt: Optional[list[int]] = None
     inserted: list[tuple[int, int]] = field(default_factory=list)   # SUFX: (position, tokens) fed, not sampled
@@ -125,7 +149,7 @@ class ScopeReader:
             return []
         at, steps = 0, []
         if self.header is None:
-            got = _header(data)
+            got = _header(data, self.engine)
             if got is None:
                 return []
             self.header, at = got
@@ -175,8 +199,8 @@ class ScopeReader:
     def _step(self, b: memoryview) -> Step:
         h = self.header
         pos0, T, flags, R = struct.unpack_from("<IIII", b)
-        if flags & ~(OUT | LENS | RESID | JLENS | AT_IDS):
-            raise ValueError(f"ds4 STEP record at {pos0} has flags {flags:#x} this metalscope does not read")
+        if flags & ~(OUT | LENS | RESID | JLENS | AT_IDS | ATTN):
+            raise ValueError(f"{self.engine} STEP record at {pos0} has flags {flags:#x} this metalscope does not read")
         at = 16
         L, k, hc, K, nl = h.n_layer, h.k, h.n_hc, h.topk, len(h.lens)
 
@@ -197,19 +221,30 @@ class ScopeReader:
         jl = (take("<i4", R, nj, K), take("<f4", R, nj, K)) if flags & JLENS else (None,) * 2
         out = (take("<i4", R, K), take("<f4", R, K), take("<f4", R)) if flags & OUT else (None,) * 3
         at_ids = take("<f4", R, len(self.logit_ids)) if flags & AT_IDS else None
+        attn = None
+        if flags & ATTN:
+            na, A, C, NR = struct.unpack_from("<IIII", b, at)
+            at += 16
+            if not 0 < NR <= R:
+                raise ValueError(f"{self.engine} STEP record at {pos0} has attention for {NR} of its {R} head rows")
+            layers = take("<u4", na).tolist()
+            rows = [(take("<i4", na, A), take("<f4", na, A), take("<f4", na), take("<i4", C), take("<f4", C),
+                     take("<f4", 1)[0]) for _ in range(NR)]
+            attn = Attention(layers, *(np.stack(x) for x in zip(*rows)))
         if at != len(b):
-            raise ValueError(f"ds4 STEP record at {pos0} is {len(b)} bytes, its flags {flags:#x} account for {at}")
-        return Step(pos0, tokens, experts, weights, stream, writes, R if flags & (OUT | LENS | RESID | JLENS) else 0,
-                    resid, *lens, *out, *jl, out_at_ids=at_ids)
+            raise ValueError(f"{self.engine} STEP record at {pos0} is {len(b)} bytes, its flags {flags:#x} account for {at}")
+        return Step(pos0, tokens, experts, weights, stream, writes, R if flags & (OUT | LENS | RESID | JLENS | ATTN) else 0,
+                    resid, *lens, *out, *jl, out_at_ids=at_ids, attn=attn)
 
 
-def _header(data: bytes):
+def _header(data: bytes, engine: str):
     if len(data) < 48 or data[:8] != MAGIC:
         return None
     version, fam, L, hc, E, k, ne, V, K, nl = struct.unpack_from("<10I", data, 8)
     if version != VERSION:
-        raise ValueError(f"ds4 scope file version {version} (this metalscope reads {VERSION}: rebuild ds4 from "
-                         f"src/metalscope/ds4/metalscope.patch)")
+        patch = f"src/metalscope/{engine}/metalscope.patch" if engine.isidentifier() else "metalscope's patch"
+        raise ValueError(f"{engine} scope file version {version} (this metalscope reads {VERSION}: rebuild {engine} from "
+                         f"{patch})")
     end = 48 + 4 * nl
     if len(data) < end:
         return None
@@ -218,21 +253,22 @@ def _header(data: bytes):
 
 
 def write_jlens(path: Path, jacobians: dict[int, np.ndarray], in_width: int, out_width: int) -> None:
-    """The J-lens file ds4 reads (ds4_scope_session.inc, scope_load_jlens): per layer (increasing) J [out_width, in_width] in f16.
-    Written to a temporary name and renamed: ds4 caches it by path, size and modification time."""
+    """The J-lens file the engine reads (ds4: ds4_scope_session.inc, scope_load_jlens; llama-server: ms-scope.cpp,
+    ms_jlens_load): per layer (increasing) J [out_width, in_width] in f16. Written to a temporary name and renamed:
+    both engines cache it by path, size and modification time."""
     tmp = path.with_suffix(path.suffix + ".part")
     with open(tmp, "wb") as f:
         f.write(b"DS4JLENS" + struct.pack("<IIII", 1, len(jacobians), in_width, out_width))
         for layer in sorted(jacobians):
             J = np.asarray(jacobians[layer], dtype="<f2")
             if J.shape != (out_width, in_width):
-                raise ValueError(f"J-lens layer {layer} is {J.shape}, ds4 needs ({out_width}, {in_width})")
+                raise ValueError(f"J-lens layer {layer} is {J.shape}, the engine needs ({out_width}, {in_width})")
             f.write(struct.pack("<I", int(layer)) + J.tobytes())
     tmp.replace(path)
 
 
 def write_steering(path: Path, vectors: dict[int, np.ndarray], width: int, remove: Optional[dict] = None) -> None:
-    """The steering file ds4 reads (ds4_scope_session.inc, scope_load_steering; version 2): per layer, the
+    """The steering file the engine reads (ds4: ds4_scope_session.inc, scope_load_steering; version 2): per layer, the
     vector to add to the whole residual row after it, already scaled; then per layer in ``remove`` its orthonormal
     rows [k, width] (SteerPlan.remove, k up to MAX_REMOVE), projected out of the row before the add."""
     remove = remove or {}
@@ -241,10 +277,10 @@ def write_steering(path: Path, vectors: dict[int, np.ndarray], width: int, remov
         for layer in sorted(vectors):
             v = np.asarray(vectors[layer], dtype="<f4").reshape(-1)
             if v.shape[0] != width:
-                raise ValueError(f"steering vector at layer {layer} has width {v.shape[0]}, ds4 needs {width}")
+                raise ValueError(f"steering vector at layer {layer} has width {v.shape[0]}, the model needs {width}")
             f.write(struct.pack("<I", int(layer)) + v.tobytes())
         for layer in sorted(remove):
             q = np.asarray(remove[layer], dtype="<f4")
             if q.ndim != 2 or q.shape[1] != width or not 0 < q.shape[0] <= MAX_REMOVE:
-                raise ValueError(f"removal at layer {layer} is {q.shape}, ds4 needs (1 to {MAX_REMOVE}, {width})")
+                raise ValueError(f"removal at layer {layer} is {q.shape}, the engine needs (1 to {MAX_REMOVE}, {width})")
             f.write(struct.pack("<II", int(layer), q.shape[0]) + q.tobytes())

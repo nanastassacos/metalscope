@@ -37,7 +37,7 @@ test("job times: the served model's measured figure from the one table, the back
 	// A measured row belongs to its backend: Qwen3.6 on ds4 is not the oMLX run.
 	assert.equal(jobMinutes("ds4", "Qwen3.6-35B-A3B").measured, undefined);
 	// Every backend has a range row (a model of its own never falls through).
-	for (const b of ["omlx", "ds4"] as const) assert.ok(JOB_MINUTES.some((r) => r.backend === b && !r.model), b);
+	for (const b of ["omlx", "ds4", "llama"] as const) assert.ok(JOB_MINUTES.some((r) => r.backend === b && !r.model), b);
 });
 
 const HEAD = (w = 12) => `   ${"concept".padEnd(w)}  ${"good in chat".padEnd(14)}  dose`;
@@ -165,6 +165,8 @@ test("overviewLines: /concept NAME in a few lines: its score and rank, what it i
 	]);
 	// The selected backend's time; who wrote its texts; a concept without a rank.
 	assert.equal(overviewLines(angry, rank, "ds4", 116, PLAIN).at(-1), "  /steer angry uses dose 0.2 · /concept calibrate angry (about 3 to 6 h)");
+	assert.equal(overviewLines(angry, rank, undefined, 116, PLAIN).at(-1), "  /steer angry uses dose 0.2 · /concept calibrate angry");   // no job times (a backend without them)
+	assert.equal(overviewLines(calConcept(null), null, undefined, 140, PLAIN).at(-1), "  /concept calibrate fluffy tests it in chat and sets the dose /steer fluffy uses");
 	assert.equal(overviewLines({ ...angry, texts: "texts: hand-written by X (2026-10-06)" }, rank, "omlx", 116, PLAIN)[2], "  texts       hand-written by X (2026-10-06)");
 	assert.equal(overviewLines(sad, null, "omlx", 116, PLAIN)[0], "sad · 16/18 good @0.4");
 	// The name bold, the rest of the head dim; labels in the normal colour, values dim, the default dose's not; commands
@@ -238,7 +240,7 @@ test("conceptListText: the learned table under a head line, its notes, the libra
 	const library = parseLibrary(LIBRARY);
 	assert.deepEqual(library.map((c) => c.name), ["angry", "joyful", "witty", "half"]);       // one without a name is dropped
 	assert.deepEqual([library[3].writer, library[3].texts], [null, "texts: each model writes its own"]);   // a definition alone
-	const withLib = conceptListText({ ...list, library }, undefined).split("\n");
+	const withLib = conceptListText({ ...list, library }, undefined, "omlx").split("\n");
 	const at = withLib.indexOf("Ready to learn: 4 in the library");
 	assert.ok(at > 3 && withLib.slice(0, at).includes(steerListLines(list.concepts)[1]), "the learned table first, as it was");
 	assert.deepEqual(withLib.slice(at + 1, at + 8), ["texts by Claude Fable 5.1 (by hand)",
@@ -251,6 +253,7 @@ test("conceptListText: the learned table under a head line, its notes, the libra
 	assert.deepEqual(withLib.slice(at + 8), ["Learn one, no description needed: /concept learn joyful",
 		"Each is learned then calibrated in chat: about 25 min to 2.5 h on oMLX.", "On now: nothing."]);
 	assert.match(conceptListText({ ...list, library }, undefined, "ds4"), /\nEach is learned then calibrated in chat: about 4 to 7\.5 h on ds4\.\n/);
+	assert.match(conceptListText({ ...list, library }, undefined), /\nEach is learned then calibrated in chat\.\n/);   // no job times (a backend without them): none said
 	assert.ok(withLib.every((l) => l.length <= 80), "every line fits 80 columns");
 });
 
@@ -264,7 +267,8 @@ test("/concept on a fresh model leads with the library, ready to learn", () => {
 
 test("notLearnedText: a library concept says how to learn it and how long; another name, what is learned here", () => {
 	const list = { model: "m", steer_enabled: true, concepts: [chatConcept()], library: parseLibrary(LIBRARY) };
-	assert.equal(notLearnedText("joyful", list), "joyful is not learned on m yet: /concept learn joyful, about 25 min to 2.5 h on oMLX");
+	assert.equal(notLearnedText("joyful", list, "omlx"), "joyful is not learned on m yet: /concept learn joyful, about 25 min to 2.5 h on oMLX");
+	assert.equal(notLearnedText("joyful", list), "joyful is not learned on m yet: /concept learn joyful");   // no job times (a backend without them)
 	assert.equal(notLearnedText("joyful", list, "ds4"), "joyful is not learned on m yet: /concept learn joyful, about 4 to 7.5 h on ds4");
 	// A model with a measured time: that figure, not the backend's range.
 	assert.equal(notLearnedText("joyful", { ...list, model: "DeepSeek-V4.1-Flash-ds4-q2" }, "ds4"),

@@ -189,7 +189,7 @@ def test_the_patch_stops_a_trace_visibly():
     """What only a model run exercises, held in the patch's text: a trace that stops partway ends with END_'s finish
     then frames.STOPPED and why (the reader marks it partial); V4.1's per-row prefill fails a scoped request at the
     sweep, where the sweep decides it; next_lp's end of the trunk's batch is the forward's to fail."""
-    from metalscope.ds4.frames import STOPPED
+    from metalscope.hosted.frames import STOPPED
     added = "\n".join(line[1:] for line in build.PATCH.read_text().splitlines() if line.startswith("+"))
     assert f'"%s{STOPPED}%s"' in added
     assert "if (g->scope && !ds41_scope_sweep_begin(g->scope, total_count, batch_hc)) return false;" in added

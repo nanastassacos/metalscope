@@ -32,18 +32,20 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-import mlx.core as mx
 import numpy as np
 
 from . import config, models
 from .edit import Recorded
 from . import retention, tally
-from .livestream import LIVE_KINDS, LiveHub, LiveStreamer, add_ref, token_texts
+from .livestream import HEAD_KINDS, LIVE_KINDS, LiveHub, LiveStreamer, add_ref, token_texts
+from .mtp import MAX_WINDOW
 from .steer import TOMBSTONES, SteerPlan, SteerSpec, build_plan, check_words, norm_table
 from .store import Trace, append_index, index_entry
-from .tracer import ModelTracer
+
+if TYPE_CHECKING:
+    from .tracer import ModelTracer
 
 log = logging.getLogger("metalscope")
 STALE_SECONDS = 1800
@@ -51,13 +53,13 @@ MIN_TIMED = 8   # a reply's decode speed needs this many tokens timed (decode_sp
 # A relayed piece of a streamed reply with reply text in it (note_chunk): OpenAI chat's content or reasoning, Anthropic's
 # text, thinking or tool input deltas, Responses' delta; not the stream's opening events (empty text, no text key).
 REPLY_TEXT = re.compile(rb'"(?:content|reasoning_content|text|thinking|partial_json|delta)":"[^"]')
-# The read-outs: the output's top k and both lenses'. The live stream sends them (livestream.LIVE_KINDS); a trace does
-# not keep them.
-READOUT_KINDS = frozenset(("logit_ids", "logit_logp", "logit_entropy", "lens_ids", "lens_logp", "jlens_ids", "jlens_logp"))
 # One trace keeps at most this many bytes of records (TraceManager._over_cap); past it the reply goes on unrecorded,
-# saved as meta.capped. Flash Next keeps 5,572 bytes a token: its whole 262k context (1.46 GB) fits, about 269k
-# tokens do; DeepSeek V4.1 on ds4 keeps 3,616 bytes a token and stops near 415k of its 1M. Small models keep far less
-# a token.
+# saved as meta.capped. The read-outs and the attention (livestream.HEAD_KINDS: what rebuilds a reply's live events,
+# livestream.replay) are kept from the first row that chose a reply token on, never for a prompt chunk's rows. Flash
+# Next at the medium step (16 J-lens layers, 17 logit-lens, attention at 12 layers) keeps 4,612 bytes a prompt token
+# and 10,108 a reply token (2,724 of read-outs, 2,772 of attention): a long prompt fits its whole 262k context (the
+# cap is near 325k prompt tokens), a reply stops near 148k of its own tokens. DeepSeek V4.1 on ds4 keeps 3,616 bytes a
+# prompt token (it stopped near 415k of its 1M). Small models keep far less a token.
 TRACE_MAX_BYTES = 1_500_000_000
 
 
@@ -83,6 +85,7 @@ class RequestTrace:
     # The records' bytes kept so far; past TRACE_MAX_BYTES (_over_cap) none are kept, only the positions fed after
     # (``dropped``) or, filed by position, the first position not kept (``cap_at``).
     kept_bytes: int = 0
+    heads: bool = False     # a read-out or attention record kept (close_step: a prompt chunk's are kept from then on)
     capped: bool = False
     dropped: int = 0
     cap_at: Optional[int] = None
@@ -144,13 +147,18 @@ class TraceManager:
         self.norm_tables: dict[str, dict] = {}
         self._norm_stamps: dict[str, Optional[int]] = {}   # norms.json's mtime when each table was read
         # The newest traced requests' token ids, for an edit at one token (edit.py): each engine puts them as it
-        # learns them (ds4/proxy.py, omlx/patches.py).
+        # learns them (hosted/proxy.py, omlx/patches.py).
         self.kept = Recorded()
 
     # -- settings ----------------------------------------------------------
     def steer_enabled(self) -> bool:
         self.mode()  # refresh settings
         return bool(self._settings.get("steer", False))
+
+    def attn_enabled(self) -> bool:
+        """The settings' ``attn``: attention captured where the engine records it (on unless false)."""
+        self.mode()
+        return self._settings.get("attn", True) is not False
 
     def lens_step(self) -> int:
         """The settings' lens_step (lens_steps): the layers the next traced request reads the lenses at. One stored as
@@ -199,6 +207,7 @@ class TraceManager:
 
     # -- model lifecycle ---------------------------------------------------
     def attach(self, model, name: str, tokenizer) -> ModelTracer:
+        from .tracer import ModelTracer
         tracer = ModelTracer(model, name, tokenizer)
         self.tracers[id(model)] = tracer
         if self.mode() != "off":
@@ -262,6 +271,8 @@ class TraceManager:
                 if t is not None:
                     if idle:
                         t.use_lens_step(self.lens_step())
+                        if hasattr(t, "use_attn"):        # an MLX tracer (a hosted engine's proxy asks per request)
+                            t.use_attn(self.attn_enabled())
                     jl, logit = t.read_layers()
                     rt.meta["lens_step"], rt.meta["lens_layers"] = config.lens_name(t.lens_step), len(jl or logit)
             try:
@@ -383,10 +394,16 @@ class TraceManager:
         if rt is not None and rt.steer_spec is not None:
             rt.steer_partial = True
 
-    def note_prompt(self, request_id: Optional[str], n: int, stop_ids=()) -> None:
+    def note_prompt(self, request_id: Optional[str], n: int, stop_ids=(), prompt=None, tracer=None) -> None:
+        """The prompt's length (its token ids, ``prompt``, where known: the live stream's prompt event)."""
         rt = self.requests.get(request_id)
         if rt is not None and not rt.prompt_len:
             rt.prompt_len = int(n)
+            if prompt is not None:
+                try:
+                    self.streamer.on_prompt(rt, prompt, tracer)
+                except Exception:
+                    log.exception("metalscope: the live feed could not send %s's prompt", str(request_id)[:8])
         if rt is not None and stop_ids:
             rt.stop_ids = frozenset(int(t) for t in stop_ids)
 
@@ -453,6 +470,7 @@ class TraceManager:
         t_graph = time.perf_counter()
         if not arrays:
             return
+        import mlx.core as mx
         mx.async_eval(*arrays)
         last, tracer.fresh = tracer.fresh, []      # the last step's records, read once this one is filed (_host)
         try:
@@ -476,10 +494,15 @@ class TraceManager:
                     rt.step_tokens.append(fed)
                     if tracer.phase == "decode":      # a token a forward, or under MTP to the window's end (pos_end)
                         self._decoded(rt, rt.pos_end if tokens is not None else rt.n_dec)
+            # A prompt chunk's read-outs and attention (HEAD_KINDS) are not kept while none of a request's is: its rows
+            # choose no reply token (the lenses' tail rows; under MTP the head's every row), and the kinds start at the
+            # first short step, which right-aligned or by-position assembly places as every later step has them.
+            long = fed > MAX_WINDOW
+            skip = lambda rt, kind: long and kind in HEAD_KINDS and not rt.heads      # noqa: E731
             size: dict = defaultdict(int)       # each request's bytes of this step's kept records (its row of each)
             for rec in records:
-                if rec.kind not in READOUT_KINDS:
-                    for rid in rec.owners or ():
+                for rid in rec.owners or ():
+                    if (rt := self.requests.get(rid)) is not None and not skip(rt, rec.kind):
                         size[rid] += rec.value.nbytes // rec.value.shape[0 if rec.layers is None else 1]
             over = {rid for rid, n in size.items()
                     if (rt := self.requests.get(rid)) is not None and self._over_cap(rt, n, step, fed)}
@@ -488,10 +511,11 @@ class TraceManager:
                 for j, rid in enumerate(rec.owners or ()):
                     rt = self.requests.get(rid)
                     if rt is not None:
-                        if rec.kind not in READOUT_KINDS and rid not in over:
+                        if rid not in over and not skip(rt, rec.kind):
                             parts = rt.parts[f"{rec.kind}/{rec.layer}"]
                             parts.append((rec.step, rec.value, j, layers))
                             tracer.fresh.append((parts, len(parts) - 1))
+                            rt.heads = rt.heads or rec.kind in HEAD_KINDS
                         rt.touched = now
                         if step_refs is not None and rec.kind in LIVE_KINDS:
                             add_ref(step_refs[rid], rec.kind, rec.layer, rec.layers, rec.value, j)
@@ -544,7 +568,7 @@ class TraceManager:
         return True
 
     def file_host_step(self, tracer, request_id: str, step: int, records: list, pos: Optional[int] = None) -> None:
-        """A forward recorded outside MLX (the ds4 backend, ds4/backend.py): file
+        """A forward recorded outside MLX (a hosted engine, hosted/backend.py): file
         it as ``close_step`` files a capture session's records. ``records``:
         [(kind, layer, value, layers)], each value a numpy array with a batch
         axis of one ([1, T, ...]), or [L, 1, T, ...] with ``layers`` the stacked
@@ -560,10 +584,10 @@ class TraceManager:
         refs = {} if self.hub.active() else None
         if refs is not None and pos is not None:
             refs["pos"] = int(pos)        # the live stream's position for the step (a request may start past 0)
-        over = self._over_cap(rt, sum(r[2].nbytes for r in records if r[0] not in READOUT_KINDS), step,
+        over = self._over_cap(rt, sum(r[2].nbytes for r in records), step,
                               next((int(r[2].shape[-1]) for r in records if r[0] == "input_ids"), 0))
         for kind, layer, value, layers in records:
-            if kind not in READOUT_KINDS and not over:
+            if not over:
                 rt.parts[f"{kind}/{layer}"].append((step, value, 0, _shared(layers)))
             if kind == "input_ids":
                 rt.step_tokens.append(int(value.shape[-1]))
@@ -644,6 +668,9 @@ class TraceManager:
             fresh, tracer.fresh = tracer.fresh, []
             self._host(fresh)
         rt.meta["decode_tps"] = self.decode_speed(rt, len(output_ids or []))
+        attn = next((ps[0][3] for key, ps in rt.parts.items() if key.startswith("attn_src/") and ps), None)
+        if attn:                                      # the layers its attention records name
+            rt.meta["attn_layers"] = [int(x) for x in attn]
         when = datetime.fromtimestamp(rt.started)
         trace_id = f"{when:%Y%m%d-%H%M%S}-{rt.request_id[:8]}"
         try:
@@ -731,6 +758,7 @@ class TraceManager:
                 step_tokens=rt.step_tokens[:8] + (["..."] if len(rt.step_tokens) > 8 else []),
                 fed_rows=sum(rt.step_tokens),          # every step's rows: the prompt's, and under MTP a window's rejected ones
                 last_token_text=decode(output_ids[-1]) if output_ids else None,
+                last_token=int(output_ids[-1]) if output_ids else None,     # never fed, so not in tokens (replay)
                 read_from=read_from,
             )
             meta["title"] = (meta.get("last_user") or meta.get("completion") or "")[:80]

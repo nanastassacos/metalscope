@@ -12,4 +12,5 @@ src/metalscope/frontends/pi/.pi-modules
 *.egg-info/
 dist/
 build/
-node_modules/
+node_modules
+!experiments/reports/

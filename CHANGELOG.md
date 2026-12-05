@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.3 (2026-12-05)
+
+### New
+
+- llama.cpp backend: everything ds4 has (traces, lenses, experts, steering), on Qwen3.5 2B, Qwen3.6 35B, Qwen3.8
+  Flash Next and Qwen4 35B A3B. Install with `uv tool install "metalscope[llama]"`, then `metalscope llama install`.
+- `metalscope top`: the dock full-screen in a terminal of its own, watching every client's replies. Needs Node 22.19.
+- Live attention on all three engines: where each token looked, on `top`'s attention screen (`v`).
+- Qwen4 35B A3B on oMLX and llama.cpp.
+- oMLX 0.8.5 support.
+
+### Changed
+
+- ds4's patch changed: run `metalscope ds4 install` again.
+- Tracing with MTP on oMLX is up to 2.7x faster.
+- The Pi extension is tested against Pi 1.6.1.
+
+### Fixed
+
+- `metalscope omlx stop` when oMLX's menu-bar app is not running.
+- `metalscope experts tally --clear` now holds across server restarts.
+
 ## 0.1.2 (2026-11-29)
 
 - ds4 moves from 5379c1c to b3f5018 (246 commits: faster V4.1 and Qwen3.8 decode and prefill, a session memory leak

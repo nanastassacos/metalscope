@@ -121,16 +121,19 @@ def _mtp_patches(model) -> None:
     from . import patches_mtp
     if not mtp_decode(model):
         return
-    for fn in ("patch_mtp_next", "patch_mtp_verify", "patch_mtp_priming", "patch_mtp_reconcile"):
+    optional = {"patch_mtp_verify": "a Qwen3.5-family model's MTP verify windows go without lens rows or residual "
+                                    "norms, and unsteered",       # Qwen3.5 family only: the rest is still traced
+                "patch_mtp_readout": "lens reads in MTP verify windows run on oMLX's verify kernels (slow)",
+                "patch_mtp_tax": "a traced request's MTP park sets the loop tax later requests' MTP must beat"}
+    for fn in ("patch_mtp_next", "patch_mtp_verify", "patch_mtp_priming", "patch_mtp_reconcile", "patch_mtp_readout",
+               "patch_mtp_tax"):
         try:
             getattr(patches_mtp, fn)()
         except Exception:
             FAILED.add(fn)              # patch_state "missing": status and doctor say which
-            if fn != "patch_mtp_verify":
+            if fn not in optional:
                 raise
-            # Qwen3.5 family only: the rest is still traced
-            log.exception("metalscope: patch_mtp_verify not applied: a Qwen3.5-family model's MTP "
-                          "verify windows go without lens rows or residual norms, and unsteered")
+            log.exception("metalscope: %s not applied: %s", fn, optional[fn])
 
 
 def _patch_engine(name: str, cls, model_of) -> None:
@@ -371,7 +374,9 @@ def _prefill(sched, requests_of, run):
             elif any(map(MANAGER.is_traced, rids)):
                 tracer = MANAGER.tracer_for(sched.model)
                 if tracer is not None:
-                    MANAGER.note_prompt(rids[0], len(requests[0].prompt_token_ids or ()), stop_ids(sched, requests[0]))
+                    ids = requests[0].prompt_token_ids or ()
+                    MANAGER.note_prompt(rids[0], len(ids), stop_ids(sched, requests[0]),
+                                        prompt=ids if getattr(tracer, "records_attn", bool)() else None, tracer=tracer)
                     MANAGER.rows_for(tracer, rids, "prefill")
         except Exception as exc:
             _unselected(exc)

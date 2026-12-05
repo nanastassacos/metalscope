@@ -1,13 +1,13 @@
 /**
  * metalscope for Pi: watch a local model's internals while it answers.
  *
- * - Registers the two backends as providers, "metalscope-omlx" and "metalscope-ds4", with every model of each
- *   whether its server runs or not (backends.ts: `metalscope status --json`). Picking one makes it the model served:
- *   the other backend's model is freed and this one's backend started (`metalscope ds4 NAME`, `metalscope omlx NAME`),
- *   begun on /model's pick and awaited before the request goes. With METALSCOPE_URL set, that one server instead
+ * - Registers the backends as providers, "metalscope-omlx", "metalscope-ds4" and "metalscope-llama", with every model
+ *   of each whether its server runs or not (backends.ts: `metalscope status --json`). Picking one makes it the model
+ *   served: the other backends' models are freed and this one's backend started (`metalscope <engine> NAME`), begun
+ *   on /model's pick and awaited before the request goes. With METALSCOPE_URL set, that one server instead
  *   (provider.ts registerUrl: a server pointed at by hand, or the mock).
  * - Tags Pi's requests so the server traces them, and follows the live token stream of the selected model's server
- *   (picking a model of the other server with /model moves the stream, the dock and the commands there).
+ *   (picking a model of another server with /model moves the stream, the dock and the commands there).
  * - One place to look: the dock beside the chat (live; on or off).
  * - Four commands: /scope looks (and lists the jobs), /concept keeps the concept library, /steer changes what the model
  *   does, /jlens is the lens. Their forms are in help.ts (COMMANDS), which /scope help
@@ -16,15 +16,15 @@
  * This file is Pi's entry point; it wires the modules into Pi. Each file's header says what it holds; the pure logic
  * is tested under test/.
  *
- * Install: `metalscope pi install` (`pi install`s this folder as a Pi package); a backend: `metalscope omlx install` or `metalscope ds4 install`.
+ * Install: `metalscope pi install` (`pi install`s this folder as a Pi package); a backend: `metalscope omlx install`, `metalscope ds4 install` or `metalscope llama install`.
  */
 
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { DS4, confirmSwitch, holdRequest, readCatalogue, registerCatalogue, runSwitch, servedCache, switchArgs, updateServers } from "./backends.ts";
+import { confirmSwitch, holdRequest, readCatalogue, registerCatalogue, runSwitch, servedCache, switchArgs, updateServers } from "./backends.ts";
 import { registerCommands } from "./commands.ts";
 import { registerEntries } from "./entries.ts";
-import { type Ext, type Server, defaultServer, keptFirst, modelShort, nextBase, omlxServer, refreshFlags, registerHeaders, registerUrl, staleNotices, traceApi } from "./provider.ts";
+import { type Ext, type Server, defaultServer, engineLabel, engineOf, keptFirst, modelShort, nextBase, omlxServer, refreshFlags, registerHeaders, registerUrl, staleNotices, traceApi } from "./provider.ts";
 import { registerJobs } from "./job-runner.ts";
 import { registerReplay } from "./replay.ts";
 import { type Live, makeFollower, switchServer } from "./state.ts";
@@ -82,10 +82,10 @@ export default async function metalscope(pi: ExtensionAPI) {
 	// The selected model made the one served: started when /model picks it (not when a session restores it, or a
 	// cycle passes it), awaited before each request. One switch at a time, in order (a later pick waits for the
 	// earlier one, whose command it then undoes). Its progress in the status line; a failure noted, and the request
-	// stopped (holdRequest). While a job runs it is refused with the way out; while a reply runs on either server, it
+	// stopped (holdRequest). While a job runs it is refused with the way out; while a reply runs on any server, it
 	// asks first (confirmSwitch); a no leaves everything as it is and stops the request, and the next one asks again.
 	let switching: { key: string; done: Promise<void> } | undefined;
-	const served = servedCache();   // ds4's record read every request; a listing's yes kept until /model or a failed request
+	const served = servedCache();   // the hosted engines' records read every request; a listing's yes kept until /model or a failed request
 	const say = (ctx: any, text?: string) => {
 		try {
 			if (!ctx?.hasUI) return;
@@ -99,11 +99,11 @@ export default async function metalscope(pi: ExtensionAPI) {
 		if (!args) return undefined;
 		const key = `${provider}/${id}`;
 		if (switching?.key === key) return switching.done;
-		const where = provider === DS4 ? "ds4" : "oMLX";
+		const where = engineLabel(engineOf({ model }));
 		const done = (switching?.done.catch(() => {}) ?? Promise.resolve()).then(async () => {
 			if (await served.is(provider, id, omlx)) return;
 			// A job or a reply in progress (another window's, the command line's) is cut short only on a yes.
-			await confirmSwitch(ctx, id, where, servers.values());
+			await confirmSwitch(ctx, provider, id, servers.values());
 			say(ctx, `starting ${id} on ${where}…`);
 			try {
 				await runSwitch(args, (line) => say(ctx, `${id} on ${where}: ${line.trim()}`));

@@ -13,8 +13,8 @@ import re
 import pytest
 
 from metalscope import engines
-from metalscope.ds4 import backend, build, frames
-from metalscope.engines import ds4 as ds4_engine
+from metalscope.ds4 import build, host as ds4_host
+from metalscope.hosted import frames
 
 
 def added_lines() -> str:
@@ -47,8 +47,8 @@ def tag_branches() -> dict[str, list[ast.stmt]]:
 
 @pytest.mark.parametrize("define, python", [
     pytest.param("DS4_SCOPE_VERSION", lambda: frames.VERSION, id="VERSION"),
-    pytest.param("DS4_SCOPE_MAX_LENS", lambda: backend.MAX_LENS, id="MAX_LENS"),
-    pytest.param("DS4_SCOPE_MAX_IDS", lambda: ds4_engine.MAX_IDS, id="MAX_IDS"),
+    pytest.param("DS4_SCOPE_MAX_LENS", lambda: ds4_host.MAX_LENS, id="MAX_LENS"),
+    pytest.param("DS4_SCOPE_MAX_IDS", lambda: ds4_host.MAX_IDS, id="MAX_IDS"),
     pytest.param("DS4_SCOPE_NX_TOP", lambda: engines.NEXT_TOP, id="NEXT_TOP"),
     pytest.param("DS4_SCOPE_MAX_REMOVE", lambda: frames.MAX_REMOVE, id="MAX_REMOVE"),
 ])
@@ -62,8 +62,12 @@ FAMILY_NAMES = {"QWEN4": "qwen4", "DS41": "deepseek41"}   # the patch's DS4_SCOP
 
 
 def test_patch_families_are_the_readers():
+    """ds4's families as the reader numbers them (frames.FAMILIES holds every engine's: llama-server's in
+    test_hosted.py), and the ones ds4/host.py maps a GGUF architecture to."""
     c = defines(r"DS4_SCOPE_FAMILY_\w+")
-    assert {v: FAMILY_NAMES.get(n.removeprefix("DS4_SCOPE_FAMILY_"), n) for n, v in c.items()} == frames.FAMILIES
+    ds4 = {i: n for i, n in frames.FAMILIES.items() if n in set(ds4_host.FAMILIES.values())}
+    assert {v: FAMILY_NAMES.get(n.removeprefix("DS4_SCOPE_FAMILY_"), n) for n, v in c.items()} == ds4
+    assert set(ds4.values()) == set(ds4_host.FAMILIES.values())
 
 
 def test_patch_writes_the_tags_the_reader_reads():
@@ -118,15 +122,17 @@ def test_patch_writes_each_record_in_the_readers_order(tag):
                                      "DS4_N_HC": "hc", "DS4_N_EMBD": "E", "DS4_N_EXPERT_USED": "k", "DS4_N_EXPERT": "ne",
                                      "DS4_N_VOCAB": "V", "sc->topk": "K", "sc->n_lens": "nl"}, id="header"),
     pytest.param("hdr", "_step", {"keep": "T"}, id="STEP"),
+    pytest.param("ah", "_step", {"rec->na": "na", "rec->A": "A", "rec->C": "C"}, id="attention"),
 ])
 def test_patch_header_fields_are_in_the_readers_order(array, reader, names):
-    """The file header and a STEP's head: the patch's ``const uint32_t head[] = {...}``, each entry by the name the
-    reader unpacks it to (``names``; the same name where absent)."""
+    """The file header, a STEP's head and its attention's: the patch's ``const uint32_t head[] = {...}``, each entry
+    by the name the reader unpacks it to (``names``; the same name where absent)."""
     m = re.search(rf"\bconst uint32_t {array}\[\]\s*=\s*\{{([^}}]*)\}}", added_lines())
     assert m, f"no const uint32_t {array}[] among {build.PATCH.name}'s added lines"
     c = [names.get(x.strip(), x.strip()) for x in m[1].split(",")]
     unpack = next(n for n in ast.walk(function(reader)) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Tuple)
-                  and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) == "struct.unpack_from")
+                  and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) == "struct.unpack_from"
+                  and n.targets[0].elts[0].id == c[0])      # the unpack of that head: by its first field
     assert c == [t.id for t in unpack.targets[0].elts]
 
 
@@ -139,9 +145,11 @@ def test_patch_step_flags_and_their_order_are_the_readers():
     bit = {v: int(b) for v, b in re.findall(r"\((\w+)\s*\?\s*(\d+)u\s*:\s*0u\)", m[1])}
     writer = re.search(r'\bscope_record\s*\([^;"]*"STEP".*?^}', c, re.S | re.M)[0]
     written = [bit[v] for v in re.findall(r"^\s*if \((\w+)\) \{", writer, re.M) if v in bit]
-    read = [getattr(frames, n.value.test.right.id) for n in function("_step").body if isinstance(n, ast.Assign)
-            and isinstance(n.value, ast.IfExp) and isinstance(n.value.test, ast.BinOp)
-            and ast.unparse(n.value.test.left) == "flags"]
+    # the reader's parts: ``x = take(..) if flags & OUT else ..``, or an ``if flags & ATTN:`` block
+    tests = [n.value.test if isinstance(n, ast.Assign) and isinstance(n.value, ast.IfExp) else
+             n.test if isinstance(n, ast.If) else None for n in function("_step").body]
+    read = [getattr(frames, t.right.id) for t in tests if isinstance(t, ast.BinOp) and ast.unparse(t.left) == "flags"
+            and isinstance(t.right, ast.Name)]
     assert sorted(written) == sorted(bit.values()), "a flag the STEP writer has no block for"
     assert written == read
 

@@ -10,7 +10,6 @@ from typing import Optional
 from ..omlx import admin as omlx_admin
 from . import calibrate as K
 from .job import CalibrateJob, LearnJob
-from .lens_job import LensLearnJob
 from .plan import learn_plan
 from .state import job_dir
 
@@ -68,7 +67,13 @@ def _main(args, make_job, report, copy: bool = True, words=None) -> None:
 
 def main_lens_learn(args) -> None:
     """``jlens learn NAME [PATH] --until HH:MM | --windows N [--fresh] [--job ID]``: a lens fit as a job
-    (``LensLearnJob``)."""
+    (``LensLearnJob``). A lens fit runs on MLX: without it, one line saying so."""
+    try:
+        from .lens_job import LensLearnJob
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] != "mlx":
+            raise
+        raise SystemExit("error: a J-lens fit runs on MLX, which is not installed here")
     _main(args, lambda path: LensLearnJob(path, args.name, source=args.source, until=args.until, windows=args.windows,
                                           fresh=args.fresh, loader=args.loader, need_gb=args.need_gb, job=args.job,
                                           origin=args.origin),

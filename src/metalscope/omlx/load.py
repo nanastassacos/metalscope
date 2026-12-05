@@ -12,11 +12,14 @@ import asyncio
 _LOOP = None  # keep the engine's loop alive for the life of the process
 
 
-def load_omlx_model(path: str):
+def load_omlx_model(path: str, trust_remote_code: bool = False):
+    """``trust_remote_code``: run the checkpoint's own Python (its tokenizer, its chat rendering); a GPU job passes
+    oMLX's setting for this path (learn/window.py ``OmlxWindow.take``)."""
     global _LOOP
     from omlx.engine.vlm import VLMBatchedEngine
 
-    engine = VLMBatchedEngine(path)  # no model_settings: MTP off, default PLE mode
+    # oMLX's per-model settings are the server's: the copy runs with its defaults (MTP off, default PLE mode).
+    engine = VLMBatchedEngine(path, trust_remote_code=trust_remote_code)
     _LOOP = asyncio.new_event_loop()
     _LOOP.run_until_complete(engine.start())
     # The adapter is what oMLX's scheduler calls: it builds the per-layer

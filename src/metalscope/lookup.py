@@ -119,7 +119,7 @@ class Run:
             self.tell()
 
     def fed(self, rows: int, chunk: int) -> None:
-        """ds4's progress (engines/ds4.py ``fed``): ``rows`` read, ``chunk`` of them in its last forward (a prefill
+        """ds4's progress (hosted/engine.py ``fed``): ``rows`` read, ``chunk`` of them in its last forward (a prefill
         chunk; on V4.1 a row read alone), as shares of the pass's expected time (``plan``, share); told at most as
         often as TELL_EVERY lets. A chunk's time since the last forward goes to ``swept``; past ``limit``, stopped."""
         kind, model, n, start = self.plan

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from .. import client, config, models
+from ..hosted import hosts
 from ..vectors import check_name, find_vector
 from . import writer as W
 from .state import list_jobs
@@ -93,8 +94,8 @@ def learn_plan(name: str, model_name: str, description: Optional[str] = None, co
     definition. ``texts``: who wrote existing ones (``concepts.corpus.texts_line``). ``read``: the existing or
     supplied texts as read (``writer.write``'s shape), None when they are to be written. ``description`` and
     ``writer``: what the job uses. ``description`` None: not known yet (Pi's confirm), so not asked for; the stored
-    definition, if any, is in the plan's. ``engine``: mlx, ds4, or auto (``pick_engine``, asking the ds4 proxy at
-    ``url``, after every other check); None: not known.
+    definition, if any, is in the plan's. ``engine``: mlx, a hosted engine's name (ds4, llama), or auto
+    (``pick_engine``, asking at ``url``, after every other check); None: not known.
 
     ``taken``: why it cannot run, else None; checked cheapest first (a taken name before a missing
     description). ``notes``: warnings that do not stop it."""
@@ -134,9 +135,9 @@ def learn_plan(name: str, model_name: str, description: Optional[str] = None, co
             raise ValueError(why)
         if engine == "auto":
             engine = pick_engine(model_name, url)
-        if read is None and engine == "ds4" and writer and writer != model_name:
-            raise ValueError(f"on ds4 the corpus writer is the served model ({model_name}), not {writer}: "
-                             "ds4 serves one model")
+        if read is None and engine in hosts() and writer and writer != model_name:
+            raise ValueError(f"on {engine} the corpus writer is the served model ({model_name}), not {writer}: "
+                             f"{engine} serves one model")
     except ValueError as exc:
         return dict(plan, taken=str(exc))
     learned = (read or {}).get("concept", {}).get("learned") or {}
@@ -150,10 +151,16 @@ def learn_plan(name: str, model_name: str, description: Optional[str] = None, co
 
 
 def pick_engine(model_name: str, url: Optional[str] = None) -> str:
-    """``concept learn --engine auto``: ds4 when the ds4 proxy (at ``url``, default ``client.DS4_URL``) serves
-    ``model_name``, else mlx (a copy on oMLX)."""
-    try:
-        info = client.Client(url or client.DS4_URL).get("/scope/api/ds4", timeout=3)
-    except client.ServerError:
-        return "mlx"
-    return "ds4" if isinstance(info, dict) and info.get("name") == model_name else "mlx"
+    """``concept learn --engine auto``: the hosted engine that can measure the model where it is served
+    (``measure_served``: ds4, llama) when its proxy (at ``url``, default its own) serves ``model_name``, else mlx (a
+    copy on oMLX)."""
+    for h in hosts().values():
+        if "measure_served" not in h.caps:
+            continue
+        try:
+            info = client.Client(url or h.url()).get(h.info_route, timeout=3)
+        except client.ServerError:
+            continue
+        if isinstance(info, dict) and info.get("name") == model_name:
+            return h.name
+    return "mlx"

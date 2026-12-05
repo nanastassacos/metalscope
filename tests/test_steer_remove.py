@@ -202,10 +202,11 @@ def test_a_removal_on_a_real_model_and_its_trace_meta(home):
 def test_a_removal_is_planned_on_ds4_as_on_omlx(home):
     """ds4 has no hooks here: register builds the same plan, and the proxy sends its rows in the steering file
     (tests/test_ds4.py)."""
-    from metalscope.ds4.backend import Ds4Tracer
+    from metalscope.ds4.host import HOST
+    from metalscope.hosted.backend import HostedTracer
     vectors.save_vector("tiny-ds4", rand_vec("soccer", [0, 1]))
     mgr = TraceManager()
-    t = Ds4Tracer("tiny-ds4", Tok(), "qwen4", 2, 1, D, 2, 4)
+    t = HostedTracer(HOST, "tiny-ds4", Tok(), "qwen4", 2, 1, D, 2, 4)
     mgr.tracers[id(t)] = t
     mgr.register("d1", None, {}, steer=steer.parse_header("remove~soccer/0-1"))
     rt = mgr.requests["d1"]

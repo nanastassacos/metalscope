@@ -12,7 +12,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from metalscope.capture import CaptureConfig, CaptureSession
+from metalscope.capture import CaptureSession
+from metalscope.config import CaptureConfig
 from metalscope.hooks import add_hook
 from metalscope import routing
 from metalscope.adapters import install

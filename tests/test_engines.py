@@ -14,7 +14,8 @@ from metalscope import concepts as C, vectors
 from metalscope import models, steer
 from metalscope.engines import NEXT_TOP, SINK, Engine, Shape, Tokenizer, hc_of, samples
 from metalscope.engines.mlx import MlxEngine
-from tests.helpers import tiny_llama, tiny_moe, write_norms
+from tests.helpers import tiny_llama, tiny_moe
+from tests.hosted_helpers import write_norms
 from tests.test_concepts import Tok, write_concept
 from tests.helpers import TOKENS, manual_logits, manual_residuals
 
@@ -178,6 +179,36 @@ def test_an_engine_with_a_block_and_its_own_steer_layers_learns_over_them(home):
     prof = gpu.run(Spy(), "toy", strengths=(0.5,))
     assert vectors.load_vector("fake", "toy").meta["block"] == 2
     assert prof["learn"]["sweep_layers"] == [2] and set(pushed) == {(), (2, 3)}
+
+
+def test_an_engine_that_reads_no_last_layer_and_steers_from_1_learns_where_it_can(home):
+    """concept learn on llama.cpp (HostedEngine: last_layer_read False, steer_from 1): presence at every layer but the
+    last, the vector without it, the selection sweep every 4th layer from 4 and below the last, no push at layer 0."""
+    from metalscope.learn import gpu
+    pushed, read = [], []
+
+    class Llama(FakeEngine):
+        steer_from, last_layer_read = 1, False
+
+        def residuals(self, prompts_ids, layers, sink=SINK, adds=None):
+            read.extend(layers)
+            assert self.shape.n_layers - 1 not in layers, "the last layer is not read here"
+            return super().residuals(prompts_ids, layers, sink, adds)
+
+        def logprobs(self, ids, token_ids, adds=None):
+            pushed.extend(adds or ())
+            return super().logprobs(ids, token_ids, adds)
+    eng = Llama(gain=(0.2, 0.5, 2.0, 1.0, 1.0, 0.5, 2.0, 1.0, 0.5, 0.2))
+    assert eng.residual_layers() == list(range(9)) and FakeEngine(gain=(1.0,) * 10).residual_layers() == list(range(10))
+    write_norms("fake", range(9), value=1.0)
+    write_concept("fake", n=6)
+    prof = gpu.run(eng, "toy", strengths=(0.5,))
+    assert sorted(set(read)) == list(range(9)) and sorted(map(int, prof["stats"])) == list(range(9))
+    assert vectors.load_vector("fake", "toy").layers == list(range(9))
+    assert prof["learn"]["sweep_layers"] == [4, 8] and set(pushed) <= {4, 8}
+    for layers in ([0, 4], [9]):                     # below steer_from; the last, which the vector does not have
+        with pytest.raises(SystemExit, match=f"--sweep-layers {layers[0]}: fake steers after layers 1 to 8"):
+            gpu.run(eng, "toy", sweep_layers=layers, strengths=(0.5,))
 
 
 def test_samples_take_the_last_position_or_the_mean_from_the_sink():
@@ -447,17 +478,18 @@ def test_four_d_streams_are_measured_and_steered_flat():
 
 
 DS4_CHILD = '''
-"""concept learn's GPU child on ds4 as a real process: the real Ds4Engine in front of a stand-in ds4-server whose
+"""concept learn's GPU child on ds4 as a real process: the real HostedEngine in front of a stand-in ds4-server whose
 measurement request writes its capture file, says so, then takes two minutes."""
 import json, sys, time
 from pathlib import Path
 import httpx
-from metalscope.engines import ds4 as E
+from metalscope.ds4 import host as H
+from metalscope.hosted import engine as E, vocab
 from metalscope.learn import gpu
 
 ready, argv = Path(sys.argv[1]), sys.argv[2:]
-E.model_shape = lambda g: dict(family="qwen4", n_layer=4, n_hc=1, n_embd=16, k=2, n_expert=16)
-E.tokenizer_for = lambda g: type("V", (), {"decode": lambda self, ids: "", "__len__": lambda self: 100})()
+H.model_shape = lambda g: dict(family="qwen4", n_layer=4, n_hc=1, n_embd=16, k=2, n_expert=16)
+vocab.tokenizer_for = lambda g, cache: type("V", (), {"decode": lambda self, ids: "", "__len__": lambda self: 100})()
 E.read_gguf_meta = lambda g: {"tokenizer.ggml.eos_token_id": 0}
 
 
@@ -471,7 +503,7 @@ def ds4_server(request):
     return httpx.Response(500)
 
 
-E.Ds4Engine.open = classmethod(lambda cls, served, url=None: cls(served, Path("/m.gguf"), "http://ds4",
+E.HostedEngine.open = classmethod(lambda cls, host, served, url=None: cls(host, served, Path("/m.gguf"), "http://ds4",
                                                                  transport=httpx.MockTransport(ds4_server)))
 gpu.main(argv)
 '''
@@ -550,20 +582,20 @@ def test_the_learn_child_on_ds4_measures_the_served_model(home, monkeypatch, cap
     an engine that cannot open is one line."""
     import signal
     from metalscope import engines
-    from metalscope.engines import ds4 as ds4_engine
+    from metalscope.hosted import engine as ds4_engine
     from metalscope.learn import gpu, job as J, state
     write_norms("fake", range(4), value=1.0)
     write_concept("fake", n=6)
     opened, handlers = [], []
     engine = FakeEngine()
-    monkeypatch.setattr(ds4_engine.Ds4Engine, "open", classmethod(lambda cls, served, url=None: opened.append((served, url)) or engine))
+    monkeypatch.setattr(ds4_engine.HostedEngine, "open", classmethod(lambda cls, host, served, url=None: opened.append((served, url)) or engine))
     monkeypatch.setattr(gpu.signal, "signal", lambda sig, fn: handlers.append(sig))      # not this test process's SIGTERM
     gpu.main(["fake", "toy", "--engine", "ds4", "--url", "http://proxy", "--sweep-layers", "0,2", "--strengths", "0.5,1"])
     assert opened == [("fake", "http://proxy")] and handlers == [signal.SIGTERM]
     evs = [json.loads(l[2:]) for l in capsys.readouterr().out.splitlines() if l.startswith("@@")]
     stages = [e["stage"] for e in evs if "stage" in e]
     assert stages[0] == "connecting" and stages[-1] == "done" and "loading the model" not in stages
-    assert set(stages) - {"done"} <= set(J.LearnJob.DS4_WEIGHTS)
+    assert set(stages) - {"done"} <= set(J.LearnJob.SERVED_WEIGHTS)
     prof = json.loads(models.profile_path("fake", "toy").read_text())
     assert prof["learn"]["sweep_layers"] == [0, 2] and prof["inputs"]["strengths"] == [0.5, 1.0]
     assert evs[-1]["profile"] == str(models.profile_path("fake", "toy"))
@@ -625,9 +657,9 @@ def test_the_learn_child_on_ds4_measures_the_served_model(home, monkeypatch, cap
     assert "status" not in json.loads((models.concept_dir("fake", "sure") / "concept.json").read_text())
     assert state.outcome_text(dict(outcome="done", result=res)) == "can't be steered"
 
-    def refuse(cls, served, url=None):
+    def refuse(cls, host, served, url=None):
         raise engines.EngineUnavailable("the ds4 proxy at http://proxy serves other, not fake")
-    monkeypatch.setattr(ds4_engine.Ds4Engine, "open", classmethod(refuse))
+    monkeypatch.setattr(ds4_engine.HostedEngine, "open", classmethod(refuse))
     with pytest.raises(SystemExit, match="^the ds4 proxy at http://proxy serves other, not fake$"):
         gpu.main(["fake", "toy2", "--engine", "ds4"])
     with pytest.raises(SystemExit):

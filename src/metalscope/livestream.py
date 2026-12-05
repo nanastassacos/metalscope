@@ -5,9 +5,12 @@ Events (JSON, one per SSE message):
     start    {rid, client, model, level, conversation, turn[, edit]}
              edit (the ds4 proxy's answer from one token): {of, at, steer}, the reply is reply ``of``'s tokens
              before ``at``, then its own: its token 0 is the joined reply's token ``at``
+    prompt   {rid, client, n, tokens}                  for subscribers that ask ``attn``, once the prompt is known
+                                                       (before its first token): each prompt token's [text, kind]
+                                                       (prompt_kinds)
     prefill  {rid, client, read}                       one per prefill chunk: the prompt tokens read so far
     token    {rid, client, i, id, text, p, entropy, alts, n_layers[, lens, lens10, experts, expert_w, expert_k, writes,
-             write_k, reads, read_k]}
+             write_k, reads, read_k, attn]}
     end      {rid, client, trace_id, n_tokens, text}   authoritative final text
     capped   {rid, client, tokens}                     once saved, after its end: the trace reached its cap and keeps
                                                        the reply's first ``tokens`` (live.TraceManager._save)
@@ -34,6 +37,11 @@ A token's fields:
 - ``reads`` (beside ``writes``, Inkling 2): where each visit's inputs read from, each source's share
   (``resid_read_share``): the finished blocks in order (the first the embedding's; 0 while not finished), the running
   sum last, flattened [L * k] the same way; ``read_k`` is k (5 on the Mini).
+- ``attn`` (for subscribers that ask, where the engine records attention: llama-server, ds4, oMLX): the attention of
+  the row that chose the token (as ``lens``), {layers, L: per layer its heaviest [[source, weight]] (head mean), Lreads:
+  per layer exp(its heads' mean entropy), top: the layers' mean row's heaviest 40, reads: exp(the layers' mean
+  entropy), spread: exp(the mean row's entropy)}; a source is a position in the conversation (the prompt's 0 .. n - 1,
+  then the reply's).
 
 Under MTP decode the path (steps keyed by position, drafts that may be rejected) is mtp.py's (``MtpLive``); this
 module is the one-token-per-step path and what both share.
@@ -57,14 +65,21 @@ from .mtp import MtpLive
 
 LIVE_KINDS = frozenset(("input_ids", "logit_ids", "logit_logp", "logit_entropy", "lens_ids", "lens_logp",
                         "jlens_ids", "jlens_logp", "router_ids", "router_probs", "resid_write_norm",
-                        "resid_read_share", "hc_stream_norm", "resid_norm"))
+                        "resid_read_share", "hc_stream_norm", "resid_norm", "attn_src", "attn_w", "attn_ent",
+                        "attn_all_src", "attn_all_w", "attn_all_ent"))
+ATTN_KINDS = frozenset(("attn_src", "attn_w", "attn_ent", "attn_all_src", "attn_all_w", "attn_all_ent"))
+# What the rows that choose a token read: the output's top k, both lenses' (the read-outs) and the attention. A trace
+# keeps none of a prompt chunk's (live.TraceManager.close_step; a hosted engine's: hosted/backend.Run._records).
+HEAD_KINDS = frozenset(("logit_ids", "logit_logp", "logit_entropy", "lens_ids", "lens_logp", "jlens_ids",
+                        "jlens_logp")) | ATTN_KINDS
 PER_LAYER = frozenset(("lens_ids", "lens_logp", "jlens_ids", "jlens_logp"))
 ROUTING_FIELDS = ("experts", "expert_w", "expert_k")
 LENS_FIELDS = ("lens10", "lens10_logit")   # sent only to subscribers that asked (``lens``)
 WRITES_FIELDS = ("writes", "write_k", "shares", "reads", "read_k")   # sent only to subscribers that asked (``writes``)
+ATTN_FIELDS = ("attn",)     # sent only to subscribers that asked (``attn``), as is the prompt event
 LENS_P_SCALE = 20           # lens10 p as round(-log p * LENS_P_SCALE), the saved expert map payload's byte
 STACKED_KINDS = frozenset(("router_ids", "router_probs", "resid_write_norm", "resid_read_share", "hc_stream_norm",
-                           "resid_norm"))
+                           "resid_norm", "attn_src", "attn_w", "attn_ent"))
 N_ALTS = 10  # runners-up per token in the live stream: the whole output top 10 the trace reads (both engines read 10),
              # less the token written when it is among them; ~0.1 KB a token over five (Pi's TOKENS)
 QUEUE_MAX = 4096
@@ -107,6 +122,8 @@ class _Sub(NamedTuple):
     experts: bool
     lens: bool
     writes: bool
+    attn: bool
+    serial: int = 0       # its order of joining (a prompt goes once to each attn subscriber: LiveStreamer._send_prompt)
 
 
 class LiveHub:
@@ -118,15 +135,19 @@ class LiveHub:
         self.experts = False   # some subscriber asked for routing (``experts``: ~3 KB per token)
         self.lens = False      # some subscriber asked for each read layer's top 10 (``lens``: ~2 KB per token)
         self.writes = False    # some subscriber asked for the writes (``writes``: ~1.3 KB a token, Inkling 2 ~2)
+        self.attn = False      # some subscriber asked for the attention and the prompt (``attn``)
+        self.attn_serial = 0   # the newest such subscriber's serial
+        self._serial = 0
 
     def active(self) -> bool:
         return bool(self._subs)
 
     def subscribe(self, loop: asyncio.AbstractEventLoop, client: Optional[str], experts: bool = False,
-                  lens: bool = False, writes: bool = False) -> asyncio.Queue:
+                  lens: bool = False, writes: bool = False, attn: bool = False) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX)
         with self._lock:
-            self._subs.append(_Sub(loop, q, client, experts, lens, writes))
+            self._serial += 1
+            self._subs.append(_Sub(loop, q, client, experts, lens, writes, attn, self._serial))
             self._wants()
         return q
 
@@ -139,15 +160,19 @@ class LiveHub:
         self.experts = any(s.experts for s in self._subs)
         self.lens = any(s.lens for s in self._subs)
         self.writes = any(s.writes for s in self._subs)
+        self.attn = any(s.attn for s in self._subs)
+        self.attn_serial = max((s.serial for s in self._subs if s.attn), default=0)
 
-    def publish(self, event: dict) -> None:
+    def publish(self, event: dict, after: int = 0, upto: Optional[int] = None) -> None:
+        """``event`` to each subscriber that follows its client (and joined after serial ``after``, up to ``upto``)."""
         with self._lock:
             subs = list(self._subs)
         views: dict = {}   # one copy per combination of opt-in fields left out
-        for loop, q, client, experts, lens, writes in subs:
-            if client is None or client == event.get("client"):
+        for loop, q, client, experts, lens, writes, attn, serial in subs:
+            if (after < serial and (upto is None or serial <= upto)
+                    and (client is None or client == event.get("client")) and (attn or event.get("type") != "prompt")):
                 drop = ((() if experts else ROUTING_FIELDS) + (() if lens else LENS_FIELDS)
-                        + (() if writes else WRITES_FIELDS))
+                        + (() if writes else WRITES_FIELDS) + (() if attn else ATTN_FIELDS))
                 if drop not in views:
                     views[drop] = ({k: v for k, v in event.items() if k not in drop}
                                    if any(k in event for k in drop) else event)
@@ -170,6 +195,9 @@ class LiveState:
     announced: list = field(default_factory=list)
     mtp: Optional[MtpLive] = None  # MTP decode only: created on its first position-keyed step
     prefilled: int = 0                 # prompt tokens read so far (prefill events' ``read``: a repeated event adds nothing)
+    prompt: Optional[tuple] = None     # (ids, texts or None) for the prompt event (on_prompt)
+    prompt_tokens: Optional[list] = None   # its tokens, [text, kind] each, once built (_send_prompt)
+    prompt_to: int = 0                 # the attn subscribers that have it: those up to this serial
 
 
 def _row(ref) -> np.ndarray:
@@ -229,12 +257,41 @@ class LiveStreamer:
                           conversation=rt.meta.get("conversation"), turn=rt.meta.get("turn"),
                           **({"edit": rt.meta["edit"]} if rt.meta.get("edit") else {}))
 
+    def on_prompt(self, rt, ids: list[int], tracer, texts: Optional[list[str]] = None) -> None:
+        """The prompt of a request whose attention is captured, once known (TraceManager.note_prompt): kept, and sent
+        as each token's text and kind to ``attn`` subscribers (its positions are the attention's sources), now and to
+        those that join while it runs (before its next step). ``texts``: the tokens' texts where already known."""
+        if rt.live is not None:
+            rt.live.prompt, rt.live.prompt_tokens = ([int(i) for i in ids], texts), None
+            self._send_prompt(rt, tracer)
+
+    def _send_prompt(self, rt, tracer) -> None:
+        """The prompt event to the ``attn`` subscribers that joined since it was last sent (serials up to the newest
+        now: one joining meanwhile gets it on the next step, once). Its tokens are built once (a long prompt's texts
+        and kinds take a while, on the scheduler's thread) and kept for those that join later."""
+        live, hub = rt.live, self.hub
+        if live.prompt is None or not hub.attn or hub.attn_serial <= live.prompt_to:
+            return
+        tok, to = getattr(tracer, "tokenizer", None), hub.attn_serial
+        ids, texts = live.prompt
+        if live.prompt_tokens is None:
+            if texts is None and tok is None:
+                return
+            texts = texts if texts is not None else token_texts(tok.decode, ids)
+            kinds = prompt_kinds(texts, ids, set(getattr(tok, "all_special_ids", []) or []))
+            live.prompt_tokens = [[t, k] for t, k in zip(texts, kinds)]
+        self.hub.publish(dict(type="prompt", rid=rt.request_id, client=rt.meta.get("client"), n=len(ids),
+                              tokens=live.prompt_tokens), after=live.prompt_to, upto=to)
+        live.prompt_to = to
+
     def on_step(self, rt, refs: dict, tracer) -> None:
         live = rt.live
         if live is None:
             return
         previous, live.pending = live.pending, refs
         if previous is not None:
+            if live.prompt is not None:
+                self._send_prompt(rt, tracer)
             self._process(rt, previous, tracer)
 
     def on_finish(self, rt, output_ids: list[int], tracer, trace_id: str) -> None:
@@ -300,6 +357,10 @@ class LiveStreamer:
             dist["routing"] = _routing(refs, t)
         if self.hub.writes:
             dist.update(_writes(refs, t))
+        if self.hub.attn and refs.get("attn_src"):
+            attn = _attn(refs, t)
+            if attn is not None:
+                dist["attn"] = attn
         def read(kind: str) -> list:
             """[(layer, value, j)] of a lens record kind, shallow to deep, the layers that read row t: a row recorded
             empty (ids -1, before a prompt chunk's lens tail) is left out."""
@@ -348,10 +409,157 @@ class LiveStreamer:
                       n_layers=getattr(tracer, "n_layers", None),
                       **({"lens": lens, "lens_by": dist["lens_by"]} if lens else {}), **top10,
                       **({"lens_logit": lens_logit} if lens_logit else {}),
-                      **{k: dist[k] for k in WRITES_FIELDS if k in dist}, **(extra or {}))
+                      **{k: dist[k] for k in WRITES_FIELDS + ATTN_FIELDS if k in dist}, **(extra or {}))
 
     def _publish(self, rt, kind: str, **payload: Any) -> None:
         self.hub.publish(dict(type=kind, rid=rt.request_id, client=rt.meta.get("client"), **payload))
+
+
+class _Kept:
+    """A hub that keeps what is published but prefill events, computing what one subscriber asked for (replay)."""
+
+    def __init__(self, experts: bool, lens: bool, writes: bool, attn: bool = False):
+        self.experts, self.lens, self.writes, self.attn, self.events = experts, lens, writes, attn, []
+        self.attn_serial = int(attn)
+
+    def active(self) -> bool:
+        return True
+
+    def publish(self, event: dict, after: int = 0, upto: Optional[int] = None) -> None:
+        if event["type"] != "prefill":
+            self.events.append(event)
+
+
+# What a replay reads beyond the read-outs every token event carries (the output's top 10, the lenses' top 1), by ask.
+REPLAY_ASKS = dict(experts=("router_ids", "router_probs"), lens=("lens_logp", "jlens_logp"),
+                   writes=("resid_write_norm", "resid_read_share", "hc_stream_norm", "resid_norm"), attn=ATTN_KINDS)
+
+
+def replay_kinds(experts: bool = False, lens: bool = False, writes: bool = False, attn: bool = False) -> frozenset:
+    """The record kinds ``replay`` reads for these asks (a trace's others are never read: store.Trace.opened)."""
+    asks = dict(experts=experts, lens=lens, writes=writes, attn=attn)
+    return frozenset(("logit_ids", "logit_logp", "logit_entropy", "lens_ids", "jlens_ids")).union(
+        *(REPLAY_ASKS[k] for k, on in asks.items() if on))
+
+
+def replay(trace, tracer, trace_id: str, experts: bool = False, lens: bool = False, writes: bool = False,
+           attn: bool = False) -> list[dict]:
+    """A saved reply (store.Trace with its read-outs and meta ``last_token``; the index's ``replay``) as the live
+    stream sent it to a subscriber asking for ``experts``, ``lens``, ``writes`` and ``attn``: its start (and with
+    ``attn`` its prompt), its tokens, its end, and
+    ``capped`` where the trace stopped at its cap (the tokens kept announced, the end the whole reply's). Its rows go
+    through LiveStreamer as the reply's steps did: the prompt's last row, then one step a row (text ds4 inserted,
+    meta ``inserted``, one step, not announced), then the finish with the reply's tokens. No prefill events (the prompt's
+    chunks are not kept). An MTP reply replays as one step a row too: its rows hold the kept tokens' forwards (mtp.py),
+    each read as MtpLive reads it. ``tracer``: a loaded copy of the model, for its tokenizer and depth. Only the kinds
+    the asks read (replay_kinds), each array read once and only its rows from the prompt's last on kept. A trace
+    missing its conversation's first tokens (meta ``tokens_cut``: a prompt prefix served from a cache) replays without
+    its attention: its sources are the whole conversation's positions, the prompt it keeps starts later."""
+    from types import SimpleNamespace
+    meta, n, P = trace.meta, len(trace.tokens), trace.prompt_len
+    q0 = max(P - 1, trace.read_from, 0)             # the first row a step reads
+    wanted = replay_kinds(experts, lens, writes, attn and not meta.get("tokens_cut"))
+    whole: dict = {"input_ids": (np.asarray(trace.tokens[q0:])[None], 0)}
+    stacked: dict = {}
+    for key in list(trace.arrays):
+        kind, layer = key.rsplit("/", 1)
+        if kind not in wanted:
+            continue
+        a = np.array(trace.arrays[key][q0:n])       # a copy: a lazily read array's whole is let go at once
+        if kind in STACKED_KINDS:
+            stacked.setdefault(kind, {})[int(layer)] = a
+        else:
+            add_ref(whole, kind, int(layer), None, a[None], 0)
+    for kind, by in stacked.items():
+        layers = sorted(by)
+        add_ref(whole, kind, -1, layers, np.stack([by.pop(l) for l in layers])[:, None], 0)
+
+    def rows(lo: int, hi: int) -> dict:
+        """Rows lo..hi of the trace (of ``whole``, which starts at q0) as one step's refs, at its position."""
+        out: dict = {"pos": lo}
+        a, b = lo - q0, hi - q0
+        for kind, ref in whole.items():
+            if kind in PER_LAYER:
+                out[kind] = [(l, v[:, a:b], j) for l, v, j in ref]
+            elif kind in STACKED_KINDS:
+                out[kind] = [(ls, v[:, :, a:b], j) for ls, v, j in ref]
+            else:
+                out[kind] = (ref[0][:, a:b], ref[1])
+        return out
+
+    hub = _Kept(experts, lens, writes, attn)
+    streamer = LiveStreamer(hub)
+    rt = SimpleNamespace(request_id=meta.get("request_id"), meta=meta, level=meta.get("level"), prompt_len=P,
+                         stop_ids=frozenset(), live=None)
+    streamer.on_register(rt)
+    if "attn_src" in stacked:                # the prompt event: only with attention to place on it
+        streamer.on_prompt(rt, trace.tokens[:P], tracer, list(trace.token_text[:P]))
+    inserted = {int(p): int(k) for p, k in meta.get("inserted") or ()}
+    q = q0
+    while q < n:
+        hi = min(n, q + max(1, inserted.get(q, 1)))
+        streamer.on_step(rt, rows(q, hi), tracer)
+        q = hi
+    capped = meta.get("capped") is not None
+    streamer.on_finish(rt, list(trace.tokens[P:]) + ([] if capped else [int(meta["last_token"])]), tracer, trace_id)
+    if capped:      # the tokens past the cap were never kept: the end is the whole reply's, as it was sent
+        hub.events[-1].update(n_tokens=meta.get("generated_tokens"), text=meta.get("completion"))
+        streamer._publish(rt, "capped", tokens=max(0, n - P))
+    return hub.events
+
+
+def _attn(refs: dict, t: int) -> Optional[dict]:
+    """The ``attn`` field: row ``t``'s attention (hosted/backend.py's attn_* records), None where the row holds none.
+    Weights to 5 decimals, the reads to 1; sources -1 (past the row's cells) left out."""
+    src = _stacked(refs, "attn_src", t)                                             # [na, A]
+    if not (src >= 0).any() or "attn_all_src" not in refs:
+        return None
+    w, ent = _stacked(refs, "attn_w", t), _stacked(refs, "attn_ent", t).astype(np.float64)
+    pairs = lambda s, x: [[int(a), round(float(b), 5)] for a, b in zip(s.tolist(), x.tolist()) if a >= 0]
+    exp1 = lambda h: round(math.exp(h), 1) if math.isfinite(h) else None
+    return dict(layers=sorted(l for ls, _, _ in refs["attn_src"] for l in ls),
+                L=[pairs(s, x) for s, x in zip(src, w)], Lreads=[exp1(float(h)) for h in ent],
+                top=pairs(_row(refs["attn_all_src"])[t], _row(refs["attn_all_w"])[t]),
+                reads=exp1(float(np.mean(ent))), spread=exp1(float(_row(refs["attn_all_ent"])[t])))
+
+
+ROLE_KINDS = {"system": 1, "user": 2, "tool": 3}
+SPECIAL_TEXTS = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+
+
+def prompt_kinds(texts: list[str], ids: list[int], special: set) -> list[int]:
+    """Each prompt token's region: 0 template or special, 1 system (tools included), 2 user, 3 tool (an assistant
+    turn with a tool call, a tool result), 4 an earlier reply. Read from the Qwen chat template's headers
+    (``<|im_start|>role``; a user turn opening with <tool_response> is a tool result); between turns, and an empty
+    think block with its newlines, are template; another template's tokens are all 1 but the special ones."""
+    n = len(texts)
+    sp = lambda i: ids[i] in special or texts[i] in SPECIAL_TEXTS or texts[i].startswith("<|")
+    if "<|im_start|>" not in texts:
+        return [0 if sp(i) else 1 for i in range(n)]
+    out, cur, i = [0] * n, 0, 0
+    while i < n:
+        if texts[i] == "<|im_start|>":
+            role = texts[i + 1].strip() if i + 1 < n else ""
+            turn = "".join(texts[i + 1:next((j for j in range(i + 1, n) if texts[j] == "<|im_start|>"), n)])
+            cur = (3 if "<tool_call>" in turn else 4) if role == "assistant" else ROLE_KINDS.get(role, 0)
+            if role == "user" and "<tool_response>" in "".join(texts[i + 1:i + 6]):
+                cur = 3
+            i += 2
+            if i < n and texts[i] == "\n":        # the header's newline is template too
+                i += 1
+            continue
+        if texts[i] == "<|im_end|>":
+            cur = 0
+        elif texts[i] == "<think>":
+            j = next((j for j in range(i + 1, n) if texts[j] == "</think>"), n)
+            if j < n and not "".join(texts[i + 1:j]).strip():
+                i = j + 1
+                while i < n and not texts[i].strip():
+                    i += 1
+                continue
+        out[i] = 0 if sp(i) else cur
+        i += 1
+    return out
 
 
 def _top1_words(top1s, decode):

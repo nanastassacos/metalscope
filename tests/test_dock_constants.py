@@ -33,7 +33,7 @@ def gpu_phases() -> set[str]:
     """The phases from a job's GPU window opening (UNLOAD, HOLD) to its closing (RELOAD, FREE), both included."""
     out = set()
     for kind in [*vars(job).values(), *vars(lens_job).values()]:
-        for steps in (getattr(kind, "STEPS", None) or (), getattr(kind, "DS4_STEPS", None) or ()):
+        for steps in (getattr(kind, "STEPS", None) or (), getattr(kind, "SERVED_STEPS", None) or ()):
             opens = [i for i, s in enumerate(steps) if s in (window.UNLOAD, window.HOLD)]
             closes = [i for i, s in enumerate(steps) if s in (window.RELOAD, window.FREE)]
             if opens and closes:
@@ -72,6 +72,7 @@ def chat_model_skip() -> set[str]:
     pytest.param(lambda: number(ts("concept.ts", "CALIBRATION_VERSION")), lambda: models.CALIBRATION_VERSION,
                  id="CALIBRATION_VERSION"),
     pytest.param(lambda: strings(ts("provider.ts", "DS4_URL")), lambda: [client.DS4_URL], id="DS4_URL"),
+    pytest.param(lambda: strings(ts("provider.ts", "LLAMA_URL")), lambda: [client.LLAMA_URL], id="LLAMA_URL"),
 ])
 def test_dock_copy_equals_python(dock, python):
     assert dock() == python()

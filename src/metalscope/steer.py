@@ -32,7 +32,7 @@ removed directions at that layer (several near-parallel ones are removed once), 
 (``_remove``). No dose, so no strength table. The edit's swap is a removal plus a push:
 ``remove~soccer/18-44+rugby@0.7/31``. The vector must be one token's (a word vector cut to its first piece is
 refused). On ds4 the plan's rows go in the steering file and its kernel does the same in float32
-(ds4/frames.py ``write_steering``).
+(hosted/frames.py ``write_steering``).
 
 The write is a post-hook on each decoder layer (hooks.py) adding ``V[:, None, :]``, row b the scaled vector for
 batch row b's request and zero for the others, in the residual's dtype. Flash Next's layer returns
@@ -56,18 +56,20 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-import mlx.core as mx
 import numpy as np
 
 from . import config, models
-from .hooks import add_hook
 from .store import NORM_TRACES, norm_picks
 from .vectors import NAME_RE, Vector, find_vector, is_words, load_vector, unit
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 log = logging.getLogger("metalscope")
 
@@ -316,7 +318,7 @@ _MEASURING = threading.Lock()   # two first steers arriving together (each check
 def _cached_norms(cache) -> Optional[dict]:
     try:
         data = json.loads(cache.read_text())
-        data["layers"] = config.int_keys(data["layers"])
+        data["layers"] = {l: v for l, v in config.int_keys(data["layers"]).items() if math.isfinite(v)}
         data["streams"] = config.int_keys(data.get("streams", {}))
         return data
     except (OSError, ValueError, KeyError):
@@ -361,6 +363,10 @@ def _measure_norms(model_name: str, cache, entries: Optional[list[dict]], n_trac
             n = max(n, len(totals[l][-1]))
         used.append(e["id"])
         tokens += n
+    # A layer no trace read (llama.cpp's last: its output is not read, its rows NaN) has no norm: steering there is
+    # refused (no residual norm for it), not scaled by NaN.
+    totals = {l: v for l, v in totals.items() if sum(len(x) for x in v)}
+    streams = {l: v for l, v in streams.items() if l in totals}
     if not totals:
         raise ValueError(f"no saved unsteered traces of {short} to measure residual norms on (each served copy "
                          f"has its own); trace a few replies first (metalscope on), then `metalscope vector norms {short}`")
@@ -484,7 +490,8 @@ class SteerPlan:
     vectors: dict[int, np.ndarray]
     positions: str
     meta: dict
-    remove: dict[int, mx.array] = field(default_factory=dict)    # layer -> Q [r, width] float32, orthonormal rows
+    remove: dict[int, np.ndarray] = field(default_factory=dict)  # layer -> Q [r, width] float32, orthonormal rows
+    remove_mx: dict = field(default_factory=dict, compare=False, repr=False)  # the same as MLX arrays (SteerSession)
 
     @property
     def width(self) -> int:
@@ -509,7 +516,7 @@ def control_direction(vec: Vector, layers: list[int], seed: int) -> dict[int, np
     return out
 
 
-def remove_rows(dirs: list[np.ndarray]) -> mx.array:
+def remove_rows(dirs: list[np.ndarray]) -> np.ndarray:
     """Orthonormal rows ``Q`` [r, width] spanning the unit directions removed at one layer: two near-parallel words are
     removed once, not twice (within 1e-3 of the largest singular value: about 2e-3 rad apart). ValueError when one is
     not finite or zero."""
@@ -519,7 +526,16 @@ def remove_rows(dirs: list[np.ndarray]) -> mx.array:
     if (np.linalg.norm(D, axis=1) < 0.5).any():      # unit rows
         raise ValueError("a direction to remove is zero")
     _, s, vt = np.linalg.svd(D, full_matrices=False)
-    return mx.array(vt[s > 1e-3 * s[0]].astype(np.float32))
+    return vt[s > 1e-3 * s[0]].astype(np.float32)
+
+
+def readout_norm(J, d: np.ndarray) -> float:
+    """|J d|: a direction as the lens reads it. J an MLX array (the MLX tracer's lens): on the GPU; a numpy one (a
+    hosted engine's, jlens.load): with numpy."""
+    if isinstance(J, np.ndarray):
+        return float(np.linalg.norm(J.astype(np.float32) @ d))
+    import mlx.core as mx
+    return float(mx.linalg.norm(J.astype(mx.float32) @ mx.array(d)).item())
 
 
 def build_plan(spec: SteerSpec, model_name: str, request_id: str, hc_count: int = 1,
@@ -565,8 +581,7 @@ def build_plan(spec: SteerSpec, model_name: str, request_id: str, hc_count: int 
             summed[l] = add if l not in summed else summed[l] + add
             caps[l] = caps.get(l, 0.0) + abs_norm[l]
             parts_at[l] = parts_at.get(l, 0) + 1
-        readout = {l: float(mx.linalg.norm(jacobians[l].astype(mx.float32) @ mx.array(dirs[l])).item())
-                   for l in dirs if jacobians and l in jacobians}
+        readout = {l: readout_norm(jacobians[l], dirs[l]) for l in dirs if jacobians and l in jacobians}
         parts_meta.append(dict(
             label=part.label, name=part.name, control=part.control, remove=part.remove, strength=part.strength, layers=layers,
             seed=pseed if part.control else None, abs_norm=abs_norm,
@@ -598,7 +613,7 @@ class SteerSession:
     triples of that forward, its batch size and its phase ("prefill" or
     "decode"); it precomputes per layer one ``[B, width]`` array, row b the
     vector of the request in batch row b (zero for unsteered rows) and each
-    removal's rows (the plan's, already on the GPU). ``clear`` after the
+    removal's rows (the plan's, on the GPU once a plan: ``remove_mx``). ``clear`` after the
     forward. ``on_fail(request_id, reason)`` is called when the hook cannot
     apply a vector; that request is no longer steered this forward and the
     caller marks it.
@@ -618,6 +633,7 @@ class SteerSession:
     def install(self, model) -> None:
         from .adapters import visit_counter
         from .adapters.generic import text_model
+        from .hooks import add_hook
         visit = visit_counter(model)
         for i, layer in enumerate(text_model(model).layers):
             self._removers.append(add_hook(layer, self._hook(i, visit), lambda exc: self._fail(str(exc))))
@@ -629,6 +645,7 @@ class SteerSession:
         self.clear()
 
     def set_rows(self, rows: list[tuple[int, str, SteerPlan]], n_rows: int, phase: str) -> None:
+        import mlx.core as mx
         self.rows = {row: (rid, plan) for row, rid, plan in rows}
         self.B, self.phase = int(n_rows), phase
         self._V, self._R = {}, {}
@@ -640,7 +657,9 @@ class SteerSession:
                 return
         applies_now = [(row, p) for row, _, p in rows if p.positions == "all" or phase == "decode"]
         for row, p in applies_now:
-            for l, Q in p.remove.items():
+            if len(p.remove_mx) != len(p.remove):        # once a plan: on the GPU from its first forward
+                p.remove_mx = {l: mx.array(Q) for l, Q in p.remove.items()}
+            for l, Q in p.remove_mx.items():
                 self._R.setdefault(l, []).append((row, Q))
         for l in sorted({l for _, p in applies_now for l in p.vectors}):
             applies = [(row, p) for row, p in applies_now if l in p.vectors]
@@ -685,6 +704,7 @@ class SteerSession:
         """Each removal row's directions projected out of the residual it wrote (a pending write's part included), in
         float32 and cast back once: h - (w Q^T) Q. Other rows are left exactly as they are. A row of Q at a time,
         elementwise: Metal's float32 matmul left 0.1 of a 100 coordinate 10240 wide, this 1e-5 (M-series, 2026-11)."""
+        import mlx.core as mx
         rows = [h[i:i + 1] for i in range(self.B)]
         for row, Q in R:
             if Q.shape[1] != h.shape[-1]:
@@ -705,6 +725,7 @@ class SteerSession:
         V, R = self._V.get(l), self._R.get(l)
         if V is None and R is None:
             return None
+        import mlx.core as mx
         try:
             h = out[0] if isinstance(out, tuple) else out
             if not isinstance(h, mx.array) or h.ndim not in (3, 4):

@@ -464,7 +464,7 @@ def test_a_traced_request_finished_with_nothing_recorded_still_ends_live(home):
     """No forward reached the hooks: nothing is saved, but the live start gets its end (the release after finish
     finds nothing), or the page keeps the request busy."""
     import asyncio
-    from tests.helpers import drain
+    from tests.hosted_helpers import drain
     mgr = live.TraceManager()
     loop = asyncio.new_event_loop()
     q = mgr.hub.subscribe(loop, None)
@@ -644,6 +644,59 @@ def test_mtp_priming_takes_the_candidate_0_7_3_passes(home):
         assert calls == [("u1", "previous"), ("u1", None)]
     finally:
         MANAGER.release("s1")
+
+
+def test_mtp_lens_reads_run_with_the_verify_routing_off(monkeypatch):
+    """A verify forward arms oMLX's routing of QuantizedLinear calls, and the lens reads run inside it (the step
+    closer): row-exact made a 40-row read of the LM head 40 reads of it. The reads run disarmed; the forward's own
+    flags are put back after them, a read that raised too."""
+    import threading
+    import mlx.core as mx
+    from metalscope.capture import CaptureSession
+    from metalscope.config import CaptureConfig
+    monkeypatch.setattr(CaptureSession, "_lens_reads", CaptureSession._lens_reads)        # put back after the test
+    monkeypatch.setattr(CaptureSession, "_metalscope_patched_patch_mtp_readout", False, raising=False)
+    monkeypatch.setattr(patches, "APPLIED", set())
+    qmm = types.SimpleNamespace(_ROUTE_ARMED=threading.local())
+    patches_mtp.patch_mtp_readout(qmm)
+    state, seen = qmm._ROUTE_ARMED, []
+
+    def readout(x):
+        seen.append((state.value, state.row_exact))
+        return mx.zeros((*x.shape[:-1], 64))
+    session = CaptureSession(CaptureConfig())
+    session.readout = readout
+    x = mx.zeros((1, 2, 8))
+    for armed in [(True, False), (False, True)]:
+        state.value, state.row_exact = armed
+        session._lens_reads([("lens", 3, 5, x, 0)])
+        assert seen.pop() == (False, False) and (state.value, state.row_exact) == armed
+    session.readout = lambda x: 1 / 0
+    with pytest.raises(ZeroDivisionError):
+        session._lens_reads([("lens", 3, 5, x, 0)])
+    assert (state.value, state.row_exact) == (False, True) and "patch_mtp_readout" in patches.APPLIED
+
+
+def test_a_tracked_requests_mtp_park_measures_no_loop_tax():
+    """oMLX keeps the ratio of a parked MTP step to the standard steps after it on the model, the margin later
+    requests' MTP must beat: a tracked request's (its hooks' cost in it) held MTP back for untraced requests after."""
+    armed = []
+    bg = types.SimpleNamespace(_arm_std_tax_probe=lambda gen_batch, t0_ms, uid=None, since_ts=None:
+                               armed.append((uid, t0_ms, since_ts)))
+    patches_mtp.patch_mtp_tax(bg)
+    sched = types.SimpleNamespace(uid_to_request_id={1: "t1", 2: "u1"})
+    batch = types.SimpleNamespace(uids=[1])
+    MANAGER.register("t1", "on", {})
+    patches._current.scheduler = sched
+    try:
+        bg._arm_std_tax_probe(batch, 30.0, 1, since_ts=5.0)
+        bg._arm_std_tax_probe(batch, 30.0)                  # no uid: the batch's
+        assert armed == []
+        bg._arm_std_tax_probe(batch, 9.0, 2, since_ts=5.0)
+        assert armed == [(2, 9.0, 5.0)]
+    finally:
+        patches._current.scheduler = None
+        MANAGER.release("t1")
 
 
 # ------------------------------------------------- what is never tracked, and what a steered request asks of oMLX
@@ -1247,6 +1300,36 @@ def test_the_status_says_inkling_takes_the_edit_and_another_parsed_model_does_no
     pool = types.SimpleNamespace(get_model_ids=lambda: list(entries), get_entry=entries.get)
     monkeypatch.setattr(backend, "_SERVER", types.SimpleNamespace(get_server_state=lambda: types.SimpleNamespace(engine_pool=pool)))
     assert {m: c["edit"] for m, c in backend.chat_formats().items()} == dict(ink=True, dsv4=False, odd=False, plain=True)
+
+
+def test_a_tokenizer_that_renders_chats_in_python_has_its_thinking_switch_read_from_its_source(tmp_path):
+    """Qwen4 ships no Jinja template: its tokenizer (tokenizer_config's auto_map) renders the chat in Python and takes
+    ``enable_thinking``. Its source is read as the template (never run) only when it reads that switch; a Jinja
+    template still comes first."""
+    import json
+    q4 = tmp_path / "q4"
+    q4.mkdir()
+    (q4 / "tokenizer_config.json").write_text(json.dumps(
+        {"auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]}}))
+    (q4 / "tokenization_qwen4.py").write_text("def apply_chat_template(self, c, enable_thinking=None): ...\n")
+    assert backend.chat_format(backend._chat_template_text(str(q4))) == dict(reasoning=True, thinking_format="qwen-chat-template")
+    (q4 / "chat_template.jinja").write_text("{{ '<think>' }}")
+    backend._chat_template_text.cache_clear()
+    assert backend.chat_format(backend._chat_template_text(str(q4))) == dict(reasoning=True, thinking_format=None)
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    (gone / "tokenizer_config.json").write_text(json.dumps({"auto_map": {"AutoTokenizer": "missing.Tok"}}))
+    assert backend._chat_template_text(str(gone)) is None
+    fast = tmp_path / "fast"                                    # only a fast tokenizer named: its source is read
+    fast.mkdir()
+    (fast / "tokenizer_config.json").write_text(json.dumps({"auto_map": {"AutoTokenizer": [None, "tok_fast.Fast"]}}))
+    (fast / "tok_fast.py").write_text("enable_thinking")
+    assert backend._chat_template_text(str(fast)) == "enable_thinking"
+    think = tmp_path / "think"                                  # Python that only writes <think>: not a template
+    think.mkdir()
+    (think / "tokenizer_config.json").write_text(json.dumps({"auto_map": {"AutoTokenizer": ["tok.Tok", None]}}))
+    (think / "tok.py").write_text("'<think>'")
+    assert backend._chat_template_text(str(think)) is None
 
 
 def test_an_edits_detokenizer_is_dropped_when_omlx_never_takes_its_request(tracked, monkeypatch):

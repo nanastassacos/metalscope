@@ -8,7 +8,7 @@
 import { decodeKittyPrintable, isKeyRelease, matchesKey, visibleWidth } from "@earendil-works/pi-tui";
 import { f3, sig3, timeSpan } from "./args.ts";
 import { type Ink, type Part, commandLine, cut, cutTo, giving, partsLine } from "./draw.ts";
-import { type LearnBackend, type LearnPlan, chatTag, doseRow, jobMinutes, parseCalibration, parseStrength } from "./concept.ts";
+import { type LearnPlan, chatTag, doseRow, jobMinutes, parseCalibration, parseStrength, timed } from "./concept.ts";
 
 /** A learn job that stopped early, before any calibration (learn/decide.py CANT_STEER). */
 const CANT_STEER = "can't be steered";
@@ -29,7 +29,7 @@ export interface LearnState {
 	origin: "pi" | "cli";                   // who started it: Pi announces only its own
 	updated?: number;
 	served_was_loaded?: boolean | null;
-	window?: "omlx" | "ds4";                // a learn job on ds4 says so (learn/window.py Ds4Window); absent: oMLX
+	window?: string;                        // a learn job on a hosted engine names it (learn/window.py ServedWindow); absent: oMLX
 	// a learn job's texts: where they came from (absent from an older server: `stored`, the model's own or shipped)
 	corpus?: { stored?: boolean; source?: LearnPlan["source"] };
 	description?: string;                   // a learn job's description: typed, else the saved one, else the texts'
@@ -115,13 +115,13 @@ const sentence = (s: string) => { const t = s.trim(); return t && t[0].toUpperCa
  * LearnPlan): the texts already on the model from an earlier run, metalscope's copied for it, or the ones in `corpus`
  * (--corpus) copied for it (none written; a description `typed` is ignored), else the served model writes its own
  * from the description typed or saved (`plan.description`); the plan's notes. Then what the job does to the model: on
- * oMLX it unloads it and loads it in a process of its own; on ds4 it measures the served model and chat is refused
- * meanwhile. The times are the model's when measured, else the backend's range (jobMinutes); a measured model's
- * whole job is said once more, in all. */
-export function confirmText(name: string, typed: string, model: string, backend: LearnBackend = "omlx", plan = WRITE, corpus?: string): string {
+ * oMLX it unloads it and loads it in a process of its own; on a hosted `engine` (ds4, llama) it measures the served
+ * model and chat is refused meanwhile. The times are the model's when measured, else the backend's range
+ * (jobMinutes); none for an engine without (timed); a measured model's whole job is said once more, in all. */
+export function confirmText(name: string, typed: string, model: string, engine = "omlx", plan = WRITE, corpus?: string): string {
 	const result = "The widget above the editor shows progress; the result arrives here: its steps and the dose /steer uses.";
-	const t = jobMinutes(backend, model);
-	const inAll = t.measured ? [`About ${timeSpan(t.whole)} in all, measured on ${t.measured}.`] : [];
+	const t = timed(engine) ? jobMinutes(engine, model) : undefined;
+	const inAll = t?.measured ? [`About ${timeSpan(t.whole)} in all, measured on ${t.measured}.`] : [];
 	const supplied = plan.source !== "write";
 	const texts = [plan.texts || "texts: no record of who wrote them", ...(typed ? ["The description given is ignored: the texts have their own."] : [])];
 	const said = typed || plan.description, stop = /[.!?]$/.test(said) ? "" : ".";
@@ -131,14 +131,14 @@ export function confirmText(name: string, typed: string, model: string, backend:
 			: plan.source === "corpus" ? [`"${name}" uses the texts in ${corpus}, copied for ${model}: none are written.`]
 			: [`${model} writes its own texts for "${name}" from ${typed ? "your" : "the saved"} description: ${said}${stop}`]),
 		...(plan.notes ?? []).filter((n) => typeof n === "string" && n.trim()).slice(0, NOTES_MOST).map(sentence),
-		backend === "ds4" ? `A GPU job measures it on ${model} in ds4.` : `A GPU job loads ${model} in a process of its own to measure it.`,
+		engine !== "omlx" ? `A GPU job measures it on ${model} in ${engine}.` : `A GPU job loads ${model} in a process of its own to measure it.`,
 	];
-	if (backend === "ds4") {
+	if (engine !== "omlx") {
 		return [
 			...head,
-			`ds4 keeps serving ${model}.`,
-			supplied ? `The measuring takes up to about ${timeSpan(t.learn)}.` : `The corpus and the measuring take about ${timeSpan(t.learn)}.`,
-			`Then the chat calibration: about ${timeSpan(t.calibrate)}.`,
+			`${engine} keeps serving ${model}.`,
+			...(t ? [supplied ? `The measuring takes up to about ${timeSpan(t.learn)}.` : `The corpus and the measuring take about ${timeSpan(t.learn)}.`,
+				`Then the chat calibration: about ${timeSpan(t.calibrate)}.`] : []),
 			...inAll,
 			"While it measures the model, chat requests are refused with the job's message.",
 			"A reply in progress finishes first.",
@@ -149,8 +149,8 @@ export function confirmText(name: string, typed: string, model: string, backend:
 	}
 	return [
 		...head,
-		`${model} is unloaded for about ${timeSpan(t.learn)}: chat pauses, replies in progress are aborted, and model loads are refused until it is back.`,
-		`Then the chat calibration, chat working: about ${timeSpan(t.calibrate)}.`,
+		`${model} is unloaded${t ? ` for about ${timeSpan(t.learn)}` : ""}: chat pauses, replies in progress are aborted, and model loads are refused until it is back.`,
+		`Then the chat calibration, chat working${t ? `: about ${timeSpan(t.calibrate)}` : ""}.`,
 		...inAll,
 		result,
 	].join("\n");
@@ -242,8 +242,8 @@ function stepLine(s: LearnStep, now: number, look: JobLook, row?: Part[]): strin
  * jobs' plain lines, ▸ and no key. A job's first state has no steps yet. */
 export function learnWidgetLines(st: LearnState, now = Date.now() / 1000, look: JobLook = PLAIN): string[] {
 	const { th, width } = look, steps = st.steps ?? [], p = st.progress ?? 0;
-	// Chat pauses while oMLX's model is unloaded (until it is back), or while ds4 holds chat for the job (the lock).
-	const holds = st.window === "ds4" || (st.served_was_loaded && st.phase !== "reloading");
+	// Chat pauses while oMLX's model is unloaded (until it is back), or while a hosted engine holds chat for the job (the lock).
+	const holds = !!st.window || (st.served_was_loaded && st.phase !== "reloading");
 	const paused = holds && GPU_PHASES.has(st.phase) ? " · chat paused" : "";
 	const left = minutesLeft(st.eta, now);
 	const hint: Part[] = look.key ? [{ t: " · ", c: "dim" }, { t: look.key }, { t: " stop", c: "dim" }] : [];
@@ -346,11 +346,11 @@ export function learnStatus(st: LearnState): string {
 	return `${kindLabel(st.kind)}: ${st.name} ${Math.round(100 * (st.progress ?? 0))}%`;
 }
 
-/** The steps a result entry leaves out: they say nothing of the result (the model unloaded, loaded, reloaded; ds4
- * held and released; a lens fit's batch sized). */
-const SILENT = new Set(["unload", "load model", "reload", "hold ds4", "release", "batch"]);
+/** The steps a result entry leaves out: they say nothing of the result (the model unloaded, loaded, reloaded; a hosted
+ * engine held, "hold ds4", and released; a lens fit's batch sized). */
+const SILENT = new Set(["unload", "load model", "reload", "release", "batch"]);
 /** A step the result entry shows: one that ran and says something of the result (a failed one only with a summary). */
-const shown = (s: LearnStep) => !SILENT.has(s.label) && (s.status === "done" || (s.status === "failed" && !!s.summary));
+const shown = (s: LearnStep) => !SILENT.has(s.label) && !s.label.startsWith("hold ") && (s.status === "done" || (s.status === "failed" && !!s.summary));
 
 /** What a job's result entry keeps of its state (the "scope-job" entry, entries.ts): the fields jobEntryLines draws,
  * never the whole result with its samples and curves; a calibration's doses only where well formed (parseStrength). */

@@ -199,7 +199,8 @@ def heldout_scores(model, tok, prompts: list[dict], jacobians, layers: list[int]
     import mlx.core as mx
     import numpy as np
     from ..adapters import install
-    from ..capture import CaptureConfig, CaptureSession
+    from ..capture import CaptureSession
+    from ..config import CaptureConfig
     from ..jlens.fit import _arrays, _make_cache
     from ..jlens import SKIP_FIRST_N_POSITIONS as SKIP
     if jacobians is not None:
@@ -322,8 +323,8 @@ def fit_text(w: dict) -> str:
     return (f"{m:.0f}" if m >= 10 else f"{m:.1f}") + f" min a window · hit@10 {w['hit10']:.3f} vs logit {w['logit_hit10']:.3f}{cmp}"
 
 
-def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", source: Optional[str] = None,
-        deadline: Optional[float] = None, windows: Optional[int] = None, fresh: bool = False, seed: int = 0,
+def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", trust_remote_code: bool = False,
+        source: Optional[str] = None, deadline: Optional[float] = None, windows: Optional[int] = None, fresh: bool = False, seed: int = 0,
         window: int = LC.WINDOW, max_depth: int = LC.MAX_DEPTH, batch: Optional[int] = None, mem_cap_gb: Optional[float] = None,
         memory_limit_gb: Optional[float] = None, max_heldout: Optional[int] = None) -> dict:
     """The steps in the module docstring; the result (the ``done`` line's): the lens's name and path, the windows
@@ -336,7 +337,7 @@ def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", source: Opt
     short = config.short_name(model_name)
     jfit.no_index_gradients()
     emit(stage="loading the model")
-    model, tok = load_model(model_path, loader)
+    model, tok = load_model(model_path, loader, trust_remote_code)
     off = fit_setup(model_path)
     if off:
         log(f"fused kernels off for the fit ({len(off)} switches)")
@@ -480,8 +481,8 @@ def main(argv=None) -> None:
     ap.add_argument("--fresh", action="store_true", help="start over instead of resuming this model's fit on this corpus")
     args = ap.parse_args(argv)
     with child(args):
-        run(args.model, args.model_name, loader=args.loader, source=args.source, deadline=args.deadline,
-            windows=args.windows, fresh=args.fresh, memory_limit_gb=args.memory_limit_gb)
+        run(args.model, args.model_name, loader=args.loader, trust_remote_code=args.trust_remote_code, source=args.source,
+            deadline=args.deadline, windows=args.windows, fresh=args.fresh, memory_limit_gb=args.memory_limit_gb)
 
 
 if __name__ == "__main__":

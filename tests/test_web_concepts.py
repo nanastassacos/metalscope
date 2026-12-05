@@ -371,11 +371,17 @@ def test_concept_learn_picks_its_engine_by_capability(client, monkeypatch):
     bare = scope_client(web.Backend("other", frozenset({"token_prompts"})))
     r = bare.post("/scope/api/concept/learn", json=dict(name="x", description="y", model="m"))
     assert r.status_code == 409 and "not available on this server" in r.json()["detail"] and len(started) == 1
+    import metalscope.learn.plan as learn_plan
+    with monkeypatch.context() as mp:              # no plan where none can run (its checks read the texts)
+        mp.setattr(learn_plan, "learn_plan", lambda *a, **k: pytest.fail("a plan built"))
+        # Pi's confirm never shown
+        plan = bare.get("/scope/api/concept/learn", params=dict(name="fluffy", model="m")).json()
+    assert plan == dict(name="fluffy", taken=r.json()["detail"])
     # No traced replies of m yet: refused in the plan, before anything is unloaded, saying what to do.
     plan = c.get("/scope/api/concept/learn", params=dict(name="fluffy", model="m")).json()
     assert plan["source"] == "shipped" and plan["taken"].startswith("m has no traced replies yet")
     assert "chat a few unsteered messages with m first" in plan["taken"]
-    from tests.helpers import write_norms
+    from tests.hosted_helpers import write_norms
     write_norms("m", [0, 1])
     # What /concept learn NAME would do, for Pi's confirm: a shipped concept's texts, copied for the model.
     plan = c.get("/scope/api/concept/learn", params=dict(name="fluffy", model="m")).json()
@@ -411,7 +417,7 @@ def test_concept_job_routes_refuse_a_model_this_server_does_not_serve(client, mo
     monkeypatch.setattr(omlx_backend, "_SERVER", SimpleNamespace(get_server_state=lambda: SimpleNamespace(engine_pool=pool, api_key=None)))
     monkeypatch.setattr(spawn, "learn", lambda *a, **k: dict(job="x-1", pid=1))
     monkeypatch.setattr(spawn, "calibrate", lambda *a, **k: dict(job="c-1", pid=1))
-    said = "gone is not being served: start it with `metalscope omlx gone` or `metalscope ds4 gone`"
+    said = "gone is not being served: start it with `metalscope omlx gone`, `metalscope ds4 gone` or `metalscope llama gone`"
     for r in (c.get("/scope/api/concept/learn", params=dict(name="fluffy", model="gone")),
               c.post("/scope/api/concept/learn", json=dict(name="fluffy", model="gone")),
               c.post("/scope/api/concept/calibrate", json=dict(name="fluffy", model="gone"))):

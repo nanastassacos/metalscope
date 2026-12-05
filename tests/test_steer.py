@@ -14,8 +14,10 @@ from metalscope import config, models, steer, vectors
 from metalscope.live import TraceManager
 from metalscope.store import Trace
 from tests.helpers import tiny_llama
-from tests.helpers import Tok, drain, wait_saved
-from tests.helpers import D, TOKENS, manual_logits, rand_vec, run_middleware, write_norms
+from tests.helpers import Tok
+from tests.hosted_helpers import drain, wait_saved
+from tests.helpers import D, TOKENS, manual_logits, rand_vec, run_middleware
+from tests.hosted_helpers import write_norms
 
 
 # ---------------------------------------------------------------- header, vectors, table
@@ -104,6 +106,21 @@ def test_norm_table_from_traces_excludes_steered(home):
     assert th["layers"] == {0: 5.0} and th["streams"] == {0: [3.0, 4.0]} and th["hc_count"] == 2
     with pytest.raises(ValueError):
         steer.norm_table("unknown-model")
+
+
+def test_a_layer_no_trace_read_has_no_norm_so_steering_there_is_refused(home):
+    """llama.cpp's last layer: its rows are NaN in every trace. It has no entry (not NaN, which would steer with a NaN
+    vector), so a steer there says so; a cache written with a NaN entry before is read the same way."""
+    s = np.full((5, 1), 2.0, np.float32)
+    t = Trace({"hc_stream_norm/0": s, "hc_stream_norm/1": np.full((5, 1), np.nan, np.float32)}, [1] * 5, ["x"] * 5, 2,
+              dict(model="ll"))
+    p = t.save(config.traces_dir() / "l0")
+    with open(config.index_path(), "a") as f:
+        f.write(json.dumps(dict(id="l0", path=str(p), time=1, model="ll")) + "\n")
+    assert steer.norm_table("ll")["layers"] == {0: 2.0}
+    cache = models.norms_path("ll")
+    cache.write_text(cache.read_text().replace('"layers": {', '"layers": {"1": NaN, '))
+    assert steer.norm_table("ll")["layers"] == {0: 2.0}
 
 
 def _old_norm_table(paths):
@@ -463,7 +480,7 @@ def test_steering_rows_that_cannot_be_built_fail_closed(home, monkeypatch):
 
 
 def test_a_capture_hook_that_raises_marks_the_trace_partial(home, monkeypatch):
-    from tests.helpers import wait_saved
+    from tests.hosted_helpers import wait_saved
     config.save_settings(mode="on")
     mgr = TraceManager()
     model = tiny_llama()

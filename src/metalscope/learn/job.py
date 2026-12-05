@@ -6,7 +6,7 @@ starts, is lens_job.py's), so one route and one widget serve them; one runs at a
 lines: command.py.
 
 A GPU job (``GpuJob``) runs its child in one window (window.py): a copy of the model on oMLX (``OmlxWindow``), or on
-ds4 the model ds4-server serves (``Ds4Window``).
+a hosted engine the model its server serves (``ServedWindow``: ds4, llama).
 
 A learn job writes the corpus (or copies supplied or shipped texts; the model's own texts are used as they are,
 nothing written) into the model's concept folder before the window (``writer``) and after it calibrates the
@@ -32,10 +32,11 @@ from typing import Optional
 
 from .. import client, config, models
 from ..concepts.corpus import TEXTS
+from ..hosted import hosts
 from ..vectors import find_vector, list_vectors, load_vector
 from . import calibrate as K, decide, writer as W
 from .state import SEEN, busy, hold, job_dir, new_job_id, span
-from .window import FREE, HOLD, LOAD, RELOAD, UNLOAD, Ds4Window, OmlxWindow
+from .window import FREE, HOLD, LOAD, RELOAD, UNLOAD, OmlxWindow, ServedWindow
 
 LOG_TAIL = 20
 
@@ -56,6 +57,7 @@ class Job:
     STEPS: tuple = ()
     WEIGHTS: dict = {}
     ETA_FROM = 0.15                  # the progress from which an ETA is shown (before it, the weights are too rough)
+    timed = True                     # an ETA at all: the weights were measured where the job runs (Host.timed_jobs)
     SLOW, SLOW_FLOOR = 4, 300        # the warning: an estimate over 4x the usual time, taken as at least 5 min
     WARN_SLOW = True
     stamp = True                     # log lines on stdout with their time; a foreground calibration's are as they were
@@ -132,7 +134,7 @@ class Job:
         if name != self.state["phase"]:
             self.state["warning"] = None
         usual = self.usual[name]
-        if not self.WARN_SLOW or usual is None or name in self.warned:
+        if not self.WARN_SLOW or not self.timed or usual is None or name in self.warned:
             return
         ran = now - self.entered[name]
         est = ran * total / n if n and total and n >= 0.05 * total else ran
@@ -151,7 +153,7 @@ class Job:
         self.state["progress"] = min(1.0, done + self.WEIGHTS.get(name, 0.0) * frac)
         elapsed = time.time() - self.state["started"]
         p = self.state["progress"]
-        self.state["eta"] = time.time() + elapsed * (1 - p) / p if p > self.ETA_FROM else None
+        self.state["eta"] = time.time() + elapsed * (1 - p) / p if self.timed and p > self.ETA_FROM else None
         self.save()
 
     def claim(self) -> None:
@@ -205,7 +207,7 @@ class Job:
 
 
 class GpuJob(Job):
-    """A job with a GPU window (``window``: ``OmlxWindow`` or ``Ds4Window``). The window gives the kind's steps and weights
+    """A job with a GPU window (``window``: ``OmlxWindow`` or ``ServedWindow``). The window gives the kind's steps and weights
     (``layout``), takes the GPU, makes the child's command and gives everything back; the job runs the child (it
     inherits the lock) and turns its ``@@`` lines into the state. A kind sets the child's ``CHILD`` module and its own
     arguments (``extra_args``), the GPU lock's ``holder`` text, what the child's last line (``child_done``) means and
@@ -216,12 +218,14 @@ class GpuJob(Job):
     def __init__(self, job: str, model_name: str, window, origin: str = "cli", **fields):
         self.window = window
         self.STEPS, self.WEIGHTS = window.layout(type(self))
+        self.timed = getattr(window, "timed", True)
         self.child: Optional[subprocess.Popen] = None
         super().__init__(job, model_name, origin, **fields, **window.fields())
 
     # ---- what a kind sets
     def holder(self) -> str:
-        """Who holds the GPU lock, for the refusals it causes (oMLX's loads, the ds4 proxy's chat): "learning crunchy"."""
+        """Who holds the GPU lock, for the refusals it causes (oMLX's loads, a hosted engine's proxy's chat):
+        "learning crunchy"."""
         raise NotImplementedError
 
     def extra_args(self) -> list[str]:
@@ -338,8 +342,8 @@ def _with_calibrating(rest: dict, calibrating: float) -> dict:
 
 
 class LearnJob(GpuJob):
-    """``concept learn``: the corpus, the GPU window (``gpu``: every measurement on one load, or on the model ds4
-    serves), then the chat calibration whenever there is a layer to steer at."""
+    """``concept learn``: the corpus, the GPU window (``gpu``: every measurement on one load, or on the model a hosted
+    engine serves), then the chat calibration whenever there is a layer to steer at."""
     KIND = "learn"
     CHILD = "metalscope.learn.gpu"
     # Flash Next's timings, roughly: the rest about 15 min; calibrating 5-15 min a strength, 5-6 sets and grading.
@@ -351,20 +355,21 @@ class LearnJob(GpuJob):
              ("items", "items", ("measuring the items",)), ("selection", "selection", ("selection sweep",)),
              ("ladder", "fluency", ("fluency ladder",)), ("test", "test", ("test sweep",)),
              RELOAD, ("calibrate", "calibrate", ("calibrating",)))
-    # On ds4 (Ds4Window): one measurement request at a time on the served model, no load; the sweeps are most of the
-    # rest (V4.1: 1-1.6 h). Calibrating V4.1 takes 3-6 h (4.5-6 h inside a learn), about three times the rest.
-    DS4_WEIGHTS = _with_calibrating({"writing": 0.02, "locking": 0.0, "connecting": 0.0, "presence": 0.04,
-                                     "measuring the items": 0.05, "selection sweep": 0.53, "fluency ladder": 0.03,
-                                     "test sweep": 0.11, "releasing": 0.0}, 0.75)
-    DS4_STEPS = (STEPS[0], HOLD) + STEPS[3:8] + (FREE,) + STEPS[9:]
+    # On a hosted engine (ServedWindow: ds4, llama): one measurement request at a time on the served model, no load; the
+    # sweeps are most of the rest (V4.1: 1-1.6 h). Calibrating V4.1 takes 3-6 h (4.5-6 h inside a learn), about three times the rest.
+    SERVED_WEIGHTS = _with_calibrating({"writing": 0.02, "locking": 0.0, "connecting": 0.0, "presence": 0.04,
+                                        "measuring the items": 0.05, "selection sweep": 0.53, "fluency ladder": 0.03,
+                                        "test sweep": 0.11, "releasing": 0.0}, 0.75)
+    SERVED_STEPS = (STEPS[0], HOLD) + STEPS[3:8] + (FREE,) + STEPS[9:]
 
     def __init__(self, plan: dict, model_path: Optional[str], model_name: str, loader: str = "auto",
                  need_gb: Optional[float] = None, sweep_layers: str = "", seed: int = 0, admin=None,
                  job: Optional[str] = None, origin: str = "cli", url: Optional[str] = None,
                  strengths: Optional[list[float]] = None):
         """``plan``: ``learn_plan``'s, one that holds: the name, description, writer, engine and texts. On engine mlx, a
-        copy of ``model_path`` on oMLX (``OmlxWindow``); on ds4, the model the ds4 proxy at ``url`` serves
-        (``Ds4Window``). ``url``: the server the corpus writer and the calibration ask (default the window's).
+        copy of ``model_path`` on oMLX (``OmlxWindow``); on a hosted engine's name (ds4, llama), the model its proxy at
+        ``url`` serves (``ServedWindow``). ``url``: the server the corpus writer and the calibration ask (default the
+        window's).
         ``strengths``: the selection sweep's doses (default ``gpu.SELECT_STRENGTHS``). The plan's ``source`` says where
         the texts come from; ``write_corpus`` puts them in the model's concept folder."""
         name, description, writer_model, engine = plan["name"], plan["description"], plan["writer"], plan["engine"]
@@ -379,7 +384,8 @@ class LearnJob(GpuJob):
         v = find_vector(model_name, name)
         self.vector_mtime = v.stat().st_mtime_ns if v is not None else None   # a vector this run did not write stays
         self.existed = models.concept_dir(model_name, name).exists()
-        window = Ds4Window(url) if engine == "ds4" else OmlxWindow(model_path, loader, need_gb, admin)
+        served = hosts().get(engine)
+        window = ServedWindow(served, url) if served else OmlxWindow(model_path, loader, need_gb, admin)
         super().__init__(job or new_job_id(name), model_name, window, origin,
                          name=name, description=description, writer=writer_model,
                          **({"supplied": self.supplied["log"]["supplied"]} if self.supplied else {}))

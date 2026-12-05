@@ -1,5 +1,5 @@
-"""The hooks on one loaded model (ModelTracer): steering, the capture of traced rows and the step closer, and the
-layers each lens step reads (lens_steps). live.TraceManager owns the tracers and the requests they record."""
+"""The hooks on one loaded model (ModelTracer): steering, the capture of traced rows and the step closer. The layers
+each lens step reads are jlens.lens_steps. live.TraceManager owns the tracers and the requests they record."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Optional
 import mlx.core as mx
 
 from . import config, jlens
+from .jlens import lens_steps
 from .adapters import install as install_adapter
-from .capture import CaptureSession, capture_config
+from .capture import CaptureSession
 from .lookup import Kind
 from .mtp import mtp_decode, window_starts
 from .steer import SteerSession
@@ -22,30 +23,6 @@ if TYPE_CHECKING:
     from .live import TraceManager
 
 log = logging.getLogger("metalscope")
-
-
-def spread_layers(layers: list[int], k: int) -> list[int]:
-    """``k`` of ``layers`` (ascending) spread evenly over them, the last always: the ((i + 1) n / k)th of the n, i
-    from 0; all of them where there are no more than ``k``."""
-    n = len(layers)
-    return list(layers) if n <= k else [layers[(i + 1) * n // k - 1] for i in range(k)]
-
-
-def lens_steps(setup: Optional["jlens.LensSetup"], n_layers: int) -> list[tuple[list[int], list[int]]]:
-    """The layers each of LENS's steps (- + in the dock, settings' lens_step; config.LENS_SIZES: small, medium, large)
-    reads, fewest first: (the J-lens's, the logit lens's), as many as config.lens_reads gives for the model's depth,
-    spread over the depth (spread_layers), the last always. The main lens's: the J-lens's over the layers it has (all
-    of them where it has fewer: 16 of 47 at medium on Flash Next, 8 of 8 on a lens fitted on 8), else the logit lens's
-    over the model's. The logit lens beside a J-lens reads the same layers and the model's last (its output), so
-    either lens fills the same rows (s in the dock)."""
-    out = []
-    for k in config.lens_reads(n_layers):
-        if setup is None:
-            out.append(([], spread_layers(list(range(n_layers)), k)))
-        else:
-            jl = spread_layers(setup.lens.layers, k)
-            out.append((jl, sorted({*jl, n_layers - 1})))
-    return out
 
 
 class ModelTracer:
@@ -158,7 +135,7 @@ class ModelTracer:
         self.hc_count, self.n_layers = session.hc_count, session.n_layers
         self._record_shape()
         # Last hook on the top-level module: every forward ends a step.
-        closer = self.closer = CaptureSession(capture_config())
+        closer = self.closer = CaptureSession(config.capture_config())
         closer.on_error = failed
         def close(_m, args, kwargs, _out):
             ids = args[0] if args else kwargs.get("inputs")
@@ -196,7 +173,7 @@ class ModelTracer:
 
     def unembed(self, ids: list[int]):
         """The tokens' output-head rows [n, d] and the final norm's gain (or None), for a word's lens direction
-        (vectors.from_lens; adapters.unembed: Inkling 2's own); Ds4Tracer reads them from the GGUF."""
+        (vectors.from_lens; adapters.unembed: Inkling 2's own); HostedTracer reads them from the GGUF."""
         from .adapters import unembed
         return unembed(self.model, ids)
 
@@ -224,6 +201,19 @@ class ModelTracer:
             self.lens_step = step
             self._relens()
 
+    def use_attn(self, on: bool) -> None:
+        """Record the attention (where the adapter reads it) from the next forward, or not (the settings' ``attn``): its
+        hooks go on or off with it (CaptureSession.sync_attn)."""
+        with self.lock:
+            if self.capture is not None:
+                attn = config.capture_config().attn if on else 0
+                self.capture.config = dataclasses.replace(self.capture.config, attn=attn)
+                self.capture.sync_attn()
+
+    def records_attn(self) -> bool:
+        """The next forward records attention (the setting on, and an adapter that reads it at some layer)."""
+        return self.capture is not None and bool(self.capture.attn_layers) and self.capture.config.attn > 0
+
     def _relens(self) -> None:
         if self.capture is not None:
             cfg = self._capture_config()
@@ -238,7 +228,7 @@ class ModelTracer:
         return ([], []) if self.lens_step == config.LENS_OFF else self.lens_steps()[self.lens_step]
 
     def _capture_config(self):
-        cfg = capture_config()
+        cfg = config.capture_config()
         jl, cfg.logit_lens_layers = self.read_layers()
         if self.lens is not None:
             # Both lenses: the J-lens beside the logit lens (its J = I case), so the dock can show either for any

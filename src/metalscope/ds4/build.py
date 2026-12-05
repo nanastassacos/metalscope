@@ -10,8 +10,6 @@ start, from ``metal/*.metal`` in the build directory.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -19,11 +17,12 @@ from pathlib import Path
 from typing import Optional
 
 from .. import config
+from ..hosted import build as shared
+from ..hosted.build import STAMP
 
 DS4_REPO = "https://github.com/antirez/ds4"
 DS4_COMMIT = "b3f50180ec2c7324892be1f50bc83555ccb8d5e7"   # what metalscope.patch applies to
 PATCH = Path(__file__).resolve().parent / "metalscope.patch"
-STAMP = ".metalscope-build.json"
 
 
 def build_dir() -> Path:
@@ -32,17 +31,30 @@ def build_dir() -> Path:
 
 
 def patch_id() -> str:
-    return hashlib.sha256(PATCH.read_bytes()).hexdigest()[:16]
+    return shared.patch_id(PATCH)
+
+
+def exe(d: Path) -> Path:
+    """The server a build in ``d`` runs."""
+    return d / "ds4-server"
 
 
 def built(d: Path) -> bool:
-    return (d / "ds4-server").exists() and (d / "metal").is_dir()
+    return exe(d).exists() and (d / "metal").is_dir()
 
 
 def current(d: Path) -> bool:
     """Built from this metalscope's patch (its stamp names the patch's hash)."""
-    stamp = config.read_json(d / STAMP, {})
-    return built(d) and stamp.get("patch") == patch_id() and stamp.get("commit") == DS4_COMMIT
+    return built(d) and shared.stamped(d, DS4_COMMIT, PATCH)
+
+
+def pin() -> str:
+    """The build this metalscope runs, as doctor names it."""
+    return f"ds4 {DS4_COMMIT[:7]} + {PATCH.name} {patch_id()}"
+
+
+def drift(d: Path) -> Optional[str]:
+    return shared.drift(d, DS4_COMMIT, PATCH)
 
 
 def refuse_stale() -> None:
@@ -53,7 +65,7 @@ def refuse_stale() -> None:
     d = build_dir()
     if built(d) and (d / STAMP).exists() and not current(d):
         raise SystemExit(f"metalscope's ds4 build is older than this metalscope: run metalscope ds4 install, then "
-                         f"start again ({d} is not ds4 {DS4_COMMIT[:7]} + {PATCH.name} {patch_id()})")
+                         f"start again ({d} is not {pin()})")
 
 
 def find_dir(explicit: Optional[Path] = None) -> Path:
@@ -71,45 +83,12 @@ def find_dir(explicit: Optional[Path] = None) -> Path:
     raise SystemExit("no ds4 build: `metalscope ds4 install` fetches ds4 and builds it with metalscope's patch")
 
 
-def _run(cmd: list[str], cwd: Optional[Path] = None, log=print) -> None:
-    log("  $ " + " ".join(cmd))
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
-    if r.returncode != 0:
-        tail = "\n".join((r.stdout + r.stderr).strip().splitlines()[-15:])
-        raise SystemExit(f"failed: {' '.join(cmd)}\n{tail}")
-
-
 def _check_tools() -> None:
     missing = [t for t in ("git", "make") if shutil.which(t) is None]
     if missing:
         raise SystemExit(f"{', '.join(missing)} not found: install Xcode's command-line tools (xcode-select --install)")
     if subprocess.run(["xcrun", "--find", "clang"], capture_output=True).returncode != 0:
         raise SystemExit("no clang: install Xcode's command-line tools (xcode-select --install)")
-
-
-def _own_checkout(d: Path, git: list[str]) -> None:
-    """Refused (SystemExit saying what to do) unless ``d`` is a checkout ``ds4 install`` made (its stamp, written as it
-    clones) with nothing uncommitted: installing resets it to DS4_COMMIT and removes its untracked files (ignored ones,
-    the GGUFs, stay). An earlier install that stopped mid-patch is undone first (its changes are the patch's)."""
-    if not (d / STAMP).exists():
-        raise SystemExit(f"{d} is a ds4 checkout `metalscope ds4 install` did not make (no {STAMP}): installing "
-                         f"would reset it to {DS4_COMMIT[:7]} and remove its untracked files. Build it there yourself "
-                         f"(git am {PATCH}, then make ds4-server), pass another --dir, or --force to reset it")
-    if (d / ".git" / "rebase-apply").exists():
-        _run(git + ["-C", str(d), "am", "--abort"], log=lambda *_: None)
-    # Tracked files only: what is untracked in a checkout install made is its build's (ds4-server, objects, the stamp).
-    r = subprocess.run(["git", "-C", str(d), "status", "--porcelain", "--untracked-files=no"],
-                       capture_output=True, text=True)
-    changed = r.stdout.splitlines()
-    if r.returncode != 0 or changed:
-        what = "\n".join("  " + ln for ln in changed[:10]) or (r.stderr.strip() or "git status failed")
-        raise SystemExit(f"{d} has changes git has not committed, which installing would discard:\n{what}\n"
-                         f"commit or move them, or pass --force to discard them")
-
-
-def _has_commit(d: Path) -> bool:
-    return subprocess.run(["git", "-C", str(d), "cat-file", "-e", f"{DS4_COMMIT}^{{commit}}"],
-                          capture_output=True).returncode == 0
 
 
 def install(d: Optional[Path] = None, source: str = DS4_REPO, force: bool = False, jobs: Optional[int] = None,
@@ -121,41 +100,19 @@ def install(d: Optional[Path] = None, source: str = DS4_REPO, force: bool = Fals
     if not force and current(d):
         log(f"ds4 is built with this metalscope's patch at {d}")
         return d
-    from ..backends import ds4_servers_from
-    running = ds4_servers_from(d)
+    from ..backends import servers_from
+    running = servers_from("ds4", d)
     if running:                 # the rebuild resets the checkout and replaces its ds4-server and Metal kernels
         raise SystemExit(f"ds4-server runs from {d} (pid {running[0]}): stop it first (metalscope ds4 stop), then "
                          "install again")
     _check_tools()
-    git = ["git", "-c", "user.name=metalscope", "-c", "user.email=metalscope@localhost", "-c", "advice.detachedHead=false"]
-    if not (d / ".git").is_dir():
-        if d.exists() and any(d.iterdir()):
-            raise SystemExit(f"{d} exists and is not a ds4 checkout: remove it, or pass another directory")
-        d.parent.mkdir(parents=True, exist_ok=True)
-        log(f"fetching ds4 from {source}")
-        _run(git + ["clone", "--quiet", source, str(d)], log=log)
-        config.atomic_write(d / STAMP, json.dumps({}))          # made here: a later install may reset it (not built yet)
-    else:
-        if not force:
-            _own_checkout(d, git)
-        _run(git + ["-C", str(d), "fetch", "--quiet", source], log=log)
-    if (d / ".git" / "rebase-apply").exists():          # an earlier install stopped mid-patch
-        _run(git + ["-C", str(d), "am", "--abort"], log=lambda *_: None)
-    if not _has_commit(d):
-        # Not on a branch the clone or fetch brought (rewritten or moved): asked for by its id.
-        subprocess.run(git + ["-C", str(d), "fetch", "--quiet", source, DS4_COMMIT], capture_output=True)
-        if not _has_commit(d):
-            raise SystemExit(f"ds4 commit {DS4_COMMIT[:7]}, which this metalscope's patch is made for, is not in "
-                             f"{source}: pass --source with a ds4 clone that has it, or update metalscope")
-    _run(git + ["-C", str(d), "checkout", "--quiet", "--force", DS4_COMMIT], log=log)
-    _run(git + ["-C", str(d), "clean", "-fdq", "-e", "*.o", "-e", STAMP], log=log)
-    log(f"applying {PATCH.name} ({patch_id()})")
-    _run(git + ["-C", str(d), "am", "--quiet", str(PATCH)], log=log)
+    shared.checkout(d, source, DS4_COMMIT, PATCH, name="ds4", what="ds4", force=force, keep=("*.o",), log=log,
+                    by_hand=f"git am {PATCH}, then make ds4-server")
     log("building ds4-server (a few minutes)")
-    _run(["make", f"-j{jobs or os.cpu_count() or 8}", "ds4-server"], cwd=d, log=log)
+    shared.run(["make", f"-j{jobs or os.cpu_count() or 8}", "ds4-server"], cwd=d, log=log)
     if not built(d):
-        raise SystemExit(f"make finished but {d / 'ds4-server'} is missing")
-    config.atomic_write(d / STAMP, json.dumps(dict(commit=DS4_COMMIT, patch=patch_id())))
+        raise SystemExit(f"make finished but {exe(d)} is missing")
+    shared.stamp(d, DS4_COMMIT, PATCH)
     log(f"ds4 built at {d}: `metalscope ds4 serve MODEL.gguf` runs it "
         f"(models: {d / 'download_model.sh'}, e.g. ./download_model.sh qwen38-q4k)")
     return d

@@ -311,13 +311,13 @@ def test_ds4_says_when_ds4_server_does_not_answer(tmp_path, monkeypatch):
     """No ds4-server behind the proxy (even when making the engine): a 503 that says so, not a 500."""
     import httpx
     from fastapi.testclient import TestClient
-    from metalscope.ds4 import proxy
+    from metalscope.hosted import proxy
     from tests.test_ds4 import PROXY, tracer
 
     class Down:
         def __init__(self, *a):
             raise httpx.ConnectError("connection refused")
-    monkeypatch.setattr(proxy, "Ds4Engine", Down)
+    monkeypatch.setattr(proxy, "HostedEngine", Down)
     t = tracer("flash")
     MANAGER.tracers[id(t)] = t
     try:
@@ -337,7 +337,7 @@ def test_ds4_tells_each_prefill_chunk_and_hands_the_engine_the_stop(tmp_path, mo
     asking client as the pass's share done and the share after the next chunk; the engine holds the ask's stop."""
     import httpx
     from fastapi.testclient import TestClient
-    from metalscope.ds4 import proxy
+    from metalscope.hosted import proxy
     from tests.test_ds4 import PROXY, tracer
     stops, told = [], []
 
@@ -349,7 +349,7 @@ def test_ds4_tells_each_prefill_chunk_and_hands_the_engine_the_stop(tmp_path, mo
             stops.append(stop)
             fed(4, 4)
             return NextLp(np.zeros(len(ids) - start, np.float32), *top_of(ids, start, on))
-    monkeypatch.setattr(proxy, "Ds4Engine", Engine)
+    monkeypatch.setattr(proxy, "HostedEngine", Engine)
     monkeypatch.setattr(MANAGER.hub, "publish", told.append)
     t = tracer("flash")
     MANAGER.tracers[id(t)] = t
@@ -718,13 +718,14 @@ def test_an_inspection_expected_to_pass_the_limit_is_refused_in_one_line(served)
 def test_ds4_names_each_familys_lookup():
     """The ds4 tracer: Qwen3.8's PLE (lookup.Kind's defaults) and V4.1's Engram (4-grams, rows fed one at a time) both
     have the cap's lookup; an unknown family none."""
-    from metalscope.ds4.backend import Ds4Tracer
+    from metalscope.ds4.host import HOST
+    from metalscope.hosted.backend import HostedTracer
     from tests.test_ds4 import tracer
-    qwen, v41 = tracer("flash"), Ds4Tracer("v41", None, "deepseek41", 43, 4, 8, 6, 256)
+    qwen, v41 = tracer("flash"), HostedTracer(HOST, "v41", None, "deepseek41", 43, 4, 8, 6, 256)
     assert qwen.lookup and qwen.lookup_kind == lookup.Kind()
     assert v41.lookup and v41.lookup_kind == lookup.Kind(ngram=4, row_s=0.07, alone=1023, pace=0.01)
     assert lookup.caps([v41]) == frozenset({"lookup"})
-    assert not Ds4Tracer("x", None, "other", 2, 1, 8, 2, 4).lookup
+    assert not HostedTracer(HOST, "x", None, "other", 2, 1, 8, 2, 4).lookup
 
 
 def test_ds4s_progress_is_told_at_most_4_times_a_second_unless_it_moved_5_percent(monkeypatch):
@@ -768,7 +769,7 @@ def test_v41s_pace_is_learnt_from_its_chunks_alone(monkeypatch, n, reply):
     """V4.1's pace (LOOKUP's own) is measured on the forwards fed in chunks (Run.fed), not by taking the worst case of
     rows fed alone out of the whole pass: one ordinary inspection must not take it to 0 (the 10-minute guard and the
     progress bar both read it). Kept beside the trace, it is read back the same."""
-    from metalscope.ds4.backend import LOOKUP
+    from metalscope.ds4.host import LOOKUP
     kind, clock = LOOKUP["deepseek41"], [0.0]
     monkeypatch.setattr(lookup, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(lookup, "INSPECT_MAX_S", float("inf"))   # the pace only (20,000 tokens are expected past it)

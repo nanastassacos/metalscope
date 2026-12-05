@@ -85,7 +85,7 @@ def test_an_mtp_model_is_attached_when_the_qwen35_verifier_moved(monkeypatch, ca
     monkeypatch.setattr(omlx_patches, "MANAGER", mgr)
     monkeypatch.setattr(omlx_patches, "APPLIED", set())
     monkeypatch.setattr(omlx_patches, "FAILED", set())
-    for name in ("patch_mtp_next", "patch_mtp_priming", "patch_mtp_reconcile"):
+    for name in ("patch_mtp_next", "patch_mtp_priming", "patch_mtp_reconcile", "patch_mtp_readout", "patch_mtp_tax"):
         monkeypatch.setattr(patches_mtp, name, lambda: None)
     monkeypatch.setitem(sys.modules, "mlx_vlm.models.qwen3_5.speculative_verifier", None)     # import fails
     vlm = engine_class("_adapter")
@@ -110,7 +110,8 @@ def test_a_drafter_given_after_the_start_brings_the_mtp_patches(monkeypatch, cap
     monkeypatch.setattr(omlx_patches, "APPLIED", set())
     monkeypatch.setattr(omlx_patches, "FAILED", set())
     applied = []
-    for name in ("patch_mtp_next", "patch_mtp_verify", "patch_mtp_priming", "patch_mtp_reconcile"):
+    for name in ("patch_mtp_next", "patch_mtp_verify", "patch_mtp_priming", "patch_mtp_reconcile", "patch_mtp_readout",
+                 "patch_mtp_tax"):
         monkeypatch.setattr(patches_mtp, name, lambda name=name: applied.append(name))
     vlm = engine_class("_adapter")
 
@@ -122,7 +123,8 @@ def test_a_drafter_given_after_the_start_brings_the_mtp_patches(monkeypatch, cap
     asyncio.run(engine.start())
     assert applied == []
     assert engine.set_dflash_drafter("draft") == "set"
-    assert applied == ["patch_mtp_next", "patch_mtp_verify", "patch_mtp_priming", "patch_mtp_reconcile"]
+    assert applied == ["patch_mtp_next", "patch_mtp_verify", "patch_mtp_priming", "patch_mtp_reconcile",
+                       "patch_mtp_readout", "patch_mtp_tax"]
 
     def moved():
         raise AttributeError("GenerationBatch.next moved")
