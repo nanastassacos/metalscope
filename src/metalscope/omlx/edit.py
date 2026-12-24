@@ -15,6 +15,7 @@ from starlette.responses import Response
 from .. import config, edit
 from ..live import MANAGER
 from ..middleware import REQUEST_CTX
+from ..relay import refuse
 
 CLOSE_WAIT_S = 10.0        # oMLX notices a client that left within 2 s (its keepalive poll); then cancelled
 
@@ -43,7 +44,8 @@ class Answer:
                     yield msg["body"]
             elif msg["type"] == "error":                       # it raised mid-stream: an error event, the end
                 self._more = False
-                yield b"data: " + json.dumps({"error": {"message": msg["message"], "type": "server_error"}}).encode() + b"\n\n"
+                error = {"error": {"message": msg["message"], "type": "server_error"}}
+                yield b"data: " + json.dumps(error).encode() + b"\n\n"
 
     async def aread(self) -> bytes:
         return b"".join([c async for c in self.aiter_raw()])
@@ -166,9 +168,9 @@ async def answer(scope, body: dict, receive, send, app) -> None:
     tracer = _tracer_named(meta.get("model"))
     response = await _key_refused(app, scope)
     if response is None and "edit_at" not in edit_caps():
-        response = edit.refuse(400, "this server cannot answer again from one token (X-Scope-Edit)")
+        response = refuse(400, "this server cannot answer again from one token (X-Scope-Edit)")
     elif response is None and tracer is None:
-        response = edit.refuse(409, f"{config.short_name(meta.get('model')) or 'that model'} is not loaded: "
+        response = refuse(409, f"{config.short_name(meta.get('model')) or 'that model'} is not loaded: "
                                     "send it a message, then edit")
     elif response is None:
         response = await edit.answer(ctx["edit"], scope["path"], body, meta, MANAGER.resolve_level(ctx.get("header")),

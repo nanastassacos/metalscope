@@ -2,22 +2,18 @@
 families 3 and 4, no routing, the last layer not read), filing one as a trace (CHANGE 1: no router records with 0
 experts a token), and the message for a layer the engine does not read (CHANGE 2)."""
 
-import asyncio
 import re
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from metalscope import config
 from metalscope.ds4 import host as ds4_host
 from metalscope.ds4.host import Ds4Host
 from metalscope.hosted import frames
-from metalscope.hosted.backend import HostedTracer, Run
+from metalscope.hosted.backend import HostedTracer
 from metalscope.hosted.frames import ScopeReader
-from metalscope.live import TraceManager
-from metalscope.store import Trace, read_index
-from tests.hosted_helpers import wait_saved
+from tests.hosted_helpers import file_capture
 from tests.test_ds4 import Tok
 from tests.test_ds4_engine import FakeDs4, L, ScopeWriter
 
@@ -82,9 +78,9 @@ def test_the_llama_patch_writes_the_families_the_reader_names():
     added = "\n".join(ln[1:] for ln in LLAMA_PATCH.read_text().splitlines() if ln.startswith("+") and not ln.startswith("+++"))
     m = re.search(r"MS_ARCHS\[\] = \{(.*?)\n\};", added, re.S)
     assert m, f"no MS_ARCHS among {LLAMA_PATCH.name}'s added lines"
-    rows = re.findall(r'\{ "(\w+)",\s*(\d+), MS_NORM_(\w+) \}', m[1])
+    rows = re.findall(r'\{ "([\w-]+)",\s*(\d+), MS_NORM_(\w+)(?:, \w+)? \}', m[1])
     written = {int(i): a for a, i, _ in rows}
-    assert written == {1: "qwen4exp", 3: "qwen35", 4: "qwen35moe"}
+    assert written == {1: "qwen4exp", 3: "qwen35", 4: "qwen35moe", 5: "nemochonk", 6: "muse-glimmer"}
     assert all(frames.FAMILIES[i] == llama_host.FAMILIES[a] for i, a in written.items())     # the family, not the arch
     assert len(set(frames.FAMILIES.values())) == len(frames.FAMILIES)        # one id a family, across engines
     assert {llama_host.FAMILIES[a] for a, _, norm in rows if norm != "NONE"} == llama_host.HOST.jlens
@@ -96,32 +92,17 @@ def test_a_capture_with_no_experts_files_no_router_records_so_no_routing_reaches
     """The 2B's capture filed through Run: the trace has its tokens, stream and write norms (the last layer NaN) and
     the head's top 10, but no router_ids / router_probs (empty ones would be filed as routing, and the live stream
     would report expert_k = 0), so no routing meta and no experts in the stream's tokens."""
-    config.save_settings(mode="on")
-    mgr = TraceManager()
     t = HostedTracer(LlamaLike(), "q2b-llama", QwenTok(), "qwen35", 24, 1, 2048, 0, 0)
-    mgr.tracers[id(t)] = t
-    loop = asyncio.new_event_loop()
-    q = mgr.hub.subscribe(loop, None)
-    mgr.register("rid-llama", "on", dict(conversation="c1", turn=1, client="pi-1"))
     path = tmp_path / "r.bin"
     path.write_bytes((FIXTURES / "llama-qwen35-2b.bin").read_bytes())
-    run = Run("rid-llama", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    loop.run_until_complete(asyncio.sleep(0.05))
-    events = []
-    while not q.empty():
-        events.append(q.get_nowait())
-    (entry,) = read_index()
-    tr = Trace.load(entry["path"])
+    entry, tr, events = file_capture(t, path)
     assert len(tr.tokens) == 20 + 2 and tr.prompt_len == 20 and tr.meta["adapter"] == "llama"
     assert "router_ids" not in tr.kinds() and "router_probs" not in tr.kinds()
     assert "routing" not in tr.meta and not entry["experts"] and not tr.meta.get("partial")
     assert np.isnan(tr.get("hc_stream_norm", 23)).all() and np.isfinite(tr.get("hc_stream_norm", 22)).all()
     tokens = [e for e in events if e["type"] == "token"]
     assert [e["id"] for e in tokens] == [822, 59904]
-    assert not any(k in e for e in tokens for k in ("experts", "expert_w", "expert_k"))
+    assert not any(k in e for e in tokens for k in ("experts", "expert_w", "expert_k", "expert_layers"))
 
 
 # ---------------------------------------------------------------- CHANGE 2: the layer the engine does not read
@@ -181,5 +162,5 @@ def test_concept_learn_reads_and_steers_where_the_host_can(engine_on):
 
 def test_a_short_sum_on_ds4_keeps_its_own_message(engine_on):
     eng = engine_on(ds4_host.HOST)
-    with pytest.raises(RuntimeError, match=r"^ds4 summed fewer than the prompt's 2 rows at layers \[5\] \(a V4.1 "):
+    with pytest.raises(RuntimeError, match=r"^ds4 summed fewer than the prompt's 2 rows at layers \[5\] \(V4.1 runs layers 20-39 "):
         eng.residuals([[5, 6, 7, 8, 9, 10]], [1, L - 1], sink=4)

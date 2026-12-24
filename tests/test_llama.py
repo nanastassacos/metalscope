@@ -22,24 +22,13 @@ from metalscope.ds4 import host as ds4_host
 from metalscope.llama import build, host as llama_host
 from metalscope.llama.host import HOST
 from metalscope.store import Trace, read_index
-from tests.hosted_helpers import wait_saved
+from tests.hosted_helpers import (GIT, check_builds_once, drain, file_capture, gguf, patched_repo, sh, tensor_gguf,
+                                  wait_saved, write_norms)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CAPTURE = FIXTURES / "llama-qwen35-2b.bin"     # the patched llama-server's capture of a 2B reply (step 1)
 IM_END = 248046
 PROXY = "http://127.0.0.1:8011"
-
-
-def gguf(path: Path, arch: str, **ints) -> Path:
-    """A header-only GGUF: its architecture and ``ints`` (u32, or a list of i32)."""
-    def s(x: str) -> bytes:
-        b = x.encode()
-        return struct.pack("<Q", len(b)) + b
-    items = [s("general.architecture") + struct.pack("<I", 8) + s(arch)]
-    items += [s(k.replace("__", ".")) + (struct.pack(f"<IIQ{len(v)}i", 9, 5, len(v), *v) if isinstance(v, list) else
-                                         struct.pack("<II", 4, v)) for k, v in ints.items()]
-    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + b"".join(items))
-    return path
 
 
 class QwenTok:
@@ -70,18 +59,37 @@ def test_the_shape_is_the_ggufs_with_one_stream_and_the_moe_familys_routing(tmp_
     assert HOST.shape(flash) == dict(family="qwen4", n_layer=48, n_hc=4, n_embd=2560, k=10, n_expert=512)
     with pytest.raises(ValueError, match="ds4f.gguf is ds4's Flash Next GGUF .*llama.cpp does not load"):
         HOST.shape(gguf(tmp_path / "ds4f.gguf", "qwen4exp", **shape))
-    assert HOST.routing == {"qwen35moe": dict(rule="qwen3_5_moe", shared=1), "qwen4": dict(rule="qwen3_5_moe", shared=1)}
+    assert HOST.routing == {"qwen35moe": dict(rule="qwen3_5_moe", shared=1), "qwen4": dict(rule="qwen3_5_moe", shared=1),
+                            "nemochonk": dict(rule="nemochonk", shared=1)}
     # Qwen4 35B A3B: the same architecture, its own sizes (40 layers, 4 streams of 2048, 8 of 256)
     q4 = gguf(tmp_path / "q4.gguf", "qwen4exp", qwen4exp__rope__dimension_sections=[11, 11, 10, 0],
               qwen4exp__block_count=40, qwen4exp__embedding_length=2048, qwen4exp__hyper_connection__count=4,
               qwen4exp__expert_count=256, qwen4exp__expert_used_count=8)
     assert HOST.shape(q4) == dict(family="qwen4", n_layer=40, n_hc=4, n_embd=2048, k=8, n_expert=256)
+    # Mistral 5 Nano: 3 streams, its MTP layer left out; the layers that route, those whose expert FFN is not 0 wide
+    # (the real file's 28 of 40; the MTP layer's entry past n_layer ignored); its k one number, and needed
+    ff = [0, 0, 0] + [2048] * 3 + [0] + [2048] * 34
+    nano = dict(nemochonk__block_count=41, nemochonk__nextn_predict_layers=1, nemochonk__embedding_length=3072,
+                nemochonk__hyper_connection__count=3, nemochonk__expert_count=512,
+                nemochonk__expert_feed_forward_length=ff)
+    want = dict(family="nemochonk", n_layer=40, n_hc=3, n_embd=3072, k=10, n_expert=512,
+                moe_layers=[3, 4, 5] + list(range(7, 40)))
+    assert HOST.shape(gguf(tmp_path / "n1.gguf", "nemochonk", nemochonk__expert_used_count=10, **nano)) == want
+    with pytest.raises(ValueError, match="without nemochonk.expert_used_count"):
+        HOST.shape(gguf(tmp_path / "n2.gguf", "nemochonk", **nano))
+    with pytest.raises(ValueError, match="n3.gguf: nemochonk.expert_used_count is a list .*one number"):
+        HOST.shape(gguf(tmp_path / "n3.gguf", "nemochonk", nemochonk__expert_used_count=[10] * 41, **nano))
+    # Muse Glimmer 1.5: dense, one stream (its sliding window layers are attention layers like the rest)
+    glim = gguf(tmp_path / "g.gguf", "muse-glimmer",
+                **{"muse-glimmer__block_count": 52, "muse-glimmer__embedding_length": 5120})
+    assert HOST.shape(glim) == dict(family="muse_glimmer", n_layer=52, n_hc=1, n_embd=5120, k=0, n_expert=0)
     with pytest.raises(ValueError, match="covers Qwen3.5 \\(qwen35\\), Qwen3.6 \\(qwen35moe\\), Qwen3.8 Flash Next "
-                                         "and Qwen4 \\(qwen4exp\\)"):
+                                         "and Qwen4 \\(qwen4exp\\), Mistral 5 Nano \\(nemochonk\\), "
+                                         "Muse Glimmer 1.5 \\(muse-glimmer\\)"):
         HOST.shape(gguf(tmp_path / "o.gguf", "deepseek41"))
     assert (HOST.max_lens, HOST.last_layer_read, HOST.steer_from, HOST.caps, HOST.lookup, HOST.jlens) == (
         64, False, 1, frozenset({"token_prompts", "measure_served", "edit_at"}), {"qwen4": ds4_host.LOOKUP["qwen4"]},
-        frozenset({"qwen35", "qwen35moe", "qwen4"}))
+        frozenset({"qwen35", "qwen35moe", "qwen4", "nemochonk", "muse_glimmer"}))
 
 
 @pytest.mark.mlx
@@ -227,6 +235,7 @@ def test_ready_waits_for_the_load_then_refuses_a_server_not_as_started_and_an_un
     st = dict(health=503, slots=1, spec="none", writes=True, bs=False, vision=False, model="/m/q.gguf")
     sent = []
     monkeypatch.setattr(HOST, "gguf", Path("/m/q.gguf"))
+    monkeypatch.setattr(HOST, "chat", HOST.chat)        # ready() sets it from the template: restored after
 
     def get(url, **kw):
         if url.endswith("/health"):
@@ -271,6 +280,7 @@ def test_ready_keeps_the_templates_reasoning_efforts_and_status_reports_them(mon
     import httpx
     caps = dict(reasoning_effort_levels=["low", "medium", "xhigh"])
     monkeypatch.setattr(HOST, "gguf", None)
+    monkeypatch.setattr(HOST, "chat", HOST.chat)
     monkeypatch.setattr(HOST, "efforts", ())
     monkeypatch.setattr(httpx, "get", lambda url, **kw: types.SimpleNamespace(status_code=200, json=lambda: dict(
         total_slots=1, default_generation_settings=dict(params={}), chat_template_caps=caps)))
@@ -282,9 +292,50 @@ def test_ready_keeps_the_templates_reasoning_efforts_and_status_reports_them(mon
     assert HOST.ready("http://s") is True and "efforts" not in HOST.chat_format("qwen3_8")
 
 
+def test_ready_reads_the_thinking_switch_from_the_template(monkeypatch):
+    """A template that reads enable_thinking takes the switch (Qwen); Mistral 5 Nano's reads none and thinks at its
+    reasoning efforts, so its status entry has no switch (grade then asks its lowest effort for thinking off)."""
+    import httpx
+    props = dict(total_slots=1, default_generation_settings=dict(params={}),
+                 chat_template="{%- if enable_thinking %}<think>{%- endif %}")
+    monkeypatch.setattr(HOST, "chat", HOST.chat)        # restored after
+    monkeypatch.setattr(HOST, "gguf", None)
+    monkeypatch.setattr(HOST, "efforts", ())
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: types.SimpleNamespace(status_code=200, json=lambda: props))
+    monkeypatch.setattr(httpx, "post", lambda url, json=None, **kw: (Path(json["scope"]["trace"]).write_bytes(b"x"),
+                                                                    types.SimpleNamespace(status_code=200))[1])
+    assert HOST.ready("http://s") is True and HOST.chat_format("qwen3_8")["thinking_format"] == "qwen-chat-template"
+    props.update(chat_template="[THINK]{{ reasoning_effort }}[/THINK]", model_path="/m/nano.gguf",
+                 chat_template_caps=dict(reasoning_effort_levels=["low", "high", "max"]))
+    families = {"/m/nano.gguf": "nemochonk", "/m/glimmer.gguf": "muse_glimmer"}
+
+    def shape(gguf):
+        if str(gguf) not in families:
+            raise FileNotFoundError(gguf)
+        return dict(family=families[str(gguf)])
+    monkeypatch.setattr(HOST, "shape", shape)
+    assert HOST.ready("http://s") is True
+    got = HOST.chat_format("nemochonk")
+    assert (got["reasoning"], got["thinking_format"], got["efforts"]) == (True, None, ["low", "high", "max"])
+    # its template has no off (efforts low, high, max; "none" would be dropped and default to high): thinking off is
+    # llama-server's reasoning budget of 0, which ends the thinking as soon as it opens; its family read from the GGUF
+    # llama-server serves (model_shape's), the one start passed or else /props' model_path
+    assert got["off_fields"] == {"reasoning_budget_tokens": 0}
+    monkeypatch.setattr(HOST, "gguf", Path("/m/nano.gguf"))
+    assert HOST.ready("http://s") is True and HOST.chat_format("nemochonk")["off_fields"]
+    # Muse Glimmer's format is parsed by llama.cpp's own muse-glimmer parser, which gives the budget no thinking tags:
+    # no off, its lowest effort only (grade.thinks_anyway); nor a GGUF not known (none given, or not read)
+    for model, path in ((Path("/m/glimmer.gguf"), "/m/glimmer.gguf"), (None, None), (None, "/m/gone.gguf")):
+        monkeypatch.setattr(HOST, "gguf", model)
+        props["model_path"] = path
+        assert HOST.ready("http://s") is True and "off_fields" not in HOST.chat_format("muse_glimmer"), (model, path)
+    monkeypatch.setattr(HOST, "gguf", None)
+    props.update(chat_template="{%- if enable_thinking %}<think>{%- endif %}")
+    assert HOST.ready("http://s") is True and "off_fields" not in HOST.chat_format("qwen3_8")     # the switch is off
+
+
 def test_llama_server_starts_with_the_options_first_and_metalscopes_last_and_a_clean_environment(monkeypatch, tmp_path):
-    from metalscope.llama import proxy
-    exe = build.exe(tmp_path)
+    exe = build.BUILD.exe(tmp_path)
     exe.parent.mkdir(parents=True)
     exe.write_text("")
     seen = {}
@@ -297,7 +348,7 @@ def test_llama_server_starts_with_the_options_first_and_metalscopes_last_and_a_c
     monkeypatch.setenv("XDG_CONFIG_HOME", "/home/me/.config")
     moe = gguf(tmp_path / "m.gguf", "qwen35moe", qwen35moe__block_count=40, qwen35moe__embedding_length=2048,
                qwen35moe__expert_used_count=8)
-    proxy.start_llama(tmp_path, moe, 8012, ["-c", "8192", "--port", "9"], tmp_path / "log")
+    HOST.start(tmp_path, moe, 8012, ["-c", "8192", "--port", "9"], tmp_path / "log")
     assert seen["cmd"] == [str(exe), "-b", "512", "-c", "8192", "--port", "9", "-m", str(moe),
                            "--port", "8012", "--host", "127.0.0.1", "-np", "1", "--cache-ram", "0", "--no-mmproj",
                            "--cors-origins", "localhost", "--no-webui", "--no-slots"]
@@ -307,7 +358,7 @@ def test_llama_server_starts_with_the_options_first_and_metalscopes_last_and_a_c
     assert env["XDG_CONFIG_HOME"] == str(config.home() / "llama" / "config")    # the user's config.ini not read
     assert not list(Path(env["XDG_CONFIG_HOME"]).iterdir()) and HOST.gguf == moe
     with pytest.raises(SystemExit, match="--cache-ram is refused"):
-        proxy.start_llama(tmp_path, moe, 8012, ["--cache-ram", "8"], tmp_path / "log")
+        HOST.start(tmp_path, moe, 8012, ["--cache-ram", "8"], tmp_path / "log")
     # -b 512 first (the layer inputs' buffer is width x batch a layer); a -ub without a -b gets a -b as large
     # (llama.cpp caps the ubatch at the batch), a -b without a -ub on a model that routes a -ub as large (a decode one
     # ubatch); both given: the user's, after -b 512. A dense model's -b alone stays alone, and passes above a -ub.
@@ -316,32 +367,13 @@ def test_llama_server_starts_with_the_options_first_and_metalscopes_last_and_a_c
                              (moe, ["--batch-size", "2048"], ["-ub", "2048"]), (dense, ["-b", "1024"], ["-b", "512"]),
                              (moe, ["-ub", "1024", "-b", "512"], ["-b", "512"]), (moe, ["-c", "8192"], ["-b", "512"]),
                              (dense, ["-ub", "1024", "-b", "4096"], ["-b", "512"])):
-        proxy.start_llama(tmp_path, g, 8012, given, tmp_path / "log")
+        HOST.start(tmp_path, g, 8012, given, tmp_path / "log")
         assert seen["cmd"][1:3 + len(given)] == [*before, *given], given
     with pytest.raises(SystemExit, match="-b 4096 above -ub 1024 is refused"):
-        proxy.start_llama(tmp_path, moe, 8012, ["-ub", "1024", "-b", "4096"], tmp_path / "log")
+        HOST.start(tmp_path, moe, 8012, ["-ub", "1024", "-b", "4096"], tmp_path / "log")
 
 
 # ---------------------------------------------------------------- the output head's rows (the word vector)
-
-def tensor_gguf(path: Path, tensors: dict, **kv) -> Path:
-    """A GGUF of ``tensors`` ({name: (dims, ggml type, bytes)}, 32-aligned) and ``kv`` (bool, a string, or a list of
-    strings)."""
-    def s(x: str) -> bytes:
-        b = x.encode()
-        return struct.pack("<Q", len(b)) + b
-    items = [s(k.replace("__", ".")) + (struct.pack("<I?", 7, v) if isinstance(v, bool) else
-                                        struct.pack("<I", 8) + s(v) if isinstance(v, str) else
-                                        struct.pack("<IIQ", 9, 8, len(v)) + b"".join(s(x) for x in v))
-             for k, v in kv.items()]
-    info, data = [], b""
-    for name, (dims, typ, raw) in tensors.items():
-        info.append(s(name) + struct.pack(f"<I{len(dims)}QIQ", len(dims), *dims, typ, len(data)))
-        data += raw + bytes(-len(raw) % 32)
-    head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(items)) + b"".join(items) + b"".join(info)
-    path.write_bytes(head + bytes(-len(head) % 32) + data)
-    return path
-
 
 def q6_k_reference(raw: bytes) -> np.ndarray:
     """ggml-quants.c dequantize_row_q6_K, loop for loop."""
@@ -490,7 +522,7 @@ def test_a_head_the_lens_graph_would_refuse_gives_no_word_vector(tmp_path, extra
 @pytest.fixture
 def proxied(tmp_path):
     """The proxy in front of a stand-in llama-server: every body it gets is kept; a traced request's capture is the
-    2B's real one, copied where the scope names it."""
+    2B's real one, copied where the scope names it. Its tracer goes on MANAGER (conftest takes it off)."""
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
     from fastapi.testclient import TestClient
@@ -526,12 +558,9 @@ def proxied(tmp_path):
     t = tracer()
     MANAGER.tracers[id(t)] = t
     app = build_app(Served(t.name, tmp_path / "q.gguf", "http://llama", t), transport=httpx.ASGITransport(app=fake))
-    try:
-        with TestClient(app, base_url=PROXY, client=("127.0.0.1", 50000)) as client:
-            client.heads = heads
-            yield client, seen, MANAGER
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+    with TestClient(app, base_url=PROXY, client=("127.0.0.1", 50000)) as client:
+        client.heads = heads
+        yield client, seen, MANAGER
 
 
 def test_through_the_proxy_a_traced_reply_is_saved_from_llama_servers_capture(proxied):
@@ -545,6 +574,7 @@ def test_through_the_proxy_a_traced_reply_is_saved_from_llama_servers_capture(pr
     steps = client.get("/scope/api/lens/layers").json()["steps"]               # LENS's sizes: the logit lens's layers
     assert [s["layers"] for s in steps] == [[5, 11, 17, 23], [2, 5, 8, 11, 14, 17, 20, 23], list(range(1, 24, 2))]
     saved = mgr.saved
+    config.save_settings(attn_heads=True)
     msg = {"model": "q2b-llama", "messages": [{"role": "user", "content": "pancakes"}]}
     r = client.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on", "X-Scope-Trace-Client": "t1"})
     assert r.status_code == 200
@@ -552,13 +582,16 @@ def test_through_the_proxy_a_traced_reply_is_saved_from_llama_servers_capture(pr
     # medium, the default: the last layer too (llama-server reads it as the output); no J-lens for this model
     assert scope["lens"] == [2, 5, 8, 11, 14, 17, 20, 23] and scope["topk"] == 10 and "jlens" not in scope
     assert scope["attn"] == 25                         # attention, every traced request (settings attn: on by default)
+    assert "attn_heads" not in scope                   # llama-server records no head's own weight
     assert Path(scope["trace"]).parent == HOST.runs_dir()
     wait_saved(mgr, saved + 1)
     entry = read_index()[0]
     tr = Trace.load(entry["path"])
     assert entry["client"] == "t1" and tr.meta["adapter"] == "llama"
-    # the stand-in's capture holds no lens rows: a lens asked for and not read says so (llama-server logs why)
-    assert tr.meta.get("partial") == ["llama-server read no logit lens (its log says why)"]
+    # the stand-in's capture holds no lens rows and no attention: each asked for and not read says so (llama-server
+    # logs why)
+    assert tr.meta.get("partial") == ["llama-server read no logit lens (its log says why)",
+                                      "llama-server recorded no attention (its log says why)"]
     assert tr.tokens[-2:] == [822, 59904] and tr.prompt_len == 20
     assert "router_ids" not in tr.kinds() and np.isnan(tr.get("hc_stream_norm", 23)).all()
     assert not list(HOST.runs_dir().glob("*"))                                 # the request's files removed
@@ -578,29 +611,96 @@ def test_the_attn_setting_off_sends_llama_server_no_attention(proxied):
 
 def test_prompt_kinds_read_the_qwen_chat_templates_turns():
     """The prompt event's kinds: 0 template (headers, their newline, specials, between turns, an empty think block),
-    1 system, 2 user, 3 tool (a call and a result), 4 an earlier reply; another template's tokens are 1 but the
-    specials."""
+    1 system, 2 user, 3 tool (a call's block and a result), 4 an earlier reply (a calling turn's text and thinking
+    too); another template's tokens are 1 but the specials."""
     from metalscope.livestream import prompt_kinds
     texts = ["<|im_start|>", "system", "\n", "Be", " brief", "<|im_end|>", "\n",
              "<|im_start|>", "user", "\n", "Hi", "<|im_end|>", "\n",
              "<|im_start|>", "assistant", "\n", "<think>", "ok", "</think>", "Hello", "<|im_end|>", "\n",
-             "<|im_start|>", "assistant", "\n", "<tool_call>", "{}", "<|im_end|>", "\n",
+             "<|im_start|>", "assistant", "\n", "<think>", "hm", "</think>", "Let", " me", "<tool_call>", "{}",
+             "</tool_call>", " then", "<|im_end|>", "\n",
              "<|im_start|>", "user", "\n", "<tool_response>", "42", "<|im_end|>", "\n",
              "<|im_start|>", "assistant", "\n", "<think>", "\n\n", "</think>", "\n\n"]
     want = [0, 0, 0, 1, 1, 0, 0,
             0, 0, 0, 2, 0, 0,
             0, 0, 0, 0, 4, 0, 4, 0, 0,
-            0, 0, 0, 3, 3, 0, 0,
+            0, 0, 0, 0, 4, 0, 4, 4, 3, 3,
+            3, 4, 0, 0,
             0, 0, 0, 3, 3, 0, 0,
             0, 0, 0, 0, 0, 0, 0]
     assert prompt_kinds(texts, list(range(len(texts))), set()) == want
     assert prompt_kinds(["<s>", "a", "b"], [1, 2, 3], {1}) == [0, 1, 1]
 
 
+def test_prompt_kinds_read_mistrals_template():
+    """Mistral 5 Nano's prompt (its template's control tokens): system and the tool list 1, the settings template,
+    [INST] .. [/INST] user, after it an earlier reply (its thinking too) up to </s>, a [TOOL_CALLS] call and a
+    [TOOL_RESULTS] block tool, the reply going on after the results; the marks themselves 0."""
+    from metalscope.livestream import prompt_kinds
+
+    turns = [("<s>", 0), ("[SYSTEM_PROMPT]", 0), ("Be", 1), (" brief", 1), ("[/SYSTEM_PROMPT]", 0),
+             ("[AVAILABLE_TOOLS]", 0), ("[{", 1), ("}]", 1), ("[/AVAILABLE_TOOLS]", 0),
+             ("[MODEL_SETTINGS]", 0), ("{}", 0), ("[/MODEL_SETTINGS]", 0),
+             ("[INST]", 0), ("Hi", 2), ("[/INST]", 0), ("[THINK]", 0), ("hm", 4), ("[/THINK]", 0), ("Let", 4),
+             ("[TOOL_CALLS]", 0), ("f", 3), ("[ARGS]", 0), ("{}", 3), ("[TOOL_RESULTS]", 0), ("42", 3),
+             ("[/TOOL_RESULTS]", 0), ("So", 4), ("</s>", 0), ("[INST]", 0), ("More", 2), ("[/INST]", 0)]
+    texts = [t for t, _ in turns]
+    assert prompt_kinds(texts, list(range(len(texts))), set()) == [k for _, k in turns]
+
+
+def test_mistrals_control_tokens_are_the_templates_in_a_reply():
+    """A reply token is the template's by its text alone (livestream.template_text, the token event's ``kind`` top
+    reads): Nano's thinking marks and control tokens as Qwen's are; its words are not."""
+    from metalscope.livestream import template_text
+
+    assert all(template_text(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>", "<think>"))
+    assert not any(template_text(t) for t in ("Hi", "[", "THINK", " [THINK"))
+
+
+def test_nanos_attention_entropies_are_its_keys():
+    """Mistral 5 Nano has no sinks (llama.cpp's nemochonk loads no attn_sinks): its rows' weights sum to 1, so a trace
+    of it is marked as holding the keys' renormalised entropies (store.old_entropy False, live.py stamps it)."""
+    from metalscope import store
+
+    assert not store.old_entropy(dict(model="NemoChonk-Nano-95B-A7B-Preview-MXFP4-llama", routing=dict(rule="nemochonk")))
+
+
+def test_prompt_kinds_read_deepseeks_template():
+    """DeepSeek V4.1's prompt as ds4 renders it: the headers are single tokens, <tool_result> and the DSML calls
+    plain text over several; the system text's own example of a call stays system."""
+    from metalscope.livestream import prompt_kinds
+
+    turns = [("<｜begin▁of▁sentence｜>", 0), ("<｜System｜>", 0), ("Reasoning", 1), (" Effort", 1),
+             ("<", 1), ("｜DSML｜", 1), (" calls>", 1), ("x", 1), ("</", 1), ("｜DSML｜", 1), (" calls>", 1),
+             ("<｜User｜>", 0), ("Hi", 2), (" there", 2),
+             ("<｜Assistant｜>", 0), ("<think>", 0), ("hm", 4), ("</think>", 0), ("ok", 4), ("\n\n", 4),
+             ("<", 3), ("｜DSML｜", 3), (" calls", 3), (">\n", 3), ("f", 3), ("</", 3), ("｜DSML｜", 3), (" calls>", 3),
+             ("<｜end▁of▁sentence｜>", 0),
+             ("<｜User｜>", 0), ("<tool", 3), ("_result>", 3), ("42", 3), ("</tool_result", 3), (">", 3),
+             ("\n\n", 2), ("more", 2), ("<｜Assistant｜>", 0), ("<think>", 0)]
+    texts = [t for t, _ in turns]
+    assert prompt_kinds(texts, list(range(len(texts))), set()) == [k for _, k in turns]
+
+
+def test_wrong_model_never_reaches_hosted_server(proxied):
+    """llama-server answers with the model it serves whatever a request names: another one is refused, traced or not;
+    no model, or the served one by its short name, passes."""
+    client, seen, _ = proxied
+    for path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+        for level in ("on", "off"):
+            r = client.post(path, json={"model": "other"}, headers={"X-Scope-Trace": level})
+            assert r.status_code == 409
+            message = r.json()["error"]["message"]
+            assert "other" in message and "q2b-llama" in message
+    assert seen == []
+    for body in ({"prompt": "x"}, {"model": "some-org/q2b-llama", "prompt": "x"}):
+        assert client.post("/v1/completions", json=body).status_code == 200
+    assert len(seen) == 2
+
+
 def test_while_a_learn_job_measures_the_served_model_chat_is_refused_and_tokenizing_passes(proxied):
     """concept learn on llama (learn/window.py ServedWindow): the GPU lock held, the proxy refuses chat with the job's
     message, as ds4's does; tokenizing and metalscope's routes answer."""
-    import time
 
     from metalscope import gpulock
     client, seen, _ = proxied
@@ -613,7 +713,7 @@ def test_while_a_learn_job_measures_the_served_model_chat_is_refused_and_tokeniz
             assert r.json()["error"]["message"].startswith("Model 'q2b-llama' cannot answer now: learning fluffy: presence")
         assert seen == []                                                       # llama-server never saw them
         assert client.post("/v1/scope/tokenize", json={"text": "hi"}).json() == {"tokens": [2, 0, 0]}
-        assert client.get("/scope/api/jobs").json()["gpu"]["what"] == "learning fluffy"
+        assert "latest" in client.get("/scope/api/jobs").json()
     finally:
         lock.release()
     assert client.post("/v1/chat/completions", json=msg).status_code == 200
@@ -623,14 +723,14 @@ def test_through_the_proxy_a_clients_scope_and_several_prompts_never_reach_llama
     client, seen, _ = proxied
     evil = {"trace": "/tmp/written", "steer": "/etc/hosts"}
     for route in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
-        body = {"model": "m", "prompt": "x", "scope": evil, "backend_sampling": True,
+        body = {"model": "q2b-llama", "prompt": "x", "scope": evil, "backend_sampling": True,
                 "extra_params": {"scope": evil, "min_p": 0.1}}
         assert client.post(route, json=body).status_code == 200
         path, sent = seen[-1]
         assert path == route and "scope" not in sent and "backend_sampling" not in sent
         assert sent["extra_params"] == {"min_p": 0.1}
     n = len(seen)
-    r = client.post("/v1/completions", json={"model": "m", "prompt": ["a", "b", "c"]})
+    r = client.post("/v1/completions", json={"model": "q2b-llama", "prompt": ["a", "b", "c"]})
     assert r.status_code == 400 and r.json()["error"]["message"].startswith("3 prompts in one request")
     assert len(seen) == n
 
@@ -687,6 +787,11 @@ def test_an_edit_on_llama_projects_the_word_out_at_the_edited_row_and_joins_a_sp
         magic, version, n_vec, _width, n_rem = struct.unpack_from("<8sIIII", rig.steers[0])
         assert (magic, version, n_vec, n_rem) == (b"DS4STEER", 2, 0, 2)
         assert rest["prompt"] == [1, 2, 3, 11, 31] and rest["n_probs"] == 1 and rest["post_sampling_probs"] is True
+        # a thinking mark or tool call opener that is a control token (Mistral's [/THINK], [TOOL_CALLS]) is in the text
+        # only when asked for by name; a mark that is a run of tokens by its control tokens (Glimmer's <|eom|>, ...)
+        from metalscope.edit import TOOL_OPENERS
+        assert set(rest["preserved_tokens"]) == {"<think>", "</think>", "[THINK]", "[/THINK]", "<|message|>", "<|eom|>",
+                                                 "<|start|>"} | set(TOOL_OPENERS)
         assert "top_k" not in rest                                      # temperature 0.6: the client's sampling
         assert "max_tokens" not in rest
         reasoning, content, finish, usage, errors = stream_of(r)
@@ -705,7 +810,6 @@ def test_through_the_proxy_a_steer_at_a_layer_llama_server_cannot_steer_is_refus
     """The control vector starts at layer 1: a plan with a vector at layer 0 is a 400 that names the layer and what
     works, before llama-server is asked; the request is not left active."""
     from metalscope import vectors
-    from tests.hosted_helpers import write_norms
     client, seen, mgr = proxied
     config.save_settings(steer=True)
     rng = np.random.default_rng(1)
@@ -713,11 +817,6 @@ def test_through_the_proxy_a_steer_at_a_layer_llama_server_cannot_steer_is_refus
     vectors.save_vector("q2b-llama", vectors.Vector("soccer", vecs, dict(source="test", hc_count=1)))
     write_norms("q2b-llama", [0, 3])
     msg = {"model": "q2b-llama", "messages": [{"role": "user", "content": "hi"}]}
-    # live.MANAGER is the process's: an earlier test's traced request may still be ending (its stand-in capture is
-    # copied on a thread), and would leave mid-test
-    t0 = time.time()
-    while mgr.requests and time.time() - t0 < 10:
-        time.sleep(0.05)
     n, before = len(seen), set(mgr.requests)
     r = client.post("/v1/chat/completions", json=msg, headers={"X-Scope-Steer": "soccer@0.4"})
     assert r.status_code == 400 and len(seen) == n and set(mgr.requests) == before
@@ -764,11 +863,11 @@ def test_the_proxy_tokenizes_as_a_token_prompts_server_does(proxied):
 
 @pytest.mark.parametrize("finish, partial", [
     ("cancelled", None), ("context exceeded", None),
-    ("done; trace stopped: image input", ["llama's trace stopped: image input"]),
+    ("done; trace stopped: routing not read", ["llama's trace stopped: routing not read"]),
 ])
 def test_llama_servers_finish_strings_save_the_trace_whole_unless_it_stopped_partway(tmp_path, finish, partial):
     """END_'s finish names why the reply ended (cancelled, context exceeded): the trace is what was served, whole.
-    `; trace stopped: why` (an image chunk the capture does not record) saves it partial, with why."""
+    `; trace stopped: why` (ms-scope.cpp's ms_stop) saves it partial, with why."""
     config.save_settings(mode="on")
     mgr, t = TraceManager(), tracer()
     mgr.tracers[id(t)] = t
@@ -804,27 +903,27 @@ def test_a_j_lens_asked_for_and_not_read_saves_the_trace_partial_saying_so(tmp_p
         assert Trace.load(read_index()[0]["path"]).meta.get("partial") == partial, rid
 
 
-def test_a_multimodal_prompts_capture_ends_at_once_and_nothing_is_saved_but_why(tmp_path, caplog):
-    """With a projector loaded every prompt is multimodal and has no token list: llama-server writes the header and an
-    end record at once (ms_scope_open), no prompt and no rows. Nothing is saved (nothing was recorded); the log says
-    why, and the request is not left active."""
+def test_a_capture_stopped_before_its_first_step_saves_nothing_but_why(tmp_path, caplog):
+    """A steering file llama-server cannot use (here of another width) is found as the request starts: its capture is
+    the header, the prompt and, once the unsteered reply is done, the end record with the reply and why, no STEP
+    (ms_scope_open). Nothing is saved (nothing was recorded); the log says why, and the request is not left active."""
     config.save_settings(mode="on")
     mgr, t = TraceManager(), tracer()
     mgr.tracers[id(t)] = t
-    mgr.register("rid-m", "on", dict(conversation="c", turn=1))
-    head = list(struct.unpack_from("<10I", CAPTURE.read_bytes(), 8))
-    head[8] = 0                                                         # topk: no rows to size
-    fin = b"unrecorded; trace stopped: multimodal prompt"
-    path = tmp_path / "m.bin"
-    path.write_bytes(b"DS4SCOPE" + struct.pack("<10I", *head) + b"END_" + struct.pack("<III", 8 + len(fin), 0, len(fin))
-                     + fin)
-    run = Run("rid-m", t, path, manager=mgr)
+    mgr.register("rid-w", "on", dict(conversation="c", turn=1))
+    data, why = CAPTURE.read_bytes(), "the steering vectors are 1024 wide, the model 2048"
+    fin = f"done; trace stopped: {why}".encode()
+    end = struct.pack("<IiiI", 2, 11, IM_END, len(fin)) + fin
+    path = tmp_path / "w.bin"
+    path.write_bytes(data[:data.index(b"STEP")] + b"END_" + struct.pack("<I", len(end)) + end)
+    run = Run("rid-w", t, path, manager=mgr)
     run.pump()
-    assert run.reader.prompt is None and run.reader.end.stopped == "multimodal prompt"
+    assert run.reader.prompt and run.reader.end.sampled == [11, IM_END] and run.reader.end.stopped == why
     run.finish(True)
-    mgr.release("rid-m")
-    assert "llama's trace stopped: multimodal prompt" in caplog.text
-    assert read_index() == [] and "rid-m" not in mgr.requests
+    mgr.release("rid-w")
+    mgr.writer.shutdown(wait=True)              # a save under way would be in the index
+    assert f"llama's trace stopped: {why}" in caplog.text
+    assert read_index() == [] and "rid-w" not in mgr.requests
 
 
 # ---------------------------------------------------------------- a MoE model's routing
@@ -870,26 +969,11 @@ def test_a_moe_capture_files_routing_every_reader_takes_with_the_last_layers_pro
     which routes the head's rows only (-1 / NaN on the others). The trace's meta.routing is the family's rule; the live
     stream's reply tokens, the dock's saved routing, the expert tally and the expert map's corpus take it (the tally and
     the corpus per layer: a prompt row still counts at the layers it was routed at)."""
-    import asyncio
     import base64
 
     from metalscope import experts, layout, tally
-    from tests.hosted_helpers import drain
-    config.save_settings(mode="on")
-    mgr = TraceManager()
     t = HostedTracer(HOST, "q36-llama", QwenTok(), "qwen35moe", 3, 1, 4, 2, 4)
-    mgr.tracers[id(t)] = t
-    loop = asyncio.new_event_loop()
-    q = mgr.hub.subscribe(loop, None, experts=True)
-    mgr.register("rid-moe", "on", dict(conversation="c", turn=1, client="pi-1"))
-    run = Run("rid-moe", t, moe_capture(tmp_path / "r.bin"), manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    loop.run_until_complete(asyncio.sleep(0.05))
-    events = drain(loop, q)
-    (entry,) = read_index()
-    tr = Trace.load(entry["path"])
+    entry, tr, events = file_capture(t, moe_capture(tmp_path / "r.bin"), experts=True)
     P, n = 5, 7
     assert entry["experts"] and not tr.meta.get("partial") and tr.prompt_len == P and len(tr.tokens) == n
     assert tr.meta["routing"] == dict(rule="qwen3_5_moe", shared=1, k=2, exact=True, num_experts=4)
@@ -905,8 +989,9 @@ def test_a_moe_capture_files_routing_every_reader_takes_with_the_last_layers_pro
     for i, e in enumerate(tokens):                             # the forward each reply token was fed into: P + i
         assert e["expert_k"] == 2 and e["experts"] == [(3 * (P + i) + l + j) % 4 for l in range(3) for j in range(2)]
         assert e["expert_w"] == [191, 64] * 3
+        assert e["expert_layers"] == [0, 1, 2]
     r = layout.reply_routing(entry["path"])
-    assert (r["start"], r["n"], r["L"], r["k"]) == (0, 2, 3, 2)
+    assert (r["start"], r["n"], r["L"], r["k"], r["layers"]) == (0, 2, 3, 2, [0, 1, 2])
     got = np.frombuffer(base64.b64decode(r["ids"]), "<u2").reshape(2, 3, 2)
     assert got.tolist() == [[[(3 * (P + i) + l + j) % 4 for j in range(2)] for l in range(3)] for i in range(2)]
     acc = tally.Acc()
@@ -914,7 +999,6 @@ def test_a_moe_capture_files_routing_every_reader_takes_with_the_last_layers_pro
     c = experts.build_corpus([tr])
     assert c.n == c.total_positions == n and (c.ids[:2] >= 0).all()
     assert (c.ids[2, :P - 1] == -1).all() and (c.ids[2, P - 1:] >= 0).all()
-    loop.close()
 
 
 @pytest.mark.parametrize("verify", [False, True])
@@ -1000,7 +1084,7 @@ def test_llamas_models_are_its_servable_ggufs_and_starting_one_stops_ds4_first(m
     assert json.loads((HOST.home() / "serving.json").read_text())["name"] == "Qwen3.5-2B-Q4_K_M-llama"
     assert B.strip_ctx(["-ngl", "99", "--ctx-size=4096"], "llama") == (["-ngl", "99"], 4096)
     # Serving it already: nothing starts, and the other engines are stopped all the same (a stale record of ds4's, its
-    # pid another process's by now, is removed there: Pi would ask to switch on every message)
+    # pid another process's by now, is removed there: a front end would ask to switch on every message)
     monkeypatch.setattr(B, "_stop", real_stop)
     monkeypatch.setattr(B, "serving", lambda engine: dict(pid=1, name=name, ctx=8192, ready=True)
                         if engine == "llama" else real_serving(engine))
@@ -1049,12 +1133,12 @@ def test_llama_words_start_stop_and_status_lists_it_beside_ds4(monkeypatch, caps
 
 def test_llama_serve_hands_the_options_to_the_shared_serve_with_its_build(monkeypatch, tmp_path, models_dir):
     from metalscope.hosted import proxy as hosted
-    exe = build.exe(tmp_path / "ll")
+    exe = build.BUILD.exe(tmp_path / "ll")
     exe.parent.mkdir(parents=True)
     exe.write_text("")
     seen = {}
-    monkeypatch.setattr(hosted, "serve", lambda host, gguf, name, port, sport, extra, start: seen.update(
-        host=host.name, port=port, sport=sport, extra=extra, start=start))
+    monkeypatch.setattr(hosted, "serve", lambda host, gguf, name, port, d, sport, extra: seen.update(
+        host=host.name, port=port, d=d, sport=sport, extra=extra))
     cli.main(["llama", "serve", str(models_dir), "--llama-dir", str(tmp_path / "ll"), "--", "-c", "4096"])
     assert (seen["host"], seen["port"], seen["sport"], seen["extra"]) == ("llama", 8011, 8012, ["-c", "4096"])
     with pytest.raises(SystemExit, match="no llama.cpp build: `metalscope llama install`"):
@@ -1063,60 +1147,25 @@ def test_llama_serve_hands_the_options_to_the_shared_serve_with_its_build(monkey
 
 # ---------------------------------------------------------------- the build
 
-GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]
-
-
-def sh(*cmd, cwd=None):
-    return subprocess.run(list(cmd), cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
-
-
 @pytest.fixture
 def llama_src(tmp_path, monkeypatch):
-    """A repository at a base commit, a patch on it, and a stand-in cmake that "builds" build/bin/llama-server from
-    server.cpp (the arguments it got are kept beside it)."""
+    """hosted_helpers.patched_repo with a stand-in cmake that "builds" build/bin/llama-server from server.cpp (the
+    arguments it got are kept beside it)."""
     if shutil.which("git") is None:
         pytest.skip("git")
-    src = tmp_path / "llama-src"
-    src.mkdir()
-    sh(*GIT, "init", "-q", cwd=src)
-    (src / "server.cpp").write_text("base\n")
-    (src / ".gitignore").write_text("/build*\n")
-    sh(*GIT, "add", "-A", cwd=src)
-    sh(*GIT, "commit", "-qm", "base", cwd=src)
-    base = sh("git", "rev-parse", "HEAD", cwd=src)
-    (src / "server.cpp").write_text("base\npatched\n")
-    sh(*GIT, "commit", "-qam", "server: metalscope's scope hooks", cwd=src)
-    patch = tmp_path / "metalscope.patch"
-    patch.write_text(sh("git", "format-patch", "--stdout", f"{base}..HEAD", cwd=src) + "\n")
-    sh(*GIT, "reset", "-q", "--hard", base, cwd=src)
     fake = tmp_path / "cmake"
     fake.write_text('#!/bin/sh\nif [ "$1" = "--build" ]; then mkdir -p "$2/bin" && cp "$2/../server.cpp" '
                     '"$2/bin/llama-server"; else mkdir -p "$4" && echo "$@" > "$4/configured"; fi\n')
     fake.chmod(0o755)
-    monkeypatch.setattr(build, "LLAMA_COMMIT", base)
-    monkeypatch.setattr(build, "PATCH", patch)
     monkeypatch.setattr(build, "cmake", lambda: str(fake))
-    monkeypatch.setenv("METALSCOPE_LLAMA_DIR", str(tmp_path / "built"))
-    return src, patch
+    return patched_repo(tmp_path, monkeypatch, build.BUILD, "server.cpp", {".gitignore": "/build*\n"})
 
 
 def test_install_builds_once_and_again_only_when_the_patch_changes(llama_src, tmp_path):
-    src, patch = llama_src
-    log = []
-    d = build.install(source=str(src), log=log.append)
-    assert d == tmp_path / "built" and build.exe(d).read_text() == "base\npatched\n" and build.current(d)
+    d = tmp_path / "built"
+    check_builds_once(build.BUILD, *llama_src, d)
     configured = (d / "build" / "configured").read_text()
     assert "-DLLAMA_BUILD_SERVER=ON" in configured and "-DGGML_CUDA=ON" not in configured
-    assert build.find_dir() == d and build.drift(d) is None
-    log.clear()
-    build.install(source=str(src), log=log.append)
-    assert log == [f"llama.cpp is built with this metalscope's patch at {d}"]
-    patch.write_text(patch.read_text().replace("+patched", "+patched again"))
-    assert not build.current(d)
-    with pytest.raises(SystemExit, match="metalscope's llama.cpp build is older than this metalscope"):
-        build.find_dir()
-    build.install(source=str(src), log=log.append)
-    assert build.exe(d).read_text() == "base\npatched again\n" and build.current(d)
 
 
 def test_a_hand_made_checkout_is_used_as_it_is_and_doctor_says_how_it_differs(llama_src, tmp_path):
@@ -1126,16 +1175,16 @@ def test_a_hand_made_checkout_is_used_as_it_is_and_doctor_says_how_it_differs(ll
     d = tmp_path / "built"
     sh("git", "clone", "-q", str(src), str(d))
     sh(*GIT, "am", "-q", str(patch), cwd=d)
-    exe = build.exe(d)
+    exe = build.BUILD.exe(d)
     exe.parent.mkdir(parents=True)
     exe.write_text("x")
-    assert build.find_dir() == d and not build.current(d) and build.drift(d) is None
+    assert build.BUILD.find_dir() == d and not build.BUILD.current(d) and build.BUILD.drift(d) is None
     with pytest.raises(SystemExit, match="is a llama.cpp checkout `metalscope llama install` did not make"):
-        build.install(source=str(src), log=lambda *_: None)
+        build.BUILD.install(source=str(src), log=lambda *_: None)
     (d / "server.cpp").write_text("an edit\n")
-    assert build.drift(d) == "1 file changed since its last commit"
+    assert build.BUILD.drift(d) == "1 file changed since its last commit"
     sh(*GIT, "commit", "-qam", "more", cwd=d)
-    assert build.drift(d).startswith("its HEAD is not ") and build.drift(d).endswith(f" + {patch.name}")
+    assert build.BUILD.drift(d).startswith("its HEAD is not ") and build.BUILD.drift(d).endswith(f" + {patch.name}")
 
 
 def test_cuda_is_linux_only():
@@ -1146,6 +1195,35 @@ def test_cuda_is_linux_only():
     else:
         assert "-DGGML_CUDA=ON" in build.configure_args(Path("/x"), cuda=True)
     assert "-DGGML_CUDA=ON" not in build.configure_args(Path("/x"), cuda=False)
+
+
+def test_install_builds_again_when_cuda_changes_and_an_older_stamp_is_a_build_without(llama_src, tmp_path, monkeypatch):
+    """The stamp names --cuda: CPU then CUDA builds again, the same again is nothing, CUDA then CPU builds again with
+    CUDA said off (CMake's cache would keep it on). A stamp from before (no cuda) is a build without, for install and
+    serve. On a Mac --cuda is refused even over a build install would keep."""
+    from types import SimpleNamespace
+
+    from metalscope.hosted.build import STAMP
+    src, _ = llama_src
+    configured = lambda: (d / "build" / "configured").read_text()
+    log = []
+    d = build.BUILD.install(source=str(src), log=log.append)
+    with pytest.raises(SystemExit, match="--cuda is for Linux"):
+        build.BUILD.install(source=str(src), cuda=True, log=log.append)
+    monkeypatch.setattr(build, "sys", SimpleNamespace(platform="linux"))
+    build.BUILD.install(source=str(src), cuda=True, log=log.append)
+    assert "-DGGML_CUDA=ON" in configured() and build.BUILD.current(d, cuda=True) and build.BUILD.current(d)
+    log.clear()
+    build.BUILD.install(source=str(src), cuda=True, log=log.append)
+    assert log == [f"llama.cpp is built with this metalscope's patch at {d}"]
+    build.BUILD.install(source=str(src), log=log.append)
+    assert "-DGGML_CUDA=OFF" in configured() and build.BUILD.current(d, cuda=False)
+    stamp = json.loads((d / STAMP).read_text())
+    (d / STAMP).write_text(json.dumps({k: v for k, v in stamp.items() if k != "cuda"}))
+    log.clear()
+    build.BUILD.install(source=str(src), log=log.append)
+    assert log == [f"llama.cpp is built with this metalscope's patch at {d}"]
+    assert build.BUILD.find_dir() == d and not build.BUILD.current(d, cuda=True)
 
 
 def test_the_shipped_patch_is_llama_cpps_format_patch_with_its_licence():
@@ -1176,15 +1254,8 @@ def test_an_attn_subscriber_joining_mid_request_gets_the_prompt_once():
     late = hub.subscribe(loop, None, attn=True)
     streamer.on_step(rt, {}, tracer)
     streamer.on_step(rt, {}, tracer)
-    loop.run_until_complete(asyncio.sleep(0.01))
-
-    def prompts(q):
-        out = []
-        while not q.empty():
-            e = q.get_nowait()
-            out += [e] if e["type"] == "prompt" else []
-        return out
-    got = {name: prompts(q) for name, q in (("first", first), ("plain", plain), ("late", late))}
+    got = {name: [e for e in drain(loop, q) if e["type"] == "prompt"]
+           for name, q in (("first", first), ("plain", plain), ("late", late))}
     assert [len(got[k]) for k in ("first", "plain", "late")] == [1, 0, 1]
     assert got["late"][0]["n"] == 3 and got["late"][0]["rid"] == "r1"
     loop.close()

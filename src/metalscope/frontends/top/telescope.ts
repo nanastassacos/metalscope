@@ -8,14 +8,14 @@
  * with the tube's layers (`want`) coming in or going out (`stretchFrames`).
  */
 
-import { visibleWidth } from "@earendil-works/pi-tui";
-import { ansiInverse, bold, centre, clean, cut, lensSettle, lpadTo, padTo, showWord } from "./draw.ts";
+import { matchesKey, visibleWidth } from "@earendil-works/pi-tui";
+import { type PanelTheme, ansiInverse, bold, centre, clean, cut, lensSettle, lpadTo, padTo, showWord } from "./draw.ts";
 import { pushLayer } from "./steer.ts";
 import { type LensTop, type TokenEvent, lensP } from "./state.ts";
 
 export type LensName = "jlens" | "logit";
 type Lens = [number, number, string][];
-type LensTok = Pick<TokenEvent, "id" | "text" | "lens" | "lens_by" | "lens_logit" | "top" | "top_logit" | "n_layers">;
+type LensTok = Pick<TokenEvent, "id" | "text" | "lens" | "lens_by" | "lens_logit" | "top" | "top_logit" | "n_layers"> & Partial<Pick<TokenEvent, "p">>;
 
 /** The lens LENS looks through for `t`: the logit lens where `view` asks for it and the token has one, else its
  * main lens (the J-lens where one was on). `top1` each read layer's top word; `top` the top 3s, where sent. */
@@ -31,11 +31,20 @@ export const bothLenses = (t: LensTok) => !!(t.lens?.length && t.lens_logit?.len
 export const readLayers = (t: LensTok) => [...new Set([...(t.lens ?? []), ...(t.lens_logit ?? [])].map(([l]) => l))].sort((a, b) => b - a);
 export const depthOf = (t: LensTok) => Math.max(t.n_layers ?? 0, ...readLayers(t).map((l) => l + 1));
 
-/** The eyepiece's words for `t` at layer `fl`: the top 3 where sent (p each), else the top word alone. */
+/** The written token's probability at layer `l` through lens `by`: at the logit lens's last layer (the model's
+ * output) the token's own (`p`, as TOKENS shows it), else the stream's byte `b` (lensP). */
+const wroteP = (t: LensTok, by: LensName | undefined, l: number, b: number) =>
+	by === "logit" && l === depthOf(t) - 1 && t.p != null ? t.p : lensP(b);
+
+/** The eyepiece's words for `t` at layer `fl`: the top 3 where sent (p each; the written token's wroteP), else the top
+ * word alone. */
 export function eyepiece(t: LensTok, view: LensName | undefined, fl: number): { id: number; text: string; p?: number | null }[] {
-	const { top1, top } = lensOf(t, view), r = top ? top.l.indexOf(fl) : -1;
+	const { by, top1, top } = lensOf(t, view), r = top ? top.l.indexOf(fl) : -1;
 	if (r < 0) return top1.filter(([l]) => l === fl).map(([, id, text]) => ({ id, text }));
-	return [0, 1, 2].map((k) => ({ id: top!.id[r * 3 + k], text: top!.w[r * 3 + k], p: lensP(top!.p[r * 3 + k]) })).filter((x) => x.id >= 0);
+	return [0, 1, 2].map((k) => {
+		const id = top!.id[r * 3 + k], b = top!.p[r * 3 + k];
+		return { id, text: top!.w[r * 3 + k], p: id === t.id ? wroteP(t, by, fl, b) : lensP(b) };
+	}).filter((x) => x.id >= 0);
 }
 
 /** A line of the tube: its layers (`ls`, deep first) in section `sec` (0 the widest, 2 the narrowest). */
@@ -121,6 +130,15 @@ function tail(s: string, w: number): string {
 	return out;
 }
 
+/** A one-line field's key (LENS's word edit, top's `:` line): ⌫ drops its last character, a key `ok` takes is typed at
+ * its end; undefined for any other key. */
+export function fieldKey(field: string, data: string, ok: RegExp): string | undefined {
+	if (matchesKey(data, "backspace")) return [...field].slice(0, -1).join("");
+	return ok.test(data) ? field + data : undefined;
+}
+/** A field as typed, `w` columns: its end that fits, bold, then the cursor. */
+export const fieldShown = (theme: PanelTheme, s: string, w: number) => bold(theme, tail(s, w - 1)) + ansiInverse(" ");
+
 /** Words seen through a fogged lens: each character as wide as it shows (a grapheme: combining marks, ZWJ sequences
  * and modifiers are one) becomes that many ▒ (level 1) or ░ (2), spaces kept; exactly as wide as `s`. */
 export function fog(s: string, lvl: number): string {
@@ -156,7 +174,7 @@ export interface Frame {
 
 /** The turret: "J-lens ◉────○ logit", the lens in use bright, the other faint; `at` 0 (J-lens) .. 4 (logit); `short`
  * "J-lens ◉─○ logit" (LENS's step needs the room). One lens recorded: its name alone. */
-export function turret(theme: any, t: LensTok, view: LensName | undefined, at?: number, short = false): string {
+export function turret(theme: PanelTheme, t: LensTok, view: LensName | undefined, at?: number, short = false): string {
 	const by = lensOf(t, view).by;
 	const bright = (s: string) => theme.fg("lens", bold(theme, s));
 	if (!bothLenses(t)) return bright(by === "logit" ? "logit" : by === "jlens" ? "J-lens" : "lens");
@@ -170,11 +188,11 @@ export function turret(theme: any, t: LensTok, view: LensName | undefined, at?: 
  * fit, its shallow end goes first and a dim line says how many layers are left out. `focus`: the layer focused. A
  * token no lens read: the outline over the step's layers (`want`), the eyepiece empty, the tube's lines faint; without
  * them, one line says so. */
-export function telescope(theme: any, t: LensTok, sel: number, w: number, room: number, f: Frame = {}): { lines: string[]; focus: number | null } {
+export function telescope(theme: PanelTheme, t: LensTok, sel: number, w: number, room: number, f: Frame = {}): { lines: string[]; focus: number | null } {
 	const dim = (s: string) => theme.fg("dim", s), acc = (s: string) => theme.fg("lens", s);   // the tube: the lens colour
 	if (w < MIN_WIDTH) return { lines: [dim(`needs ${MIN_WIDTH} columns`)], focus: null };
 	if (room < MIN_LINES) return { lines: room > 0 ? [dim(`needs ${MIN_LINES} lines: a taller terminal shows the lens`)] : [], focus: null };
-	const { top1, top } = lensOf(t, f.view);
+	const { by, top1, top } = lensOf(t, f.view);
 	if (!top1.length && !f.want) return { lines: [dim("no lens read for this token")], focus: null };
 	const n = depthOf(t);
 	const marks = (f.steer ?? []).filter((l) => l >= 0 && l < n);
@@ -210,7 +228,7 @@ export function telescope(theme: any, t: LensTok, sel: number, w: number, room: 
 			const room = wordW - visibleWidth(old) - (field ? 4 : 9);
 			const at = visibleWidth(typed) + visibleWidth(tag) <= room ? dim(tag) : "";
 			cells = mark("▸") + dim(`\x1b[9m${old}\x1b[29m`) + mark(field ? " → " : " removed") +
-				bold(theme, tail(typed, wordW - visibleWidth(old) - 4)) + ansiInverse(" ") + at;
+				fieldShown(theme, typed, wordW - visibleWidth(old) - 3) + at;
 		}
 		out.push(acc("│") + cells + " ".repeat(Math.max(0, wordW + 1 - visibleWidth(cells))) + dim(ps) + "  " + acc("│"));
 	}
@@ -237,7 +255,7 @@ export function telescope(theme: any, t: LensTok, sel: number, w: number, room: 
 		else {
 			const fogged = i >= sharp ? lvl : 0, at = byLayer.get(l)!, hit = at.id === t.id;
 			const tr = top ? top.l.indexOf(l) : -1;
-			const p = tr >= 0 ? pc(lensP(top!.wp[tr])) : "";
+			const p = tr >= 0 ? pc(wroteP(t, by, l, top!.wp[tr])) : "";
 			const word = fog(centre(showWord(at.text), mid), fogged), ps = fog(lpadTo(p, 4), fogged);
 			body = l === fl ? acc(bold(theme, ansiInverse(`${lab} ${word} ${ps}`)))
 				: (s ? theme.fg("success", bold(theme, lab)) : dim(lab)) + " " + (hit ? theme.fg("success", s ? bold(theme, word) : word) : dim(word)) + " " +

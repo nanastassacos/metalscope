@@ -23,7 +23,7 @@ import numpy as np
 
 from .. import config, models, routing
 from ..hooks import add_hook
-from ..jlens.fit import PREFIX_CHUNK, _arrays
+from ..jlens.fit import PREFIX_CHUNK, cache_arrays
 from . import END_TOKENS, NEXT_TOP, SINK, Engine, NextLp, Shape, Tokenizer, checked, hc_of
 
 PREFILL_CHUNK = PREFIX_CHUNK  # generate's prompt tokens per prefill forward (only longer prompts are split)
@@ -161,13 +161,13 @@ class MlxEngine(Engine):
         Every layer call is counted (adapters.visit_counter), so a layer run several times a token (Inkling 2) is
         grabbed at the visit asked."""
         from ..adapters import visit_counter
-        from ..adapters.qwen4_exp import _apply_write
+        from ..adapters.qwen4_exp import apply_write
         grabbed, removers, want, visit = {}, [], set(grab or ()), visit_counter(self.model)
         for i, layer in enumerate(self.layers if want else ()):
             def hook(_m, _a, _k, out, i=i):
                 if (l := visit(i)) in want:
                     h = out[0] if isinstance(out, tuple) else out
-                    grabbed[l] = _apply_write(out) if isinstance(out, tuple) and len(out) == 3 else h
+                    grabbed[l] = apply_write(out) if isinstance(out, tuple) and len(out) == 3 else h
             removers.append(add_hook(layer, hook))
         m = self.model
         try:
@@ -223,11 +223,12 @@ class MlxEngine(Engine):
         from ..adapters.generic import vocab_size
         return vocab_size(self.model) * 8 * (rows + TOP_ROWS)
 
-    def next_logprobs(self, ids, start, lookup=True, run=None, rows=None):
+    def next_logprobs(self, ids, start, lookup=True, *, run=None, rows=None, stop=None, fed=None):
         """In chunks of ``rows`` (default lookup_chunk()) through one fresh cache of its own (rows before ``start - 1``
         only fill it: their logits are never computed). ``run(fn)`` runs each chunk (oMLX: on its engine's executor,
         between its own steps; default: here); with ``lookup`` False each lookup module's output is zeroed inside it
-        only. Each row's top choices are picked inside its chunk: no [rows, vocab] array outlives one."""
+        only. Each row's top choices are picked inside its chunk: no [rows, vocab] array outlives one. ``stop`` and
+        ``fed`` are a hosted engine's: unused here (``run`` can call a reading off between chunks)."""
         if not 0 < start < len(ids):
             raise ValueError(f"start {start} is not inside the {len(ids)} ids")
         if not lookup and not self.lookups:
@@ -248,12 +249,12 @@ class MlxEngine(Engine):
                     r()
             a, b = max(lo, start - 1), min(hi, len(ids) - 1)       # rows read: their next token is in ids
             if a >= b:
-                mx.eval(_arrays([c.state for c in cache]))
+                mx.eval(cache_arrays([c.state for c in cache]))
                 return None
             z = getattr(out, "logits", out)[0, a - lo:b - lo].astype(mx.float32)
             lse = mx.logsumexp(z, axis=-1)
             lp = mx.take_along_axis(z, mx.array(ids[a + 1:b + 1])[:, None], axis=-1)[:, 0] - lse
-            mx.eval(z, lse, lp, _arrays([c.state for c in cache]))
+            mx.eval(z, lse, lp, cache_arrays([c.state for c in cache]))
             # The NEXT_TOP likeliest a row, TOP_ROWS rows at a time: argpartition's [rows, vocab] indices stay small.
             k, tops = min(NEXT_TOP, z.shape[-1]), []
             for s in range(0, z.shape[0], TOP_ROWS):
@@ -285,7 +286,7 @@ class MlxEngine(Engine):
             start = 0
             while len(ids) - start > PREFILL_CHUNK:
                 self.model(mx.array([ids[start:start + PREFILL_CHUNK]]), cache=cache)
-                mx.eval(_arrays([c.state for c in cache]))
+                mx.eval(cache_arrays([c.state for c in cache]))
                 start += PREFILL_CHUNK
             out = self.model(mx.array([ids[start:]]), cache=cache)
             for _ in range(max_tokens):

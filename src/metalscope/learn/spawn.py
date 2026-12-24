@@ -1,5 +1,5 @@
 """Starting a job from the server: ``metalscope concept learn|calibrate`` or ``jlens learn`` with ``--job``,
-detached in its own session (so it outlives the server and Pi) under the repository's interpreter, once no other
+detached in its own session (so it outlives the server) under the repository's interpreter, once no other
 job runs and the GPU is free; each raises ValueError with a readable reason when it cannot start.
 """
 from __future__ import annotations
@@ -46,7 +46,7 @@ def repo_python() -> Path:
 def learn(name: str, description: str, model_name: str, writer: Optional[str] = None, engine: Optional[str] = None,
           url: Optional[str] = None, strengths: Optional[list[float]] = None, corpus: Optional[str] = None) -> dict:
     """Start ``concept learn`` as a detached process (its own session, so it
-    outlives the server and Pi) and return ``{job, pid}``: on ``engine`` (mlx, a
+    outlives the server) and return ``{job, pid}``: on ``engine`` (mlx, a
     copy on oMLX; a hosted engine's name, the model it serves: ds4, llama; default the command's auto),
     asking the server at ``url`` (the one that started it). What it learns from,
     and what it refuses, is ``plan.learn_plan``'s (ValueError with its reason);
@@ -76,7 +76,7 @@ def calibrate(name: str, model_name: str, url: Optional[str] = None) -> dict:
         raise ValueError("name the concept to calibrate")
     check_name(name)
     if not models.profile_path(model_name, name).exists():
-        raise ValueError(f"{name} has no profile for {model_name}: /concept list shows the profiled concepts")
+        raise ValueError(f"{name} has no profile for {model_name}: metalscope concept list shows the profiled concepts")
     job = new_job_id(name, "calibrate")
     return _launch(job, ["concept", "calibrate", name, model_name] + (["--url", url] if url else []),
                    "calibrate", name, model_name)
@@ -84,7 +84,7 @@ def calibrate(name: str, model_name: str, url: Optional[str] = None) -> dict:
 
 def lens_learn_plan(model_name: str, model_path: Optional[str], until: Optional[str] = None, windows: Optional[int] = None,
                     source: Optional[str] = None, now: Optional[float] = None) -> dict:
-    """What ``/jlens learn`` would do, for its confirm text: the deadline, the memory it waits for, the estimated
+    """What ``jlens learn`` would do, for a confirm text: the deadline, the memory it waits for, the estimated
     minutes a window and windows by the deadline (``F.fit_estimate``), the corpus (its kind and, when its files are at
     hand, its id and the windows an earlier fit of this model on it got through: those resume), and the lens
     directory it writes. ValueError for a bad time, count or path."""
@@ -132,17 +132,17 @@ def lens_learn(model_name: str, source: Optional[str] = None, until: Optional[st
     plan = lens_learn_plan(model_name, None, until, windows, source)
     args = ["jlens", "learn", model_name] + ([plan["source"]] if plan["source"] else [])
     args += (["--until", until] if until else []) + (["--windows", str(windows)] if windows else []) + (["--fresh"] if fresh else [])
-    return _launch(lens_job_id(model_name, "lens-learn"), args, "lens-learn", model_name, model_name, until=until,
+    return _launch(lens_job_id(model_name), args, "lens-learn", model_name, model_name, until=until,
                    windows=windows, source=plan["source"])
 
 
 def _launch(job: str, args: list[str], kind: str, name: str, model_name: str, **fields) -> dict:
-    """Run ``metalscope ARGS --job JOB --origin pi`` detached in the repository's interpreter, once no other job runs
-    and the GPU is free and no backend switch is under way (ValueError else), with a first state until the job writes
-    its own. The check, the job's lock and that first state are one step under ``launch.lock`` and the switch lock
-    (backends.switching), so of two starters at once only one starts, and a switch sees the job."""
+    """Run ``metalscope ARGS --job JOB --origin server`` detached in the repository's interpreter, once no other job
+    runs and the GPU is free and no backend switch is under way (ValueError else), with a first state until the job
+    writes its own. The check, the job's lock and that first state are one step under ``launch.lock`` and the switch
+    lock (backends.switching), so of two starters at once only one starts, and a switch sees the job."""
     d = job_dir(job)
-    cmd = [str(repo_python()), "-m", "metalscope.cli", *args, "--job", job, "--origin", "pi"]
+    cmd = [str(repo_python()), "-m", "metalscope.cli", *args, "--job", job, "--origin", "server"]
     env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
     env.update(PYTHONUNBUFFERED="1")
     if CHECKOUT:                         # an installed metalscope is on its interpreter's path already
@@ -151,7 +151,7 @@ def _launch(job: str, args: list[str], kind: str, name: str, model_name: str, **
     # without one (an older run's pid in a reused folder may be another process's by now).
     stub = dict(dict(kind=kind, name=name, description=None, model=model_name), **fields)
     stub.update(job=job, phase="starting", progress=0.0, started=time.time(), updated=time.time(), pid=None, log=[],
-                outcome=None, origin="pi")
+                outcome=None, origin="server")
     from ..backends import switching
     with config.file_lock(learn_dir() / "launch.lock"), switching(wait=False):
         why = busy()

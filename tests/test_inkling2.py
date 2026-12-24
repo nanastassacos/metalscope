@@ -1,4 +1,4 @@
-"""Inkling 2's adapter (adapters/inkling2.py) on a tiny stand-in with the call structure of oMLX 0.8.3's model
+"""Inkling 2's adapter (adapters/inkling2.py) on a tiny stand-in with the call structure of oMLX's model
 (omlx/patches/inkling2/model.py, vlm.py): a text model whose ``_schedule`` visits its core layers three times (each
 later pass restarting from the prelude's output, handed the pass before's blocks and sum as its bank), layers called as
 ``layer(h, blocks, cache=, bank=, tau=)`` that append a block's unit-RMS incoming sum to ``blocks`` and return its
@@ -9,11 +9,10 @@ a ``language_model`` that is not a module, served through a wrapper like oMLX's 
 by ``visit_caches``: a sliding visit one entry (its key window, then its conv states), a full-attention visit a KVCache
 and its conv states; the full-attention visits share one ``tau`` from the first one's cache offset; each visit reads its
 own cache (a causal sum over the positions so far, a short conv). Like model.py, this module has the ``_unit_rms``,
-``kernels`` (and 0.8.4's other modules with kernels) and ``_COMPILED_MAX_TOKENS`` a fit swaps, and the row-exact flag
+``kernels`` (and its other modules with kernels) and ``_COMPILED_MAX_TOKENS`` a fit swaps, and the row-exact flag
 (``is_row_exact_armed``).
 
-The ``served`` fixture runs each test on 0.8.3's layout and on 0.8.4's (``LAYOUT``): its second half calls
-``_post_attn``, whose MLP mix is a fused kernel's (no call of ``mlp_input``), then the MoE's ``unreduced`` on its input
+The second half calls ``_post_attn``, whose MLP mix is a fused kernel's (no call of ``mlp_input``), then the MoE's ``unreduced`` on its input
 and the float32 copy the router reads (``x32``, the input cast, as oMLX's kernel writes it); its text model takes its embeddings and captures
 with no default and runs LoopCD's visits after the schedule when ``_reference_visits`` names them."""
 
@@ -48,9 +47,8 @@ CONFIG = dict(model_type="inkling2_loop", text_config=dict(
     hidden_size=D, num_hidden_layers=N_LAYERS, n_layers_per_attn_res_block=BLOCK,
     loop_config=dict(core_start=CORE[0], core_end=CORE[1], num_passes=PASSES)))
 _COMPILED_MAX_TOKENS = 16
-kernels = NS(mx=mx, nax_attention=NS())   # what oMLX's kernels.py calls mlx.core, and 0.8.4's NAX attention
-fused, verify_experts, expert_mma = NS(mx=mx), NS(mx=mx), NS(mx=mx)   # 0.8.4's other modules with kernels
-LAYOUT = ["0.8.3"]
+kernels = NS(mx=mx, nax_attention=NS())   # what oMLX's kernels.py calls mlx.core, and its NAX attention
+fused, verify_experts, expert_mma = NS(mx=mx), NS(mx=mx), NS(mx=mx)   # its other modules with kernels
 SHORT = mx.array([[3, 17, 5, 42, 9]])                                    # <= 16 tokens: the compiled second half
 LONG = mx.array([[(7 * i + 3) % V for i in range(20)]])                  # > 16: plain
 RECORD = [False]
@@ -109,7 +107,7 @@ class Inkling2MoE(nn.Module):
     def __call__(self, x):                      # float32 out: the caller rounds it, as oMLX's
         return self.unreduced(x)
 
-    def unreduced(self, x, x32=None):           # 0.8.4's layer calls this, not the block
+    def unreduced(self, x, x32=None):           # the layer calls this, not the block
         flat = x.reshape(-1, x.shape[-1])
         inds, w = self.route(flat, None if x32 is None else x32.reshape(-1, x.shape[-1]))
         if RECORD[0]:
@@ -169,11 +167,18 @@ class Inkling2Layer(nn.Module):
         self._post_compiled = mx.compile(lambda *a: cls._post(layer, *a))
         self._post_exact = mx.compile(lambda *a: cls._post(layer, *a))
 
-    def _post(self, out, gate, h, mlp_blocks):
+    def _post_attn(self, out, gate, h, mlp_blocks):
+        """The MoE's input mixed and normed as a fused kernel does (the mix's arithmetic, no call of ``mlp_input``), in the
+        activations' dtype with its float32 copy (that value, cast: oMLX's kernel writes ``float(o)`` of its output,
+        ``out_dtype=h.dtype``), which the router reads."""
         residual = out if self.is_boundary else h + out
-        y = self.mlp_input(mlp_blocks, _unit_rms(residual.astype(mx.float32)))[:, :, 0]
-        m = self.mlp(self.mlp_norm(y).astype(h.dtype))
-        return (residual + gate * m).astype(h.dtype)
+        y = AttnResQuery.__call__(self.mlp_input, mlp_blocks, _unit_rms(residual))[:, :, 0]
+        x = self.mlp_norm(y).astype(h.dtype)
+        return residual, x, x.astype(mx.float32), None
+
+    def _post(self, out, gate, h, mlp_blocks):
+        residual, x, x32, _ = self._post_attn(out, gate, h, mlp_blocks)
+        return (residual + gate * self.mlp.unreduced(x, x32)).astype(h.dtype)
 
     def __call__(self, h, blocks, cache=None, bank=None, tau=None):
         kv, state = cache if cache is not None else (None, None)
@@ -200,22 +205,6 @@ class Inkling2Layer(nn.Module):
         return post(out, mx.array(0.5), h, blocks)
 
 
-class Inkling2Layer084(Inkling2Layer):
-    """0.8.4's second half: ``_post_attn`` mixes and norms the MoE's input as a fused kernel does (the mix's arithmetic,
-    no call of ``mlp_input``) and returns it in the activations' dtype with its float32 copy (that value, cast: oMLX's
-    kernel writes ``float(o)`` of its output, ``out_dtype=h.dtype``), which the router reads."""
-
-    def _post_attn(self, out, gate, h, mlp_blocks):
-        residual = out if self.is_boundary else h + out
-        y = AttnResQuery.__call__(self.mlp_input, mlp_blocks, _unit_rms(residual))[:, :, 0]
-        x = self.mlp_norm(y).astype(h.dtype)
-        return residual, x, x.astype(mx.float32), None
-
-    def _post(self, out, gate, h, mlp_blocks):
-        residual, x, x32, _ = self._post_attn(out, gate, h, mlp_blocks)
-        return (residual + gate * self.mlp.unreduced(x, x32)).astype(h.dtype)
-
-
 class Inkling2TextModel(nn.Module):
     def __init__(self):
         super().__init__()
@@ -223,13 +212,12 @@ class Inkling2TextModel(nn.Module):
                        loop_config=CONFIG["text_config"]["loop_config"])     # TextArgs' fields read here
         self.embed = nn.Embedding(V, D)
         self.embed_norm = nn.RMSNorm(D)
-        self.layers = [(Inkling2Layer084 if LAYOUT[0] == "0.8.4" else Inkling2Layer)(i) for i in range(N_LAYERS)]
+        self.layers = [Inkling2Layer(i) for i in range(N_LAYERS)]
         self.final_input = AttnResQuery()
         self.norm = nn.RMSNorm(D)
         self._schedule = SCHEDULE
         self._core_start = CORE[0]
-        if LAYOUT[0] == "0.8.4":
-            self._reference_visits = ()                     # LoopCD's (off)
+        self._reference_visits = ()                         # LoopCD's (off)
 
     def cache_layout(self):
         layout, entry = [], 0
@@ -246,8 +234,8 @@ class Inkling2TextModel(nn.Module):
         return [(None if kv is None else cache[kv], cache[state]) for kv, state in layout]
 
     def __call__(self, inputs, cache=None, input_embeddings=None, capture=None, fail_at=None, grab=None):
-        if LAYOUT[0] == "0.8.4" and (input_embeddings, capture) == (None, None):
-            raise TypeError("0.8.4's text model takes input_embeddings and capture with no default")
+        if (input_embeddings, capture) == (None, None):
+            raise TypeError("oMLX's text model takes input_embeddings and capture with no default")
         h = self.embed_norm(self.embed(inputs))
         visits = [None] * len(self._schedule) if cache is None else self.visit_caches(cache)
         blocks, prelude, bank, tau, first_pass = [], None, None, None, None
@@ -269,7 +257,7 @@ class Inkling2TextModel(nn.Module):
             if grab is not None:
                 grab.append((list(blocks), h, live))
         out = self.readout(h, blocks)
-        if getattr(self, "_reference_visits", ()):           # LoopCD: the layers past the loop again, from pass 0's
+        if self._reference_visits:           # LoopCD: the layers past the loop again, from pass 0's
             h, blocks = first_pass
             for idx, _ in self._reference_visits:
                 h = self.layers[idx](h, blocks)
@@ -326,20 +314,18 @@ class Served(nn.Module):                 # oMLX's VLMModelAdapter: what the engi
 
 
 def own(tm, ids, cache=None, **kw):
-    """The text model's own call, as oMLX's model calls it (0.8.4: no defaults)."""
+    """The text model's own call, as oMLX's model calls it (no defaults)."""
     return tm(ids, cache, None, {}, **kw)
 
 
-@pytest.fixture(params=["0.8.3", "0.8.4"])
-def served(request):
-    LAYOUT[0] = request.param
+@pytest.fixture
+def served():
     mx.random.seed(0)
     s = Served(Model())
     mx.eval(s._vlm_model.parameters())      # a private attribute: not in s.parameters(); a route's thread reads them
     yield s
     ROUTED.clear()
     RECORD[0] = ROW_EXACT[0] = False
-    LAYOUT[0] = "0.8.3"
 
 
 def run(session, served, ids, **kw):
@@ -367,7 +353,7 @@ def visits_state(served, ids):
 def test_it_matches_inkling_and_generic_does_not_win(served):
     from tests.helpers import tiny_llama
     assert adapters.find_adapter(served) is inkling2 and adapters.find_adapter(served._vlm_model) is inkling2
-    assert generic.matches(served)                          # generic would take it, and fail as it did live:
+    assert generic.text_model(served) is served._vlm_model.model    # generic would take it, and fail as it did live:
     with pytest.raises(TypeError):
         generic.install(CaptureSession(CaptureConfig(logits_topk=3)), served)
     assert adapters.find_adapter(tiny_llama()) is generic
@@ -539,7 +525,7 @@ def test_the_mlx_engine_reads_and_steers_by_visit(served):
     _, steered = engine.residuals([ids], [2, 6, 10], adds={10: add})
     np.testing.assert_allclose(steered[0, :2], last[0, :2], rtol=1e-5, atol=1e-5)    # visits 2 and 6: untouched
     np.testing.assert_allclose(steered[0, 2], last[0, 2] + add, rtol=1e-4, atol=1e-4)
-    from metalscope.hooks import is_hooked
+    from tests.helpers import is_hooked
     assert not any(is_hooked(l) for l in served._vlm_model.model.layers)
 
 
@@ -626,6 +612,30 @@ def test_a_forward_that_raises_leaves_the_next_one_right(served):
         assert sorted(first.tolist()) == sorted(recs[("router_ids", v)][0, 0].tolist())
 
 
+@pytest.mark.parametrize("longer", [False, True])
+def test_a_forward_that_raised_leaves_no_reads_to_the_next_requests_forward(served, longer):
+    """A forward that raised part way never reaches its step's end; the scheduler's clear_rows follows, then another
+    request's forward: the reads its visits carried are not filed with that one's (one read share a visit, and no
+    stack of two lengths)."""
+    session = CaptureSession(CaptureConfig(router=True))
+    errors = []
+    session.on_error = errors.append
+    adapters.install(session, served)
+    RECORD[0] = True
+    session.set_rows([0], ["failed"])
+    with pytest.raises(RuntimeError):
+        served(SHORT, fail_at=5)
+    session.set_rows([])                                    # the scheduler's clear_rows
+    assert session.carry == {}
+    session.set_rows([0], ["next"])
+    served(mx.concatenate([SHORT, SHORT[:, :2]], axis=1) if longer else SHORT)
+    mx.eval(session.pending_arrays())
+    session.end_step()
+    shares = [r.layer for r in session.drain() if r.kind == "resid_read_share"]
+    session.close()
+    assert not errors and shares and len(shares) == len(set(shares))
+
+
 def test_the_lens_reads_logits_from_hidden_of_the_final_norm(served):
     session = CaptureSession(CaptureConfig())
     adapters.install(session, served)
@@ -686,7 +696,7 @@ def test_the_fit_forward_switches_the_kernels_only_while_it_runs(served, monkeyp
     served_now = lambda: now() == real and lookup._nax_host is None  # noqa: E731
     seen = []
     # The kernels' device is asked only of the fit's stand-in for mlx.core (as served it is the machine's: the GPU, or
-    # the CPU where a test run has no Metal); 0.8.4's other kernel modules and NAX attention switched with them.
+    # the CPU where a test run has no Metal); its other kernel modules and NAX attention switched with them.
     remove = add_hook(tm.layers[3], lambda *_: seen.append((
         me.kernels.mx is mx, None if me.kernels.mx is mx else me.kernels.mx.default_device() == mx.cpu,
         me._COMPILED_MAX_TOKENS, me._unit_rms is real[0], lookup._nax_host,
@@ -808,7 +818,7 @@ def test_concepts_steer_whole_replies_and_a_word_steers_as_the_edit(served, home
     tracer = ModelTracer(served, "inkling-test", Tok())
     assert tracer._load_lens() is None                      # no lens yet: logit lens
     assert tracer.layer_count() == VISITS and max(tracer._capture_config().logit_lens_layers) == VISITS - 1
-    # A lens as /jlens learn leaves it, J [D, n * D] a visit: the tracer reads it.
+    # A lens as jlens learn leaves it, J [D, n * D] a visit: the tracer reads it.
     jlens.save(jlens.Lens({v: 0.3 * mx.random.normal((D, n * D), key=mx.random.key(v)) for v, n in enumerate(SOURCES[:-1])},
                           dict(checkpoint="inkling-test")), jlens.lenses_dir("inkling-test") / "inkling-test-learned")
     setup = tracer._load_lens()
@@ -904,27 +914,6 @@ def test_a_fit_forward_after_a_prefix_is_the_models_own(served, monkeypatch):
     with inkling2.differentiable(served) as (_, forward):
         np.testing.assert_array_equal(np.array(tm.norm(forward(ids, cache))), want)
         assert not np.allclose(np.array(tm.norm(forward(ids))), want, atol=1e-2)
-
-
-def test_an_older_omlxs_inkling_2_is_refused():
-    """oMLX 0.8.1 and 0.8.2's text model (no ``visit_caches``: a cache entry a visit, each layer its own tau): every
-    adapter call says Inkling 2 needs 0.8.3, where generic's adapter would read it wrong."""
-    class Inkling2TextModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.layers = [nn.Linear(D, D)]
-            self._schedule = ((0, 0),)
-
-    class Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = Inkling2TextModel()
-
-    old = Model()
-    for call in (lambda: adapters.install(CaptureSession(CaptureConfig()), old), lambda: adapters.layer_count(old),
-                 lambda: adapters.visit_counter(old)):
-        with pytest.raises(ValueError, match="Inkling 2 needs oMLX 0.8.3 or newer"):
-            call()
 
 
 def writes_and_reads(served, ids):
@@ -1066,13 +1055,11 @@ def test_inkling_writes_and_reads_reach_the_trace_and_the_live_stream_under_mtp(
 
 
 def test_loopcds_calls_are_counted_and_neither_recorded_nor_steered(served):
-    """oMLX 0.8.4's LoopCD runs the layers past the loop again after the schedule, from the first pass's output, for the
+    """LoopCD runs the layers past the loop again after the schedule, from the first pass's output, for the
     logits' contrast: those calls are counted (the next forward's visits stay in step) and named no visit. Each visit is
     recorded once, as without LoopCD, and a steer at a visit past the loop lands on that visit's call alone."""
     from metalscope import steer
     from metalscope.hooks import add_hook
-    if LAYOUT[0] != "0.8.4":
-        pytest.skip("LoopCD is 0.8.4's")
     tm = served._vlm_model.model
     want = visits_state(served, LONG)                                   # LoopCD off
     tm._reference_visits = tuple((i, 0) for i in range(CORE[1], N_LAYERS))

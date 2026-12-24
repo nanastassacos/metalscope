@@ -3,24 +3,30 @@
  * /scope/api/lookup reads the reply again with and without the model's engram (its n-gram lookup; lookup.py). The
  * reply text and MAP then show the tokens it helped in one blue, brighter by how much; the cursor's engram (the tokens
  * before it that the engram looked up) on a block of the blue and the cursor's token, the one that predicted,
- * underlined (in MAP white); the title line says what was looked up and both probabilities, and TOKENS the token's top choices
- * without and with the engram. As the mode opens, a sweep reads the reply once without and once with (Sweep); while
- * the server reads it, the title line shows how far (lookupBar), and g again calls it off.
+ * underlined (in MAP white); asked for the session, MAP's earlier replies of the conversation the same blue, any other
+ * dimmer than quiet (keptShade); the title line says what was looked up and both probabilities, and TOKENS the token's
+ * top choices without and with the engram. As the mode opens, a sweep reads the reply (full size, all of MAP) without
+ * and with until the answer comes, then once with it (Sweep); while the server reads it, the title line shows how far
+ * (lookupBar), and g again calls it off.
  */
 
 import { type MapPaint, keepRow, ruleText, title } from "./board.ts";
 import type { DockHost } from "./dock.ts";
-import { COLOURS, type DockTheme, LABELS, type Rgb, ansiBold, bar, colourCode, cut, label, lpad, padTo, pct, qt, textWidth } from "./draw.ts";
-import { STOPS, colourMode, mix } from "./lights.ts";
-import { type Reply, shownReply } from "./state.ts";
+import { COLOURS, type DockTheme, LABELS, type Loop, type PanelTheme, type Rgb, ansiBold, bar, colourCode, colourMode, cut, label, loop, lpad, padTo, pct, qt, textWidth } from "./draw.ts";
+import { STOPS, mix } from "./lights.ts";
+import { type Server, capsOf, notRunning, scopeJson, statusOf } from "./server.ts";
+import { type MapReply, type Reply, mapPlace, shownReply } from "./state.ts";
 import { fog } from "./telescope.ts";
 
 /** POST /scope/api/lookup's answer (lookup.py measure): for each fed reply token of trace `trace` (all but the last
  * sampled one), from reply token 0, its id and its log-probability with the engram and without; and each reading's top
  * choices at that row ([token][10] ids and log-probabilities, likeliest first) with the ids' texts (`vocab`); the
- * engram's longest n-gram (`ngram`: Flash Next 3, DeepSeek V4.1 4). */
+ * engram's longest n-gram (`ngram`: Flash Next 3, DeepSeek V4.1 4). Asked for the session: both log-probabilities of
+ * every conversation token from `whole.from` (`whole`), and where its earlier replies' fed tokens are in it (`replies`);
+ * reply token 0's place in the conversation (`prompt_tokens`). */
 export interface LookupAnswer {
 	trace: string;
+	prompt_tokens?: number;
 	ngram: number;
 	ids: number[];
 	lp_on: number[];
@@ -30,8 +36,10 @@ export interface LookupAnswer {
 	top_ids_off: number[][];
 	top_lp_off: number[][];
 	vocab: Record<string, string>;
+	whole?: { from: number; lp_on: number[]; lp_off: number[] };
+	replies?: { trace: string; start: number; n: number }[];
 }
-/** A trace's engram inspection for the Pi session (DockHost.looked): refused (`error`, the server's detail) or
+/** A trace's engram inspection while top runs (DockHost.looked): refused (`error`, the server's detail) or
  * answered; while it is being measured, the ask's id (`ask`: its progress on the live feed, its stop). */
 export interface Looked {
 	error?: string;
@@ -42,8 +50,8 @@ export interface Looked {
 /** How long the dock waits for an answer in all: two reads of the whole conversation, 46 s at 24,000 tokens on ds4,
  * several times that on oMLX. A request given up on is still measured and kept by the server: g again gets it. */
 const LOOKUP_TIMEOUT_MS = 15 * 60_000;
-/** Pi's fetch (undici) gives up on a request idle for Pi's idle timeout (30 s to 5 min, or off; 5 min by default),
- * without its headers or more of its body: these codes. */
+/** Node's fetch (undici) gives up on a request idle for its timeouts (5 min by default), without its headers or more
+ * of its body: these codes. */
 const OVER = new Set(["UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
 /** `send(signal, again)`'s answer, sent again (`again` true: the server waits for the run under way, never starts one)
  * while it fails only on fetch's own limit (OVER); any other failure, or LOOKUP_TIMEOUT_MS (`ms`) in all, thrown. */
@@ -56,6 +64,40 @@ export async function askAgain<T>(send: (signal: AbortSignal, again: boolean) =>
 			if (signal.aborted || !OVER.has(e?.cause?.code)) throw e;
 		}
 	}
+}
+
+/** top's g on the server shown (`server()`): its caps as last known, else asked for now
+ * (its status kept); a saved reply's readings, for the session, asked as client `asker` (only that client is told their progress, on the
+ * live feed: Live.asker), asked again past fetch's limit (askAgain), never once stopped, a refusal's detail thrown; its
+ * stop to the server asked (`asked`, by ask while it runs). While it is stopped (`at.stopped`, its name): its caps as
+ * last known, and its readings kept asked of `at.base` (the server its saved replies are read from) for the kept ones
+ * alone (`again`: never measured), a refusal said as it not running. */
+export function engramCalls(server: () => Server, asker: string, json = scopeJson,
+	at: { base?: () => string; stopped?: () => string | undefined } = {}): Pick<DockHost, "caps" | "freshCaps" | "lookup" | "stopLookup"> {
+	const asked = new Map<string, string>();
+	return {
+		caps: () => capsOf(server().status),
+		freshCaps: async () => {
+			const s = server(), st = at.stopped?.() ? undefined : await statusOf(s.base, 1500, json);
+			if (st) s.status = st;
+			return capsOf(st ?? s.status);
+		},
+		lookup: (trace, ask) => {
+			const base = at.base?.() ?? server().base, off = at.stopped?.();
+			asked.set(ask, base);
+			return askAgain(async (signal, again) => {
+				if (again && !asked.has(ask)) throw new Error(LABELS.engramStopped);
+				const a = await json(base, "/api/lookup", signal, { trace, client: asker, ask, session: true, ...((again || off) && { again: true }) });
+				if (typeof a?.error === "string") throw new Error(off ? notRunning(off) : a.error);
+				return a;
+			}).finally(() => asked.delete(ask));
+		},
+		stopLookup: async (trace, ask) => {
+			const base = asked.get(ask);
+			asked.delete(ask);
+			if (base !== undefined) await json(base, "/api/lookup", 5000, { trace, ask, stop: true }).catch(() => {});
+		},
+	};
 }
 
 /** The readings' progress, as the live feed sends it (lookup.py Run): the reading (0 with the engram, 1 without), the
@@ -83,7 +125,7 @@ export function progressAt(p: LookupProgress, since: number): { share: number; l
 const BAR_LEAST = 10;   // columns the bar keeps, the readout shortened first
 /** The readings' line `w` wide: which reading and the seconds left (from LEFT_FROM), shorter where narrow, then the bar
  * of `share` (heavy blue on the rule). */
-export function lookupBar(th: any, share: number, reading: number, left: number | undefined, w: number): string {
+export function lookupBar(th: PanelTheme, share: number, reading: number, left: number | undefined, w: number): string {
 	const s = left !== undefined && left >= LEFT_FROM ? LABELS.secs(left) : "", i = reading + 1;
 	const texts = [[LABELS.reading(i), s && `${s} left`], [LABELS.of2(i), s && `${s} left`], [LABELS.of2(i), s], [LABELS.of2(i)]].map((x) => x.filter(Boolean).join(" · "));
 	const t = cut(texts.find((x) => w - textWidth(x) - 1 >= BAR_LEAST) ?? texts[texts.length - 1], w);
@@ -92,6 +134,10 @@ export function lookupBar(th: any, share: number, reading: number, left: number 
 }
 /** nats: a token the engram helped (lookup.py HELPED), doubled, quadrupled: the three strengths of the blue. */
 export const HELPED = 0.1, STRONG = Math.log(2), FULL = Math.log(4);
+/** The strength of help `g` (nats): 0 none (or NaN), 1-3. */
+const strength = (g: number) => (g >= FULL ? 3 : g >= STRONG ? 2 : g >= HELPED ? 1 : 0);
+/** Answer `a`'s `whole`, where it has both rows. */
+const wholeOf = (a: LookupAnswer) => (Array.isArray(a.whole?.lp_on) && Array.isArray(a.whole?.lp_off) ? a.whole : undefined);
 
 /** A reply's engram, worked out once per answer, by index in `r.tokens`: both log-probabilities (NaN: none, the last
  * token or one of another trace), the answer's row (`at`, -1 none), the strength (0 none, 1-3), where each token's
@@ -101,8 +147,8 @@ export const HELPED = 0.1, STRONG = Math.log(2), FULL = Math.log(4);
 export interface LookupView {
 	id: number;
 	answer: LookupAnswer;
-	on: Float32Array;
-	off: Float32Array;
+	on: Float64Array;
+	off: Float64Array;
 	at: Int32Array;
 	level: Uint8Array;
 	tri: Int32Array;
@@ -118,16 +164,22 @@ export const isAnswer = (a: any, trace: string): a is LookupAnswer => !!a && a.t
 	!!a.vocab && typeof a.vocab === "object";
 
 /** Answer `a` laid on reply `r`'s tokens: token t is the trace's reply token t.i (an edit's reply: its own, from
- * `from`), taken only where the ids agree. */
+ * `from`), taken only where the ids agree; an edit's tokens before its own, asked for the session, by `whole` (no row). */
 export function lookupView(r: Reply, a: LookupAnswer): LookupView {
-	const toks = r.tokens, n = toks.length, from = r.from ?? 0, on = new Float32Array(n).fill(NaN), off = new Float32Array(n).fill(NaN);
-	const at = new Int32Array(n).fill(-1), level = new Uint8Array(n), tri = new Int32Array(n);
+	const toks = r.tokens, n = toks.length, from = r.from ?? 0, on = new Float64Array(n).fill(NaN), off = new Float64Array(n).fill(NaN);
+	const at = new Int32Array(n).fill(-1), level = new Uint8Array(n), tri = new Int32Array(n), w = wholeOf(a);
 	let helped = 0, placed = 0, matched = 0;
 	toks.forEach((t, k) => {
 		let s = k;
 		while (s > 0 && toks[s - 1].i >= t.i - a.ngram) s--;
 		tri[k] = s;
 		const j = t.i - from;
+		if (j < 0 && w && a.prompt_tokens !== undefined) {
+			const x = a.prompt_tokens + j - w.from;
+			on[k] = w.lp_on[x] ?? NaN;
+			off[k] = w.lp_off[x] ?? NaN;
+			if ((level[k] = strength(on[k] - off[k]))) helped++;
+		}
 		if (j < 0 || j >= a.ids.length) return;
 		placed++;
 		if (a.ids[j] !== t.id) return;
@@ -135,10 +187,7 @@ export function lookupView(r: Reply, a: LookupAnswer): LookupView {
 		at[k] = j;
 		on[k] = a.lp_on[j];
 		off[k] = a.lp_off[j];
-		const g = on[k] - off[k];
-		if (!(g >= HELPED)) return;
-		helped++;
-		level[k] = g >= FULL ? 3 : g >= STRONG ? 2 : 1;
+		if ((level[k] = strength(on[k] - off[k]))) helped++;
 	});
 	return { id: ++views, answer: a, on, off, at, level, tri, helped, differ: !matched || matched < placed };
 }
@@ -147,13 +196,14 @@ export function lookupView(r: Reply, a: LookupAnswer): LookupView {
  * in the text (under the text colour) and in MAP, the blue past half way into the panel's background. */
 const TINTS: Rgb[] = [0.5, 0.78, 1].map((t) => mix(COLOURS.dim, COLOURS.help, t));
 export const MAP_BLOCK: Rgb = mix(COLOURS.bg, COLOURS.help, 0.55);
-/** MAP's quiet cell (a token not helped, or not read): its unlit cell's colour a little toward the dim one. */
-const QUIET: Rgb = mix(STOPS[0][1], COLOURS.dim, 0.25);
+/** MAP's quiet cell (a token not helped, or not read): its unlit cell's colour a little toward the dim one; a reply
+ * outside the reading (another conversation's), less. */
+const QUIET: Rgb = mix(STOPS[0][1], COLOURS.dim, 0.25), OUTSIDE: Rgb = mix(STOPS[0][1], COLOURS.dim, 0.1);
 
 /** A frame of the sweep as the mode opens (dock.ts sweepNow): reading the reply without the engram (pass 0) or with
- * it (pass 1), its head at token `at` (-Infinity: waiting for the answer, nothing moving); the band of tokens it is on
- * drawn bright; reading with it, the blue behind. `close`: as the mode closes, one pass the other way (right to left),
- * the ordinary colours behind it (back). */
+ * it (pass 1), its head at token `at` (on MAP full size, counted on across its other replies: MapPaint.kept); the band
+ * of tokens it is on drawn bright; reading with it, the blue behind. `close`: as the mode closes, one pass the other
+ * way (right to left), the ordinary colours behind it (back). */
 export interface Sweep {
 	pass: 0 | 1;
 	at: number;
@@ -172,7 +222,7 @@ const editState = (e: NonNullable<Sweep["edit"]>, head: number, j: number) => (j
  * shows; `sel` the cursor): the edited token burnt in place, those after it cleared to blanks of their width (the
  * text before it keeps its rows; the answer's first token is laid out as text: a shorter word can fit at the end of the
  * row above, where the burnt one had wrapped), the band in the text colour. */
-export function editPaint(th: any, e: NonNullable<Sweep["edit"]>, from: number, hi: number, sel = -1): { key: string; cursor: boolean; at: (k: number, s: string) => string | null } {
+export function editPaint(th: PanelTheme, e: NonNullable<Sweep["edit"]>, from: number, hi: number, sel = -1): { key: string; cursor: boolean; at: (k: number, s: string) => string | null } {
 	const mode = colourMode(th), head = editHead(e, hi), ink = (c: Rgb, s: string) => colourCode(c, mode) + s + "\x1b[39m";
 	return {
 		key: `edit${e.at}:${e.burn}:${head}`,
@@ -198,20 +248,49 @@ export function editMap(e: NonNullable<Sweep["edit"]>, hi: number): MapPaint {
 }
 /** Whether token `k` is behind a closing sweep: drawn as ever (no paint). */
 export const back = (sw: Sweep | undefined, k: number) => !!sw?.close && k > sw.at + SCAN;
-/** Token `k`'s colour: its strength's blue, null for quiet; during a sweep the band's text colour, the blue only
- * behind a sweep with the engram (`v` absent: no answer yet, quiet); a closing one: the blue ahead of it. */
-function tone(v: LookupView | undefined, k: number, sw?: Sweep): Rgb | null {
+/** Token `k`'s colour by its strength `l` (-1: outside the reading): its blue, null for quiet; during a sweep the
+ * band's text colour, the colour only behind a sweep with the engram (no answer yet: quiet); a closing one: the colour
+ * ahead of it. */
+function tone(l: number, k: number, sw?: Sweep): Rgb | null {
 	if (sw?.close) {
 		if (k >= sw.at && k <= sw.at + SCAN) return COLOURS.text;
 		sw = undefined;
 	}
 	if (sw && k <= sw.at && k > sw.at - 1 - SCAN) return COLOURS.text;
 	if (sw && (!sw.pass || k > sw.at)) return null;
-	const l = v?.level[k] ?? 0;
-	return l ? TINTS[l - 1] : null;
+	return l > 0 ? TINTS[l - 1] : l < 0 ? OUTSIDE : null;
 }
 /** A token's MAP colour. */
-export const lookupRgb = (v: LookupView | undefined, k: number, sw?: Sweep): Rgb => tone(v, k, sw) ?? QUIET;
+export const lookupRgb = (v: LookupView | undefined, k: number, sw?: Sweep): Rgb => tone(v?.level[k] ?? 0, k, sw) ?? QUIET;
+
+/** Each kept MAP reply's strengths and how many it helped, by the session's answer they were worked out from (keptLevel). */
+const keptLevels = new WeakMap<MapReply, { a: LookupAnswer; level?: Uint8Array; helped: number }>();
+/** Kept MAP reply `m` by session answer `a` where `a` places its trace (`replies`): each token's strength by `whole`,
+ * token k its reply token i (past its `jumps`; an edit's tokens before `from` too, the conversation's before its own),
+ * its last (not fed) none; how many it helped. Elsewhere no `level`: outside the reading. */
+export function keptLevel(a: LookupAnswer, m: MapReply): { level?: Uint8Array; helped: number } {
+	let got = keptLevels.get(m);
+	if (got?.a === a) return got;
+	const w = wholeOf(a), at = m.trace ? a.replies?.find((x) => x.trace === m.trace) : undefined, from = m.from ?? 0, jumps = m.jumps ?? [];
+	let level: Uint8Array | undefined, helped = 0;
+	if (at && w) {
+		level = new Uint8Array(m.p.length);
+		for (let k = 0, b = 0, i = 0; k < m.p.length; k++, i++) {
+			if (jumps[b] === k) (i = jumps[b + 1]), (b += 2);
+			const x = at.start - from + i - w.from;
+			if (i < from + at.n && (level[k] = strength(w.lp_on[x] - w.lp_off[x]))) helped++;
+		}
+	}
+	keptLevels.set(m, (got = { a, level, helped }));
+	return got;
+}
+/** Kept MAP reply `m`'s colours in engram inspection, its token i at `shift` + i of the shown reply's (the sweep crosses
+ * it): by session answer `a` as the shown reply's (keptLevel, lookupRgb), outside the reading OUTSIDE; no answer yet,
+ * quiet; behind a closing sweep its own (undefined). */
+export const keptShade = (a: LookupAnswer | undefined, m: MapReply, shift: number, sw?: Sweep): ((i: number) => Rgb | undefined) => {
+	const level = a && keptLevel(a, m).level;
+	return (i) => (back(sw, i + shift) ? undefined : tone(!a ? 0 : level ? level[i] : -1, i + shift, sw) ?? QUIET);
+};
 /** The engram of cursor `sel` (-1 none): [first, past the last] of the tokens it looked up, where the token was read;
  * none during a sweep. */
 export const engramOf = (v: LookupView | undefined, sel: number, sw?: Sweep): [number, number] =>
@@ -220,19 +299,20 @@ export const engramOf = (v: LookupView | undefined, sel: number, sw?: Sweep): [n
 export const predicted = (v: LookupView | undefined, sel: number, sw?: Sweep): number => (!sw && v && sel >= 0 && v.at[sel] >= 0 ? sel : -1);
 
 /** MAP in the mode (board.ts MapPaint), the cursor `sel`: the colours, the engram's cells in its block colour, the
- * token it predicted marked; the count of tokens helped in the title. */
+ * token it predicted marked; the count of tokens helped in the title; full size, the other replies (keptShade). */
 export const lookupMap = (v: LookupView | undefined, sel: number, sw?: Sweep): MapPaint =>
-	({ shade: (i) => (back(sw, i) ? undefined : lookupRgb(v, i, sw)), engram: engramOf(v, sel, sw), pred: predicted(v, sel, sw), block: MAP_BLOCK, count: v ? `${v.helped} helped` : sw?.close ? LABELS.engramStopped : "reading" });
+	({ shade: (i) => (back(sw, i) ? undefined : lookupRgb(v, i, sw)), engram: engramOf(v, sel, sw), pred: predicted(v, sel, sw), block: MAP_BLOCK, count: v ? `${v.helped} helped` : sw?.close ? LABELS.engramStopped : "reading",
+		kept: (m, shift) => keptShade(v?.answer, m, shift, sw) });
 
 /** The reply text's colours, `sel` the cursor (-1 none), `from` where the wrapped tokens start in the reply: helped
  * tokens in their blue, the rest quiet (faint); the cursor's engram on the block in the text colour, the cursor's token bold and
  * underlined in its own colour (`cursor`: then wrapTokens leaves it to the paint, no inverse; a token not read, or
  * during a sweep, keeps its inverse). `sw`: a sweep's frame. */
-export function lookupPaint(th: any, v: LookupView | undefined, sel = -1, from = 0, sw?: Sweep): { key: string; cursor: boolean; at: (k: number, s: string) => string | null } {
+export function lookupPaint(th: PanelTheme, v: LookupView | undefined, sel = -1, from = 0, sw?: Sweep): { key: string; cursor: boolean; at: (k: number, s: string) => string | null } {
 	const mode = colourMode(th), [a, b] = engramOf(v, sel, sw), pred = predicted(v, sel, sw);
 	const block = colourCode(MAP_BLOCK, mode, true), text = colourCode(COLOURS.text, mode);
 	const ink = (j: number, s: string) => {
-		const c = tone(v, j, sw);
+		const c = tone(v?.level[j] ?? 0, j, sw);
 		return c ? colourCode(c, mode) + s + "\x1b[39m" : th.fg("faint", s);
 	};
 	return {
@@ -268,7 +348,7 @@ export function lookupLine(v: LookupView, toks: { text: string; i: number }[], k
  * without and with the engram (both fresh readings, likeliest with it first; ▸ and bold the one written, an eleventh
  * row where it is not among them), a percentage and a bar each; too narrow for two bars the without one goes, then
  * both; the written token's own percentages are its row's (the title's). Undefined where the token was not read. */
-export function lookupTokens(th: any, v: LookupView, toks: { text: string; id: number }[], k: number, w: number, focused: boolean, lines = Infinity, titled = true): string[] | undefined {
+export function lookupTokens(th: PanelTheme, v: LookupView, toks: { text: string; id: number }[], k: number, w: number, focused: boolean, lines = Infinity, titled = true): string[] | undefined {
 	const j = v.at[k];
 	if (j < 0) return undefined;
 	const a = v.answer, t = toks[k], mode = colourMode(th), blue = (s: string) => colourCode(COLOURS.help, mode) + s + "\x1b[39m";
@@ -295,58 +375,41 @@ export function lookupTokens(th: any, v: LookupView, toks: { text: string; id: n
 }
 
 /** Engram inspection's sweep (sweepAt): a pass across the reply in SWEEP_MS, without the engram then with it (1.3 s
- * with the answer in hand), at most SWEEP_PASSES while it is coming; Pi asked to draw every SWEEP_TICK_MS meanwhile. */
-export const SWEEP_MS = 650, SWEEP_PASSES = 4, SWEEP_TICK_MS = 70;
+ * with the answer in hand), on until it comes; a draw asked for every SWEEP_TICK_MS meanwhile. */
+export const SWEEP_MS = 650, SWEEP_TICK_MS = 70;
 /** The LENS edit applied (editAt): the word struck, then burnt out a tick at a time (EDIT_BURN_MS), then the tokens
  * after it swept away right to left in SWEEP_MS; the ticker the same. */
 export const EDIT_BURN_MS = 3 * SWEEP_TICK_MS;
 /** The readings' bar (lookupBar) is drawn again every BAR_TICK_MS while it shows, with a clock: its estimate moves. */
 export const BAR_TICK_MS = 500;
-let asks = 0;   // g's asks in this Pi: each one's id (with the time) tells its progress and its stop from another's
-let stopping: Promise<void> | undefined;   // g's stops in this Pi not yet taken by the server: the next ask waits for them
+let asks = 0;   // g's asks in this top: each one's id (with the time) tells its progress and its stop from another's
+let stopping: Promise<void> | undefined;   // g's stops in this top not yet taken by the server: the next ask waits for them
 
 /** The sweep `t` ms after it began, the answer in hand from `ready` ms (undefined: not yet): passes of SWEEP_MS,
- * without the engram then with it (`frac` of the way across), alternating up to SWEEP_PASSES while the answer is
- * coming, then held (quiet, nothing moving). The last pass is with it: the first such pass to begin with the answer in
- * hand, or, the answer coming while it held, one from then. "done" once that pass is over. */
-export function sweepAt(t: number, ready?: number): { pass: 0 | 1; frac: number } | "hold" | "done" {
-	const held = SWEEP_PASSES * SWEEP_MS, pass = { pass: (Math.floor(t / SWEEP_MS) % 2) as 0 | 1, frac: (t % SWEEP_MS) / SWEEP_MS };
-	if (ready === undefined) return t >= held ? "hold" : pass;
-	const k = Math.max(0, Math.ceil(ready / SWEEP_MS)), last = ready < held ? (k % 2 ? k : k + 1) * SWEEP_MS : ready;
+ * without the engram then with it (`frac` of the way across), alternating while the answer is coming. The last pass is
+ * with it: the first such pass to begin with the answer in hand. "done" once that pass is over. */
+export function sweepAt(t: number, ready?: number): { pass: 0 | 1; frac: number } | "done" {
+	const pass = { pass: (Math.floor(t / SWEEP_MS) % 2) as 0 | 1, frac: (t % SWEEP_MS) / SWEEP_MS };
+	if (ready === undefined) return pass;
+	const k = Math.max(0, Math.ceil(ready / SWEEP_MS)), last = (k % 2 ? k : k + 1) * SWEEP_MS;
 	if (t >= last + SWEEP_MS) return "done";
 	return t >= last ? { pass: 1, frac: (t - last) / SWEEP_MS } : pass;
 }
 
-/** A ticker of the dock's (the idle scene, engram inspection's sweep): `step` every `ms` while Pi draws the dock
- * (`drawn`, set by each draw); a tick that finds it not drawn since the one before ends it through `lost` (Pi draws
- * the dock no more: hidden), and one whose owner let it go (`mine` false) clears it. The lens swap keeps its own. */
-export interface Loop {
-	drawn: boolean;
-	timer: ReturnType<typeof setInterval>;
-}
-export function loop(ms: number, mine: (l: Loop) => boolean, lost: () => void, step: () => void): Loop {
-	const l: Loop = { drawn: true, timer: setInterval(() => {
-		if (!mine(l)) return clearInterval(l.timer);
-		if (!l.drawn) return lost();
-		l.drawn = false;
-		step();
-	}, ms) };
-	return l;
-}
-
 /** What engram inspection may ask of the Dock: the dock gone, the token in focus, what MAP and the reply strip drew last
- * (the sweep crosses them), the key line's note. */
+ * (the sweep crosses them: MAP full size, all its replies in view, by the reply's tokens: board.ts sessionMap `swept`),
+ * the key line's note. */
 export interface EngramDock {
 	readonly disposed: boolean;
 	readonly sel: number;
 	cur(n: number): number;
-	readonly mapShown?: [string, number, number];
+	readonly mapShown?: [string, number, number, [number, number]?];
 	readonly stripAt?: { rid: string; last: number };
 	boardNote: string;
 }
 
 /** Engram inspection in the dock (g): its asks and stops, the view worked out per reply, the title line's readout and
- * the readings' bar, MAP's and the reply strip's paint; and the sweep, the ticker it opens and closes with (the LENS edit
+ * the readings' bar, MAP's and the reply strip's paint; and the sweep, the ticker it opens and closes with (the word edit
  * and the lenses going off or on ride on it too). The Dock (dock.ts) holds one. */
 export class Engram {
 	constructor(private host: DockHost, private theme: DockTheme, private tui: { readonly terminal?: any; requestRender(): void }, private piTui: { requestRender(): void },
@@ -483,11 +546,18 @@ export class Engram {
 		if (!this.lookView(r) && !sw?.close) return "";
 		return ruleText(this.theme, sw ? [sw.close ? LABELS.engramClosing : LABELS.engramSweep[sw.pass]] : LABELS.engramLegend, w);
 	}
-	/** MAP in engram inspection while it is drawn (answered, or sweeping), the cursor `sel`'s engram marked. */
-	mapPaint(r: Reply, sel: number): MapPaint | undefined {
+	/** MAP in engram inspection while it is drawn (answered, or sweeping), the cursor `sel`'s engram marked; full size
+	 * (the session's replies `map`), the count of every reply painted (the shown one's copy there: its own, mapPlace). */
+	mapPaint(r: Reply, sel: number, map?: MapReply[]): MapPaint | undefined {
 		if (this.sw?.edit) return editMap(this.sw.edit, (this.dock.mapShown?.[0] === r.rid ? this.dock.mapShown[2] : r.tokens.length) - 1);
 		const v = this.lookView(r);
-		return v || this.sw ? lookupMap(v, this.lookAt(sel), this.sw) : undefined;
+		if (!v && !this.sw) return undefined;
+		const paint = lookupMap(v, this.lookAt(sel), this.sw);
+		if (v && map) {
+			const { at, replace } = mapPlace(map, r);
+			paint.count = `${map.reduce((s, m, j) => s + (replace && j === at ? 0 : keptLevel(v.answer, m).helped), at < 0 ? 0 : v.helped)} helped`;
+		}
+		return paint;
 	}
 	/** The reply text in engram inspection while it is drawn (wrapTokens' paint); `from` where the text starts. */
 	textPaint(r: Reply, sel: number, from = 0) {
@@ -507,9 +577,9 @@ export class Engram {
 		s.loop = this.sweepLoop(s);
 		return true;
 	}
-	/** Sweep `s`'s ticker: Pi asked to draw every SWEEP_TICK_MS (the redraw cap still decides: render); over, the last
-	 * frame drawn at once and the sweep gone; held, the ticker stops (sweepNow starts it again with the answer). Ended
-	 * too by any key, by a tick that finds the dock not drawn since the last (loop), or as the dock goes. */
+	/** Sweep `s`'s ticker: a draw asked for every SWEEP_TICK_MS (the redraw cap still decides: render); over, the last
+	 * frame drawn at once and the sweep gone; held (an edit's), the ticker stops. Ended too by any key, by a tick that
+	 * finds the dock not drawn since the last (loop), or as the dock goes. */
 	private sweepLoop(s: NonNullable<Engram["sweep"]>): Loop {
 		return loop(SWEEP_TICK_MS, (l) => this.sweep === s && s.loop === l, () => this.stopSweep(), () => {
 			const p = this.sweepPhase(s, this.host.now!());
@@ -530,7 +600,7 @@ export class Engram {
 	}
 	/** Sweep `s` at time `now` (sweepAt; a closing one: one pass), the answer taken as in hand from the first time it
 	 * is seen here (for the session: whichever dock asked for it). */
-	sweepPhase(s: NonNullable<Engram["sweep"]>, now: number): ReturnType<typeof sweepAt> {
+	sweepPhase(s: NonNullable<Engram["sweep"]>, now: number): ReturnType<typeof sweepAt> | "hold" {
 		// An edit's: the word's burn, then one pass; then held (swept) until its answer's first token.
 		if (s.edit) return now - s.t0 >= EDIT_BURN_MS + SWEEP_MS ? "hold" : { pass: 1, frac: Math.max(0, now - s.t0 - EDIT_BURN_MS) / SWEEP_MS };
 		if (s.close || s.lens) {   // a closing pass, or LENS's: once
@@ -541,7 +611,8 @@ export class Engram {
 		return sweepAt(now - s.t0, s.ready === undefined ? undefined : s.ready - s.t0);
 	}
 	/** This frame of the sweep on reply `r` (paint), undefined once it is over (then stopped): the head crosses the tokens
-	 * MAP drew last (else the strip's, around the cursor); held, quiet. A refusal, or ids that disagree, stop it. */
+	 * MAP drew last (full size: of all its replies; else the strip's, around the cursor). A refusal, or ids that
+	 * disagree, stop it. */
 	sweepNow(r: Reply | undefined): Sweep | undefined {
 		const s = this.sweep, h = this.host;
 		if (!s || s.lens) return undefined;   // the lenses' sweep dulls LENS alone (dulled)
@@ -556,11 +627,9 @@ export class Engram {
 		const looked = h.looked?.get(s.trace);
 		if (!r || r.traceId !== s.trace || h.lookupOn !== s.trace || looked?.error || this.look(r)?.view?.differ) return void this.stopSweep();
 		const p = this.sweepPhase(s, h.now!());
-		if (p === "done") return void this.stopSweep();
-		if (p === "hold") return { pass: 0, at: -Infinity };
-		s.loop ??= this.sweepLoop(s);   // the answer came while it held: the last pass
-		const n = r.tokens.length, anchor = this.lookAt(this.dock.cur(n)) >= 0 ? this.dock.cur(n) : n - 1;
-		const [lo, hi] = this.dock.mapShown?.[0] === r.rid ? this.dock.mapShown.slice(1) as [number, number] : [Math.max(0, anchor - 150), Math.min(n, anchor + 30)];
+		if (typeof p === "string") return void this.stopSweep();
+		const n = r.tokens.length, anchor = this.lookAt(this.dock.cur(n)) >= 0 ? this.dock.cur(n) : n - 1, ms = this.dock.mapShown;
+		const [lo, hi] = ms?.[0] === r.rid ? ms[3] ?? [ms[1], ms[2]] : [Math.max(0, anchor - 150), Math.min(n, anchor + 30)];
 		const step = Math.floor(p.frac * (hi - lo + 4));
 		return s.close ? { pass: 1, at: hi - step, close: true } : { pass: p.pass, at: lo - 1 + step };   // closing: right to left
 	}

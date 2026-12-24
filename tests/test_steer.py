@@ -396,12 +396,12 @@ def test_steer_only_request_with_mode_off(home):
     assert mgr.mode() == "off" and not tracer.installed
     spec = steer.parse_header("calm@1.0")
     mgr.register("s1", None, {}, model=model, steer=spec)
-    assert tracer.installed and mgr.requests["s1"].steer is not None and mgr.is_traced("s1") and mgr.kv_isolated("s1")
+    assert tracer.installed and mgr.requests["s1"].steer is not None and mgr.is_traced("s1") and mgr.steered("s1")
     plan = mgr.requests["s1"].steer
     assert plan.meta["abs_norm"] == {1: 10.0}
     steered = run_request(mgr, tracer, model, "s1", [1, 5, 9])
     mgr.finish("s1", [1, 5, 9], [2, 3], tracer)
-    assert "s1" not in mgr.requests and mgr.kv_isolated("s1")                 # tombstoned for the cache store
+    assert "s1" not in mgr.requests
     assert mgr.saved == 0                                                     # nothing recorded
     plain = run_request(mgr, tracer, model, "nobody", [1, 5, 9])
     assert not np.allclose(steered[0], plain[0], atol=1e-4)
@@ -421,7 +421,8 @@ def test_traced_steered_request_records_steered_values_and_meta(home):
     mgr.register("plain", "on", dict(conversation="a", turn=1), model=model)
     run_request(mgr, tracer, model, "plain", [1, 5, 9])
     mgr.finish("plain", [1, 5, 9], [2, 3], tracer)
-    mgr.register("steered", "on", dict(conversation="b", turn=1), model=model, steer=steer.parse_header("calm@1.0"))
+    spec = steer.parse_header("calm@1.0/1")
+    mgr.register("steered", "on", dict(conversation="b", turn=1), model=model, steer=spec)
     run_request(mgr, tracer, model, "steered", [1, 5, 9])
     mgr.finish("steered", [1, 5, 9], [2, 3], tracer)
     wait_saved(mgr, 2)
@@ -430,6 +431,13 @@ def test_traced_steered_request_records_steered_values_and_meta(home):
     a, b = Trace.load(index["a"]["path"]), Trace.load(index["b"]["path"])
     assert "steer" not in a.meta and b.meta["steer"]["label"] == "calm@1" and b.meta["steer"]["failed"] is None
     assert b.meta["steer"]["abs_norm"] == {"1": 10.0} or b.meta["steer"]["abs_norm"] == {1: 10.0}
+    # Its replay's start names the steer as its live start did (the accepted text, with layers).
+    from metalscope.livestream import LiveStreamer
+    starts = []
+    s = LiveStreamer(SimpleNamespace(active=lambda: True, publish=lambda e, **k: starts.append(e["steer"])))
+    s.on_register(SimpleNamespace(request_id="s", meta={}, level="on", steer_spec=spec))
+    s.on_register(SimpleNamespace(request_id="s", meta=b.meta, level="on"))
+    assert starts == ["calm@1/1", "calm@1/1"]
     # On the positions fed the same tokens (prompt and the first decode input; greedy
     # decoding then diverges), residual norms differ from the steered layer on, not before it.
     np.testing.assert_allclose(a.get("resid_norm", 0)[:3], b.get("resid_norm", 0)[:3], rtol=1e-5)
@@ -498,47 +506,10 @@ def test_a_capture_hook_that_raises_marks_the_trace_partial(home, monkeypatch):
     assert Trace.load(entry["path"]).meta["partial"] == ["RuntimeError: capture bug"]
 
 
-def test_prefix_cache_guards_cover_store_and_fetch(home):
-    from metalscope.omlx import patches as omlx_patches
-    mgr = omlx_patches.MANAGER
-    mgr.register("steered", None, {}, steer=steer.parse_header("calm@1.0"))
-    mgr.register("traced", "on", {})
-
-    class FakeCache:
-        def fetch_cache(self, request_id, tokens):
-            return "hit", []
-
-        def store_cache(self, request_id, tokens, data, **kw):
-            return "stored"
-
-        def store_exact_prefix(self, request_id, tokens, data):       # oMLX's stores through store_cache
-            return self.store_cache(request_id, tokens, data, hot_cache_write_back=False)
-
-        def fetch_exact_prefix(self, request_id, tokens):
-            return "hit"
-
-    omlx_patches.patch_prefix_cache(SimpleNamespace(BlockAwarePrefixCache=FakeCache))
-    c = FakeCache()
-    assert c.fetch_cache("steered", [1]) == (None, [1]) and c.fetch_cache("traced", [1]) == (None, [1])
-    assert c.fetch_cache("other", [1]) == ("hit", [])
-    assert c.store_cache("steered", [1], None) is None and c.store_cache("traced", [1], None) == "stored"
-    assert c.store_exact_prefix("steered", [1], None) is None and c.fetch_exact_prefix("steered", [1]) is None
-    assert c.store_exact_prefix("traced", [1], None) == "stored" and c.fetch_exact_prefix("traced", [1]) == "hit"
-    mgr.finish("steered", [], [])
-    mgr.finish("traced", [], [])
-    assert c.store_cache("steered", [1], None) is None                          # the async store worker runs later
-    assert c.store_cache("traced", [1], None) == "stored"
-
-
-def test_mtp_priming_and_reconcile_patches(home):
+def test_mtp_reconcile_marks_a_steered_request_partial(home):
     from metalscope.omlx import patches as omlx_patches, patches_mtp
     mgr = omlx_patches.MANAGER
     mgr.register("steered", None, {}, steer=steer.parse_header("calm@1.0"))
-    calls = []
-    pp = SimpleNamespace(_publish_boundary_candidate=lambda ctx, candidate=None: calls.append(ctx.request_id) or "published")
-    patches_mtp.patch_mtp_priming(pp)
-    assert pp._publish_boundary_candidate(SimpleNamespace(request_id="steered")) is None
-    assert pp._publish_boundary_candidate(SimpleNamespace(request_id="other")) == "published" and calls == ["other"]
     bg = SimpleNamespace(_reconcile_mtp_to_standard=lambda gen_batch, state: True)
     patches_mtp.patch_mtp_reconcile(bg)
     omlx_patches._current.scheduler = SimpleNamespace(uid_to_request_id={7: "steered"})
@@ -569,8 +540,7 @@ def test_middleware_refuses_steering_until_enabled_then_echoes_it(home):
     # Without the header, and mode off, the request passes untouched.
     seen, sent = run_middleware({}, body)
     assert sent[0]["status"] == 200 and seen["ctx"] is None
-    # A blank header is "no steer", not a 400: /replay's unsteered column sends one, and Pi's header
-    # hook (which would drop it) does not run on extension-made model calls.
+    # A blank header is "no steer", not a 400: a client sends one to opt out of the standing steer.
     seen, sent = run_middleware({"x-scope-steer": " "}, body)
     assert sent[0]["status"] == 200 and seen["ctx"] is None
     config.save_settings(steer=False)
@@ -608,7 +578,7 @@ def test_middleware_refuses_a_steer_that_could_not_be_built(home):
     assert sent[0]["status"] == 200 and seen["ctx"]["steer"].parts[0].layers == (2,)
     write_norms("tiny", [1])                                                  # a table without layer 2
     seen, sent = run_middleware({"x-scope-steer": "calm@0.3/2"}, body)
-    assert sent[0]["status"] == 400 and b"no residual norm for calm at layer 2" in sent[1]["body"]
+    assert sent[0]["status"] == 400 and b"no norm for calm at layer 2" in sent[1]["body"]
 
 
 def test_a_dose_without_layers_steers_at_the_concepts_steer_layer(home):

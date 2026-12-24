@@ -16,9 +16,9 @@ from typing import Callable, Optional
 import numpy as np
 
 from .. import config, models
-from ..engines import SINK, samples
+from ..engines import samples
 from ..vectors import Vector, check_name, save_vector, unit
-from .corpus import Concept, option_letters, render_body
+from .corpus import Concept
 from .measure import fluency_rungs
 from .stats import adjacent_cosine, carrier_band, contrast_stats, reader_best, writer_layer
 
@@ -26,12 +26,10 @@ from .stats import adjacent_cosine, carrier_band, contrast_stats, reader_best, w
 def profile(engine, concept: Concept, log_fn: Callable[[str], None] = print) -> dict:
     """The concept's presence as a JSON-ready dict: the diff-of-means direction at every layer,
     saved as the concept's vector (with the engine's ``block`` where a push spans one), with its
-    statistics, the writer and the carrier band, and what went in (``inputs``). The vector and profile are the
-    checkpoint's (``engine.checkpoint``); ``measured_on`` names the engine and the served model the measurements ran
-    on."""
+    statistics, the writer and the carrier band. The vector and profile are the checkpoint's
+    (``engine.checkpoint``); ``measured_on`` names the engine and the served model the measurements ran on."""
     check_name(concept.name)                    # the vector is saved under it; refuse before the GPU work
-    model_name, tok = engine.checkpoint, engine.tok
-    n_layers = engine.shape.n_layers
+    model_name = engine.checkpoint
     layers = engine.residual_layers()           # every layer, but llama.cpp's last (its output is not read)
     position, chat = "mean", False              # each text's mean residual, the text alone (no chat turn)
     t0 = time.perf_counter()
@@ -51,79 +49,33 @@ def profile(engine, concept: Concept, log_fn: Callable[[str], None] = print) -> 
         d = P[l].mean(0) - N[l].mean(0)
         natural[l], vecs[l] = float(np.linalg.norm(d)), unit(d)
     block = engine.block                        # a push spans its block (steer.push_layers; Inkling 2)
-    vec = Vector(concept.name, vecs, dict(source=f"concept {concept.name}: diff-of-means, {len(concept.pos)} vs {len(concept.neg)} texts, "
-                                           f"{position} position", n_pos=len(concept.pos), n_neg=len(concept.neg), position=position,
-                                           chat=chat, hc_count=hc, natural_norm=natural, dprime={l: stats[l]["dprime"] for l in layers},
-                                           **({"block": block} if block else {})))
+    vec = Vector(concept.name, vecs, dict(
+        source=f"concept {concept.name}: diff-of-means, {len(concept.pos)} vs {len(concept.neg)} texts, "
+               f"{position} position",
+        n_pos=len(concept.pos), n_neg=len(concept.neg), position=position, chat=chat, hc_count=hc, natural_norm=natural,
+        dprime={l: stats[l]["dprime"] for l in layers}, **({"block": block} if block else {})))
     save_vector(model_name, vec)
     cos = adjacent_cosine(vec)
     out["stats"] = {l: stats[l] for l in layers}
     out["adjacent_cosine"] = cos
     out["writer"] = writer_layer(stats)
     out["carrier"] = carrier_band(cos, start=out["writer"]["first"])
-    log_fn(f"[{concept.name}] writer: first significant layer ({out['writer']['rule']}) {out['writer']['first']}, largest jump at {out['writer']['jump']}; "
-           f"carrier band {out['carrier']}")
-    # The concept's and the target's word tokens, for the inputs card.
-    out["inputs"] = describe_inputs(concept, vec, position, n_layers, _word_ids(tok, concept.words),
-                                    _word_ids(tok, concept.target_words), tok)
+    log_fn(f"[{concept.name}] writer: first significant layer ({out['writer']['rule']}) {out['writer']['first']}, "
+           f"largest jump at {out['writer']['jump']}; carrier band {out['carrier']}")
     out["seconds"] = time.perf_counter() - t0
     return jsonable(out)   # string keys throughout, as read back from profile.json
 
 
 def attach_generation(prof: dict, gen: dict) -> dict:
-    """Store a fresh ``generation`` run in ``prof`` (in place): records
-    ``reader_strength`` (the reader's dose, for saying why the generation ran
-    where it did) and ``below_edge`` (whether its dose is under the fluency
-    edge of its own ladder; True when nothing broke)."""
+    """Store a fresh ``generation`` run in ``prof`` (in place), with ``reader_strength``, the reader's dose, and
+    ``below_edge``, whether the run's own is under the fluency edge of its ladder; True when nothing broke. Both are
+    for ``generation_dose_why``; 0.1.x's ``concept pull`` refuses a profile without them."""
     gen = dict(gen)
     gen["reader_strength"] = reader_best(prof)[1].get("strength")
     edge = (fluency_rungs(gen) or {}).get("edge")
     gen["below_edge"] = bool(edge is None or float(gen["strength"]) < edge - 1e-9)
     prof["generation"] = jsonable(gen)
     return prof
-
-
-def describe_inputs(concept: Concept, vec: Vector, position: str, n_layers: int, word_ids: list[int],
-                    target_ids: list[int], tok) -> dict:
-    """What went in: corpus sizes and an example pair, the
-    task rendered as the model sees it, the vector's space, the lens words."""
-    task = concept.task
-    out = dict(n_pos=len(concept.pos), n_neg=len(concept.neg), pos_example=concept.pos[0], neg_example=concept.neg[0],
-               position=position, sink=SINK, width=vec.width, hc_count=vec.hc_count, n_layers=n_layers,
-               words=list(concept.words), target_words=list(concept.target_words),
-               n_word_tokens=len(word_ids), n_target_tokens=len(target_ids),
-               word_tokens=[tok.decode([i]) for i in word_ids], target_tokens=[tok.decode([i]) for i in target_ids])
-    if task is not None:
-        item = task.items[0]
-        out.update(n_items=len(task.items), options_per_item=sorted({len(it.options) for it in task.items}),
-                   n_prompts=sum(len(it.options) for it in task.items), instruction=task.instruction,
-                   prompt_example=render_body(task, item, 0), example_target=item.target,
-                   letters=option_letters(task, max(len(it.options) for it in task.items)))
-    return out
-
-
-def _word_ids(tok, words: list[str]) -> list[int]:
-    """Token ids for the words, with and without a leading space and
-    capitalised: a form that is one token, or whose first piece is at least
-    three characters (so "kitten" -> "k" is dropped: single letters would
-    collide with the answer letters and with everything else)."""
-    ids = []
-    for w in words:
-        for form in (" " + w, w, " " + w.capitalize(), w.capitalize()):
-            t = tok.encode(form)
-            if not t:
-                continue
-            piece = tok.decode([int(t[0])]).strip()
-            if (len(t) == 1 or len(piece) >= 3) and int(t[0]) not in ids:
-                ids.append(int(t[0]))
-    return ids
-
-
-def sweep_inputs(table: dict, layers: list[int], strengths, seeds, n_items: int) -> dict:
-    """What a sweep put in, for the profile's ``inputs``: the strength table's norms at ``layers`` and how many traces
-    it came from, the strengths, the control seeds and the number of task items swept."""
-    return dict(norms={l: table["layers"][l] for l in layers if l in table["layers"]}, norm_traces=len(table.get("traces") or []),
-                strengths=list(strengths), seeds=list(seeds), coarse_items=n_items)
 
 
 def sweep_json(sw: dict, per_prompt: bool = False) -> dict:

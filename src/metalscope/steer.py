@@ -4,8 +4,8 @@ A request asks for it with the ``X-Scope-Steer`` header (``config.STEER_HEADER``
 
     <part>[+<part>...][;option=value...]
     part     [random~]<name>@<strength>[/<layers>], or <name> alone: its calibrated dose and layer on the served
-             copy, what /steer <name> uses (``with_defaults``; none calibrated is a 400), or remove~<name>/<layers>
-             (the dock's edit's own)
+             copy, what steer <name> uses (``with_defaults``; none calibrated is a 400), or remove~<name>/<layers>
+             (top's word edit's own)
     layers   <layer>[,<layer>...], each item a layer or a range a-b (18-44)
     options  layers=24,31            layers for every part that names none (default: the concept's steer layer,
                                      as <name> alone; a 400 when its profile has none; the vector's layers when
@@ -21,7 +21,7 @@ vector at every position it covers, thinking tokens included. A push at a layer 
 meta names a ``block`` (a concept profiled on Inkling 2), at the rest of that block's layers too, each once
 (``push_layers``).
 
-A word's vector (vectors.from_lens: ``is_words``) steers only as the dock's one-token edit (``SteerSpec.edit``, set
+A word's vector (vectors.from_lens: ``is_words``) steers only as top's one-token edit (``SteerSpec.edit``, set
 by edit.answer): a word changes one token, not a whole reply (``WORD_EDIT_ONLY``; held on every token it was never
 measured to work on any model, and on Inkling 2 it loops or does nothing). live.TraceManager._ensure_plan refuses
 any other steer naming one.
@@ -78,13 +78,11 @@ MAX_PARTS = 8             # vectors in one combination
 POSITIONS = ("all", "decode")
 NORM_ROWS = 10_000        # of each, its last rows only (norm_table)
 NORM_MIN_TOKENS = 2000    # fewer tokens in all and the table warns (norms_note): dose units from a short trace
-TOMBSTONES = 4096         # finished steered request ids kept for the cache store guard
 MAX_LAYER = 1024          # no model has this many layers: bounds a range (a-b)
-WORD_EDIT_ONLY = "a word changes one token (the dock's LENS edit), not a whole reply"   # Pi's steer.ts says it too
+WORD_EDIT_ONLY = "a word changes one token (the word edit), not a whole reply"   # top's steer.ts says it too
 # What a dose multiplies, by trace array kind, preferred first: the hyper-connection streams' norms, the norm of what a
 # steer adds to where that is not the residual the head reads (Inkling 2's running sum), the residual's (norm_table).
 NORM_KINDS = ("hc_stream_norm", "steer_norm", "resid_norm")
-
 
 
 # ---------------------------------------------------------------- the request's spec
@@ -123,6 +121,12 @@ class SteerSpec:
         """Every part with its layers where it has them (``angry@0.4/24+robotic@0.8``, the second at its vector's
         layers): ``X-Scope-Steer-Accepted``, so a client sees the layer a part sent without one was given."""
         return "+".join(p.label if p.remove or p.layers is None else f"{p.label}/{_span(p.layers)}" for p in self.parts)
+
+    @property
+    def header(self) -> str:
+        """``accepted`` with its positions option when not all: a header that reads back to this spec (a standing
+        steer's text, web.py POST /api/steer)."""
+        return self.accepted + ("" if self.positions == "all" else f";positions={self.positions}")
 
 
 def _layers(v: str, what: str) -> tuple[int, ...]:
@@ -181,7 +185,7 @@ def parse_part(text: str) -> SteerPart:
     except ValueError:
         raise ValueError(f"bad dose {s!r}")
     if not 0.0 <= strength <= MAX_STRENGTH:                                # NaN fails too
-        raise ValueError(f"the dose must be between 0 and {MAX_STRENGTH:g} (times the typical residual norm)")
+        raise ValueError(f"the dose must be between 0 and {MAX_STRENGTH:g} (times the layer's norm)")
     return SteerPart(name, strength, control, layers)
 
 
@@ -226,7 +230,7 @@ def parse_header(value: str) -> SteerSpec:
 
 def with_defaults(spec: SteerSpec, model_name: str) -> SteerSpec:
     """``spec`` with every ``NAME`` part given its calibrated dose and layer on the served copy (concepts.steer_dose,
-    the dose /steer NAME uses), and every ``NAME@DOSE`` part without layers its concept's steer layer
+    the dose steer NAME uses), and every ``NAME@DOSE`` part without layers its concept's steer layer
     (concepts.steer_layer) when it has one; ValueError when a ``NAME`` has no dose, or names layers without one, or
     when a part without layers names a concept whose profile has no steer layer (a control part aside; a vector with
     no profile, a word's, keeps its own layers)."""
@@ -280,8 +284,7 @@ def stable_seed(request_id: str) -> int:
 
 # ---------------------------------------------------------------- strength table
 
-def norm_table(model_name: str, entries: Optional[list[dict]] = None, n_traces: int = NORM_TRACES,
-               refresh: bool = False) -> dict:
+def norm_table(model_name: str, entries: Optional[list[dict]] = None, refresh: bool = False) -> dict:
     """Typical residual norm per layer for the served copy ``model_name``, from
     its own most recent unsteered saved traces:
     ``{"model": served name, "checkpoint", "kind", "layers": {l: median}, "streams":
@@ -308,7 +311,7 @@ def norm_table(model_name: str, entries: Optional[list[dict]] = None, n_traces: 
         with _MEASURING:
             data = None if refresh else _cached_norms(cache)      # another request measured it meanwhile
             if data is None:
-                data = _measure_norms(model_name, cache, entries, n_traces)
+                data = _measure_norms(model_name, cache, entries)
     return data
 
 
@@ -325,11 +328,11 @@ def _cached_norms(cache) -> Optional[dict]:
         return None
 
 
-def _measure_norms(model_name: str, cache, entries: Optional[list[dict]], n_traces: int) -> dict:
+def _measure_norms(model_name: str, cache, entries: Optional[list[dict]]) -> dict:
     """norm_table's measurement, written to ``cache``."""
     from .store import read_index
     short = config.short_name(model_name)
-    picked = norm_picks(read_index() if entries is None else entries, short, n_traces)
+    picked = norm_picks(read_index() if entries is None else entries, short, NORM_TRACES)
     has = []                                                  # each picked trace's kinds (its file list only)
     for e in picked:
         try:
@@ -368,7 +371,7 @@ def _measure_norms(model_name: str, cache, entries: Optional[list[dict]], n_trac
     totals = {l: v for l, v in totals.items() if sum(len(x) for x in v)}
     streams = {l: v for l, v in streams.items() if l in totals}
     if not totals:
-        raise ValueError(f"no saved unsteered traces of {short} to measure residual norms on (each served copy "
+        raise ValueError(f"no saved unsteered traces of {short} to measure norms on (each served model "
                          f"has its own); trace a few replies first (metalscope on), then `metalscope vector norms {short}`")
     data = dict(
         model=short, checkpoint=models.checkpoint_of(short), kind=kind, traces=used, tokens=tokens,
@@ -394,7 +397,7 @@ def norms_note(table: Optional[dict]) -> Optional[str]:
     if not isinstance(tokens, int) or tokens >= NORM_MIN_TOKENS:
         return None
     what = f"{n} short trace{'' if n == 1 else 's'} ({tokens} tokens)"
-    return (f"dose units on {table.get('model')} measured on {what}: `metalscope vector norms {table.get('model')} "
+    return (f"norms on {table.get('model')} measured on {what}: `metalscope vector norms {table.get('model')} "
             "--refresh` after a real chat")
 
 
@@ -403,7 +406,8 @@ class NotReady(ValueError):
 
 
 def _one_token(name: str, meta) -> None:
-    """ValueError for a word vector cut to its first token (vectors.from_lens ``cut``): a removal takes a whole word."""
+    """ValueError for an older word vector cut to its first token (its ``cut``; vectors.from_lens now refuses such a
+    word): a removal takes a whole word."""
     if isinstance(meta, dict) and meta.get("cut"):
         raise ValueError(f"{name} is more than one token: a removal takes a one-token word")
 
@@ -475,7 +479,7 @@ def check_spec(spec: SteerSpec, model_name: str) -> None:
     for what, want in layers_of.items():
         no_norm = [l for l in want if l not in table["layers"]]
         if no_norm:
-            raise NotReady(f"no residual norm for {what} at layer {', '.join(map(str, no_norm))} in {model}'s traces: "
+            raise NotReady(f"no norm for {what} at layer {', '.join(map(str, no_norm))} in {model}'s traces: "
                            f"run `metalscope vector norms {model} --refresh` after a traced chat, then steer again")
 
 
@@ -573,7 +577,7 @@ def build_plan(spec: SteerSpec, model_name: str, request_id: str, hc_count: int 
         else:
             no_norm = [l for l in layers if l not in table["layers"]]
             if no_norm:
-                raise ValueError(f"no residual norm for layers {no_norm} in the traces of {model_name}")
+                raise ValueError(f"no norm for layers {no_norm} in the traces of {model_name}")
             dirs = control_direction(vec, layers, pseed) if part.control else {l: vec.vectors[l] for l in layers}
             abs_norm = {l: float(part.strength * table["layers"][l]) for l in layers}
         for l in dirs:

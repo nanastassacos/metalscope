@@ -158,7 +158,7 @@ def test_sweep_zero_strength_is_identity_and_reader_picks_the_effective_layer(ho
     # With an impossible floor no layer qualifies.
     assert C.reader_layer(sw, mass_floor=2.0)["layer"] is None
     # No hooks left behind.
-    from metalscope.hooks import is_hooked
+    from tests.helpers import is_hooked
     assert not any(is_hooked(l) for l in engine.model.model.layers)
 
 
@@ -191,7 +191,7 @@ def test_generation_runs_three_conditions_and_a_ladder(home):
     assert C.measure._fluency(list(range(60)), 100, "half way there")["early_stop"] is False
     assert C.measure._fluency([1], 100, "B")["short"] is True and C.measure._fluency(list(range(C.SHORT_TOKENS)), 100, "x")["short"] is False
     assert C.measure._concept_hits("Substantially changed, I think", ["change", "shift"], exclude="A) Largely the same B) Substantially changed") == []
-    from metalscope.hooks import is_hooked
+    from tests.helpers import is_hooked
     assert not any(is_hooked(l) for l in engine.model.model.layers)
 
 
@@ -292,16 +292,15 @@ def test_profile_end_to_end_on_tiny_model_with_identity_lens(home):
     write_concept(name, n=6)
     concept = C.load_concept(name, "toy")
     prof = C.profile(engine, concept, log_fn=lambda s: None)              # presence, as learn's GPU stage starts
-    assert prof["concept"] == "toy" and set(prof["stats"]) == {"0", "1", "2"} and prof["inputs"]["word_tokens"]
+    assert prof["concept"] == "toy" and set(prof["stats"]) == {"0", "1", "2"}
     assert "writer" in prof and "adjacent_cosine" in prof and "reader" not in prof and "coarse" not in prof
     # learn's selection sweep (learn/gpu.py measure_push), on two items at two layers.
-    from metalscope.concepts.run import sweep_inputs, sweep_json
+    from metalscope.concepts.run import sweep_json
     vec, table = vectors.load_vector(name, "toy"), steer.norm_table(name)
     prompts = C.prompts_for(engine.tok, concept.task, 2)
     sw = C.sweep(engine, vec, table, prompts, [0, 2], [0.5], (1,))
     prof["coarse"] = sweep_json(sw)
     prof["coarse"]["reader"] = prof["reader"] = C.reader_layer(sw)
-    prof["inputs"].update(sweep_inputs(table, [0, 2], (0.5,), (1,), 2))
     L, _ = prof["reader"]["layer"], prof["reader"]["best"]["strength"]
     C.attach_generation(prof, C.generation(engine, concept, vec, table, L, 0.5, max_tokens=4, ladder=(0.5,),
                                            ladder_items=1))
@@ -316,8 +315,8 @@ def test_profile_end_to_end_on_tiny_model_with_identity_lens(home):
     assert set(ch) == {"base", "concept", "control"} and ch["base"] == saved["reader"]["base_chosen"] and ch["concept"] == saved["reader"]["best"]["chosen"]
     assert any("as the most likely option letter" in s for s in C.summary_lines(saved))
     assert not any("half the letter mass" in s for s in C.summary_lines(saved)) and "flipped" not in C.summarize(saved)["reader"]
-    # No chat calibration: no /steer default, and the line says so.
-    assert "  /steer default: not calibrated (concept calibrate sets it)" in C.summary_lines(saved)
+    # No chat calibration: no steer default, and the line says so.
+    assert "  steer default: not calibrated (concept calibrate sets it)" in C.summary_lines(saved)
     assert vectors.find_vector(name, "toy") is not None          # the vector is stored for the steer header
     assert any("reader" in line for line in C.summary_lines(prof))
 
@@ -354,45 +353,6 @@ def test_paired_null_flips_labels_within_pairs():
     shared = 3 * rng.standard_normal((16, 64))
     null = C.contrast_stats(shared + 0.5 * rng.standard_normal((16, 64)), shared + 0.5 * rng.standard_normal((16, 64)), permutations=99)
     assert null["p_value"] > 0.05
-
-
-def _stored_profile(n=16, layers=(0, 1, 2), seed=0):
-    """A stored profile with every section."""
-    rng = np.random.default_rng(seed)
-    stats = {str(l): dict(dprime=3.0, heldout=1.0, natural_norm=1.0, p_value=0.2, perm_p95=0.6, perm_mean=0.0, permutations=200, streams=[],
-                          fold_repeats=C.FOLD_REPEATS) for l in layers}
-    return dict(concept="toy", title="Toy", model="tiny", n_pos=n, n_neg=n, position="mean",
-                inputs=dict(n_pos=n, n_neg=n, position="mean", n_layers=len(layers), pos_example="a", neg_example="b", sink=4,
-                            words=["w"], word_tokens=["w"], target_words=["t"], target_tokens=["t"]), stats=stats,
-                adjacent_cosine={"0": 0.1, "1": 0.2}, writer=dict(first=None, jump=1, rule="p < 0.01", alpha=0.01), carrier=None,
-                reader=dict(layer=1, base_p=0.3, base_chosen=0.25, best=dict(strength=0.5, concept=0.8, control=0.1, effect=0.7, concept_mass_ratio=0.97,
-                                                                         control_mass_ratio=0.99, chosen=0.6, control_chosen=0.3)),
-                coarse=dict(layers=[0, 2], x=rng.random(3).tolist()), full=dict(layers=[1]), split=None, chain=None,
-                lens_words={"1": [["w", 0.5]]}, readability={"1": dict(diff_all=0.1, diff_last=0.2)},
-                generation=dict(layer=1, strength=0.5, task_items=[], items=[], ladder=[], reader_strength=0.5, below_edge=True,
-                                summary={k: dict(target=0.5, concept_words=0.2) for k in ("base", "concept", "control")}),
-                word_ids=[1], target_ids=[2], seconds=12.5)
-
-
-def test_an_old_profile_with_the_retired_sections_still_reads():
-    """A profile from the retired ``concept profile`` (lens readability and words, the chain, the refined sweep, the
-    meter's layer and sentence scores) or with the words-or-more split loads and summarizes its other parts; the
-    retired sections are not read."""
-    prof = dict(_stored_profile(), generation=None, meter_layer=1)          # the fixture's generation is a stub
-    for st in prof["stats"].values():
-        st.update(scores_pos=[1.0, 2.0], scores_neg=[-1.0, -2.0])
-    prof["chain"] = dict(layer=1, strength=0.5, lens_layers=[1, 2], conditions={
-        k: dict(logodds=0.0, words={"1": 0.0, "2": 1.0}, target={}) for k in ("base", "concept", "control")})
-    prof["full"] = dict(layers=[1], strengths=[0.5], prompts=dict(base_p=[0.2]))
-    whole = dict(effect=0.7)
-    prof["split"] = dict(layer=1, strength=0.5, rank=6, width=8, energy=0.9, readable_share=0.4, random_share=0.3,
-                         conditions=dict(whole=whole, readable=whole, remainder=whole), readable_words=[["w", 0.5]],
-                         chain={"readable": prof["chain"], "remainder": prof["chain"]})
-    lines = C.summary_lines(prof)
-    assert "split" not in C.summarize(prof) and not any("words or more" in l for l in lines)
-    assert any(l.strip().startswith("reader: L1") for l in lines) and not any(l.strip().startswith(("lens:", "chain:")) for l in lines)
-    assert "lens_words" not in C.summarize(prof) and C.summarize(prof)["reader"]["layer"] == 1
-    assert "meter" not in C.summarize(prof)
 
 
 def _loop_heldout(P, N, folds, rng):
@@ -438,19 +398,16 @@ def _steer_profile(reader=(8, 0.8), gen=(8, 0.4), edge=0.8):
 
 
 def test_generation_dose():
-    # learn's test dose, never a /steer default. The generation ran one dose below the reader's (which is the edge):
-    # the generation's dose.
-    p = _steer_profile()
+    # learn's test dose, never a steer default: the reader's dose, below the edge.
+    p = _steer_profile(reader=(8, 0.4), gen=(8, 0.4), edge=1.6)
     assert C.generation_dose(p) == dict(layer=8, strength=0.4)
-    # A generation at another layer is not evidence for the reader layer: the reader's dose, below the edge.
-    p = _steer_profile(reader=(8, 0.4), gen=(12, 0.4), edge=1.6)
-    assert C.generation_dose(p) == dict(layer=8, strength=0.4)
-    # The generation itself at the edge: half the edge.
-    p = _steer_profile(reader=(8, 0.8), gen=(8, 0.8), edge=0.8)
-    assert C.generation_dose(p) == dict(layer=8, strength=0.4)
-    # No generation: the reader's dose; nothing breaks: the generation's dose at any size.
+    # At the edge or past it: half the edge.
+    for strength in (0.8, 1.6):
+        p = _steer_profile(reader=(8, strength), gen=(8, strength), edge=0.8)
+        assert C.generation_dose(p) == dict(layer=8, strength=0.4)
+    # No generation, or nothing breaks: the reader's dose at any size.
     assert C.generation_dose(_steer_profile(gen=None)) == dict(layer=8, strength=0.8)
-    assert C.generation_dose(_steer_profile(gen=(8, 1.6), edge=None)) == dict(layer=8, strength=1.6)
+    assert C.generation_dose(_steer_profile(reader=(8, 1.6), gen=(8, 1.6), edge=None)) == dict(layer=8, strength=1.6)
     assert C.generation_dose(dict(reader=None)) is None
 
 
@@ -458,18 +415,19 @@ def test_steer_dose_is_the_chat_calibration_only():
     # Without a calibration there is no default, whatever the profile measured.
     p = _steer_profile(reader=(8, 0.8), gen=(8, 0.8), edge=0.8)
     assert C.steer_dose(p) is None and C.steer_dose(_steer_profile(gen=None)) is None
-    # A chat calibration steered at the reader layer sets it; an older (version 3) calibration, one at
-    # another layer or one without a dose sets nothing.
+    # A chat calibration steered at the reader layer sets it; one of another version, at another layer or without a
+    # dose sets nothing.
     chat = dict(version=4, layer=8, default_dose=0.3)
     assert C.steer_dose(p, chat) == dict(layer=8, strength=0.3, basis="chat")
     assert C.steer_dose(p, dict(chat, default_dose=0.5)) == dict(layer=8, strength=0.5, basis="chat")
-    for other in (dict(x=0.9, steer=dict(layer=8, dose=0.3)), dict(chat, layer=9), dict(chat, default_dose=None),
-                  dict(chat, version=3), dict(version=3, layer=8, outcome="scored", default_dose=0.3)):
+    for other in (dict(chat, layer=9), dict(chat, default_dose=None),
+                  dict(chat, version=None)):
         assert C.steer_dose(p, other) is None
     assert C.steer_dose(dict(reader=None), chat) is None
 
 
 def test_attach_generation_records_the_dose():
+    """``reader_strength`` is in every profile written: 0.1.x's ``concept pull`` reads it from a pack's."""
     p = _steer_profile()
     g = p.pop("generation")
     C.attach_generation(p, dict(g, strength=0.4))
@@ -478,20 +436,23 @@ def test_attach_generation_records_the_dose():
     assert p["generation"]["below_edge"] is False
 
 
-def test_an_old_status_block_is_read_by_nothing(home):
-    d = write_concept("tiny")
-    meta = json.loads((d / "concept.json").read_text())
-    meta["status"] = dict(decision="drop", date="2026-10-06", reason="Presence fails. More text.")
-    (d / "concept.json").write_text(json.dumps(meta))
-    row = next(c for c in C.list_concepts("tiny") if c["name"] == "toy")
-    prof = _stored_profile()
-    assert "status" not in row and "status" not in C.summarize(prof)
+@pytest.mark.parametrize("reader, gen, edge, why", [
+    ((8, 0.4), (8, 0.4), 1.6, "the reader's dose"),
+    ((8, 0.8), (8, 0.8), 0.8, "the reader's dose; at or past the fluency edge (0.8): expect damaged replies"),
+    ((8, 0.8), (8, 0.4), 0.8, "below the reader's dose 0.8, which is at or past the fluency edge 0.8"),
+    ((8, 0.4), (8, 0.6), 1.6, "not the reader's dose 0.4"),
+    ((8, 0.4), (12, 0.4), 1.6, "at a layer other than the reader's (L8), given by hand")])
+def test_a_stored_generation_says_why_it_ran_at_its_dose(reader, gen, edge, why):
+    p = _steer_profile(reader=reader, gen=gen, edge=edge)
+    C.attach_generation(p, p["generation"])
+    assert C.summary.generation_dose_why(p) == why
 
 
 def test_summary_has_what_steer_needs(home):
     _, prof = fake_profile(home)
     s = C.summarize(prof)
     assert s["reader"] == dict(layer=1, strength=0.5, concept=0.8, control=0.1) and s["generation"] == dict(edge=2.0)
+    assert any("(dose: the reader's dose)" in l for l in C.summary_lines(prof))
     assert C.fluency_rungs(None) is None and C.fluency_rungs(dict(ladder=[generation_rung(0.0), generation_rung(0.5)]))["edge"] is None
 
 
@@ -501,10 +462,10 @@ def test_summary_carries_the_default_steer_dose(home):
     s = C.summarize(prof)
     assert s["steer"] is None
     shown = dict(prof, n_pos=3, n_neg=3, position="mean")
-    assert "  /steer default: not calibrated (concept calibrate sets it)" in C.summary_lines(shown)
+    assert "  steer default: not calibrated (concept calibrate sets it)" in C.summary_lines(shown)
     cal = dict(version=models.CALIBRATION_VERSION, default_dose=0.3, layer=1, good=15, turns=18)
     assert C.summarize(prof, cal)["steer"] == dict(layer=1, strength=0.3, basis="chat")
-    assert "  /steer default: L1 @ 0.3 (the most good replies in conversation: 15/18)" in C.summary_lines(shown, cal)
+    assert "  steer default: L1 @ 0.3 (the most good replies in conversation: 15/18)" in C.summary_lines(shown, cal)
 
 
 def test_summary_says_the_push_both_ways(home):

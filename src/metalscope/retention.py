@@ -3,7 +3,7 @@
 What goes first when the total passes the budget:
 
     1. automated runs (store.is_automated: calibrate-*, ladder-*, bench ...), oldest first
-    2. chats (Pi's pi-* clients, and requests with no client), oldest first
+    2. chats (requests with no client, and the pi-<hex> sessions of Pi's old extension), oldest first
 
 Never removed:
 
@@ -29,7 +29,6 @@ import dataclasses
 import json
 import logging
 import math
-import os
 import re
 import shutil
 import threading
@@ -40,14 +39,15 @@ from typing import Optional
 
 from . import config
 from .models import NAME_RE
-from .store import PART, _entry, append_index, index_entry, is_automated, named, norm_picks, rewrite_index
+from .store import PART, append_index, index_entry, is_automated, named, norm_picks, read_entry, rewrite_index
 
 log = logging.getLogger("metalscope")
 GB = 1000 ** 3
 DEFAULT_BUDGET = 10 * GB
 CUT_SHORT_AGE = 86400   # a save's dot folder untouched this long was cut short (a save takes a minute at most)
 SLACK = 0.9          # the automatic prune goes down to this share of the budget: one rewrite, not one per save
-_UNITS = {"": GB, "k": 1000, "kb": 1000, "m": 1000 ** 2, "mb": 1000 ** 2, "g": GB, "gb": GB, "t": 1000 ** 4, "tb": 1000 ** 4}
+_UNITS = {"": GB, "k": 1000, "kb": 1000, "m": 1000 ** 2, "mb": 1000 ** 2, "g": GB, "gb": GB,
+          "t": 1000 ** 4, "tb": 1000 ** 4}
 
 
 # -- the budget ------------------------------------------------------------
@@ -110,25 +110,6 @@ def pin(trace_id: str, on: bool = True) -> set[str]:
 
 
 # -- sizes -----------------------------------------------------------------
-def folder_bytes(path) -> int:
-    """The bytes of the files under ``path`` (0 when it is gone)."""
-    total, stack = 0, [str(path)]
-    while stack:
-        try:
-            with os.scandir(stack.pop()) as it:
-                for d in it:
-                    try:
-                        if d.is_dir(follow_symlinks=False):
-                            stack.append(d.path)
-                        elif d.is_file(follow_symlinks=False):
-                            total += d.stat(follow_symlinks=False).st_size
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-    return total
-
-
 def size_of(e: dict) -> int:
     """An index entry's recorded size (``bytes``), 0 when not recorded."""
     n = e.get("bytes")
@@ -164,7 +145,7 @@ class Usage:
         except OSError:
             return self
         cut = data.rfind(b"\n") + 1                       # a line still being written is read next time
-        for e in map(_entry, data[:cut].decode(errors="replace").splitlines()):
+        for e in map(read_entry, data[:cut].decode(errors="replace").splitlines()):
             if e and e.get("path"):
                 self.bytes += size_of(e)
                 self.count += 1
@@ -220,7 +201,7 @@ def plan(entries: list[dict], limit: int, pins: Optional[set] = None,
     newest = sorted(live, key=lambda e: e.get("time", 0), reverse=True)        # read_index's order
     for model in {config.short_name(e.get("model")) for e in live}:
         for e in norm_picks(newest, model):
-            why[id(e)] = "the strength table's newest unsteered"
+            why[id(e)] = "the norms' newest unsteered"
     for e in live:
         if str(e.get("id")) in pins:
             why[id(e)] = "pinned"
@@ -268,7 +249,7 @@ def prune(limit: Optional[int] = None, dry_run: bool = False, before: Optional[f
     if not dry_run:
         _remove_cut_short(root)
     try:
-        raw = [e for e in map(_entry, config.index_path().read_text().splitlines()) if e]
+        raw = [e for e in map(read_entry, config.index_path().read_text().splitlines()) if e]
     except OSError:
         raw = []
     lost = _unindexed(root, raw)
@@ -363,9 +344,11 @@ def summary(res: Result) -> list[str]:
     if res.before is None and res.after_bytes > res.budget:
         lines.append(f"still over the budget: the protected traces alone take {fmt_size(res.after_bytes)}")
     if res.adopted:
-        lines.append(f"{'would adopt' if res.dry_run else 'adopted'}: {res.adopted:,} trace folders the index did not list")
+        said = "would adopt" if res.dry_run else "adopted"
+        lines.append(f"{said}: {res.adopted:,} trace folders the index did not list")
     if res.stale:
-        lines.append(f"index lines for folders already gone: {res.stale:,} ({'would be dropped' if res.dry_run else 'dropped'})")
+        said = "would be dropped" if res.dry_run else "dropped"
+        lines.append(f"index lines for folders already gone: {res.stale:,} ({said})")
     return lines
 
 

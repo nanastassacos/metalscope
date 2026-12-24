@@ -17,6 +17,7 @@ The API key is sent to the server and nowhere else; it is never printed.
 from __future__ import annotations
 
 import json
+import re
 import socket
 import subprocess
 import time
@@ -25,8 +26,10 @@ import urllib.parse
 import urllib.request
 from http.cookiejar import CookieJar
 from pathlib import Path
+from typing import Callable
 
-from .. import config
+from .. import config, proc
+from . import install
 
 SETTINGS = Path.home() / ".omlx/settings.json"
 OMLX_CLI = Path.home() / ".omlx/bin/omlx"
@@ -44,8 +47,8 @@ class ServerError(Exception):
         self.status = status
 
 
-def read_settings(path: Path | None = None) -> dict:
-    return config.read_json(path or SETTINGS, {})
+def read_settings() -> dict:
+    return config.read_json(SETTINGS, {})
 
 
 def server_url(settings: dict | None = None) -> str:
@@ -82,8 +85,8 @@ def key_refused(base_url: str) -> str:
 
 
 class Admin:
-    def __init__(self, base_url: str | None = None, api_key: str | None = None, settings_path: Path | None = None):
-        settings = read_settings(settings_path)
+    def __init__(self, base_url: str | None = None, api_key: str | None = None):
+        settings = read_settings()
         self.base_url = (base_url or server_url(settings)).rstrip("/")
         self.api_key = api_key if api_key is not None else (settings.get("auth") or {}).get("api_key")
         self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
@@ -105,7 +108,8 @@ class Admin:
                 detail = json.loads(exc.read()).get("detail")
             except (ValueError, AttributeError):
                 detail = None
-            raise ServerError(f"{method} {path}: HTTP {exc.code}" + (f": {detail}" if detail else ""), exc.code) from None
+            raise ServerError(f"{method} {path}: HTTP {exc.code}" + (f": {detail}" if detail else ""),
+                              exc.code) from None
         except (urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             if isinstance(reason, TimeoutError):      # up but slow (a load can take minutes): not a reason to restart
@@ -141,8 +145,24 @@ class Admin:
         self.login()
         return self._request(method, "/admin/api" + path, body, timeout=timeout)[1]
 
+    def memory(self) -> tuple[int, int]:
+        """oMLX's own memory count now (GET /admin/api/activity), in bytes, what its memory guard acts on: the oMLX
+        process's physical footprint as macOS counts it (less graphics memory MLX has released), at least MLX's
+        active memory (during a request a value the scheduler cached), plus models served from other processes
+        (0.8.7: ProcessMemoryEnforcer._current_usage_bytes); then model_memory_used (the same with the guard on).
+        With the guard off oMLX reports 0: ServerError, not a reading."""
+        a = self._admin("GET", "/activity").get("active_models") or {}
+        mp = a.get("memory_pressure") or {}
+        if not mp.get("enabled", True):
+            raise ServerError("oMLX's memory guard is off: it counts nothing")
+        return mp.get("current_bytes") or 0, a.get("model_memory_used") or 0
+
+    def v1_models(self, timeout: float = 10) -> list[dict]:
+        """What oMLX's /v1/models lists, each model's entry."""
+        return self._request("GET", "/v1/models", bearer=True, timeout=timeout)[1].get("data", [])
+
     def models(self) -> list[str]:
-        return [m["id"] for m in self._request("GET", "/v1/models", bearer=True)[1].get("data", [])]
+        return [m["id"] for m in self.v1_models()]
 
     def admin_models(self) -> list[dict]:
         return self._admin("GET", "/models").get("models", [])
@@ -190,55 +210,91 @@ def _quote(model_id: str) -> str:
     return urllib.parse.quote(model_id, safe="")
 
 
-def _pid(base_url: str | None = None) -> str | None:
+def server_pid(base_url: str | None = None) -> str | None:
     """The pid listening on the server's port (another omlx-server, a test copy on another port say, is not it);
     pgrep's first omlx-server when lsof finds nothing to ask."""
     port = urllib.parse.urlparse(base_url or server_url()).port or 8008
-    try:
-        out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], capture_output=True,
-                             text=True).stdout.split()
+    for cmd in (["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], ["pgrep", "-x", "omlx-server"]):
+        out = (proc.run_out(cmd, timeout=proc.TOOL_TIMEOUT) or "").split()      # a hung lsof: given up on
         if out:
             return out[0]
-    except OSError:
-        pass
-    try:
-        return subprocess.run(["pgrep", "-x", "omlx-server"], capture_output=True, text=True).stdout.split()[0]
-    except (OSError, IndexError):
-        return None
+    return None
 
 
+APP_PROC = "/Contents/MacOS/oMLX$"      # the menu-bar app's process, for pgrep and pkill
+QUIT_WAIT = 20.0        # seconds the app is given to end after its SIGTERM
 APP_SETTLE = 5.0        # seconds oMLX's menu-bar app is given before its CLI is asked to start the server
 
 
 def _app_to_open() -> Path | None:
     """oMLX's menu-bar app when it is installed and not running; None too when that cannot be told."""
-    from .install import DEFAULT_APP
     try:
-        gone = subprocess.run(["pgrep", "-f", "/Contents/MacOS/oMLX$"], capture_output=True).returncode == 1
+        gone = subprocess.run(["pgrep", "-f", APP_PROC], capture_output=True).returncode == 1
     except OSError:
         return None
-    return DEFAULT_APP if gone and DEFAULT_APP.exists() else None
+    return install.DEFAULT_APP if gone and install.DEFAULT_APP.exists() else None
 
 
 def cli_start(cli: Path, *more: str) -> None:
     """`omlx start`, oMLX's menu-bar app opened first when it is not running (in the background). Left to open the
     app itself, `omlx start` can fail to control it (oMLX 0.8.2: "Failed to control oMLX.app: timed out"): the app
     then quits within half a minute, the server is left with nothing to start it again, and each later restart shows
-    the app's icon coming and going (2026-11-22). Opened first, the app stays and owns the server."""
+    the app's icon coming and going (2026-11-22). Opened first, the app stays and owns the server. It is opened
+    with the hook's environment (install.hook_env), which its server has too: oMLX loads metalscope by it alone."""
     app = _app_to_open()
     if app:
-        subprocess.run(["open", "-g", "-a", str(app)], capture_output=True)
+        env = [x for k, v in install.hook_env().items() for x in ("--env", f"{k}={v}")]
+        subprocess.run(["open", "-g", "-a", str(app), *env], capture_output=True)
         time.sleep(APP_SETTLE)
     subprocess.run([str(cli), "start", *more], capture_output=True, timeout=150)
 
 
-def _hooked(app: Path) -> bool:
-    """oMLX.app's Python runs this metalscope's current hook."""
-    from . import install
+def _reopen(admin: Admin, cli: Path | None) -> str | None:
+    """The pid of the running oMLX.app that restart must quit and open again: the app cli_start opens, a tested
+    oMLX, the hook installed, its server (this machine's) without the routes, and the
+    app's own environment without the hook's: started from the Dock or at login, it would start every server the
+    same. None when any of it cannot be told, and for an app metalscope opened (its routes are missing for
+    another reason, which opening it again would not change)."""
+    if not cli or admin.base_url != server_url() or admin.trace_status() is not None or admin.trace_error != 404:
+        return None
+    app = install.DEFAULT_APP
+    version = install.omlx_version(app)
+    if not version or install.untested(version):
+        return None
     try:
-        return install.hook_state(app)["current"]
+        if not install.hook_state()["current"]:
+            return None
+        pids = subprocess.run(["pgrep", "-f", f"^{re.escape(str(app))}{APP_PROC}"], capture_output=True,
+                              text=True).stdout.split()
+        shown = subprocess.run(["ps", "eww", "-o", "command=", "-p", *pids], capture_output=True,
+                               text=True).stdout if len(pids) == 1 else ""
     except (OSError, subprocess.CalledProcessError):
-        return False
+        return None
+    ours = any(f"{k}={v}" in shown for k, v in install.hook_env().items())
+    return pids[0] if " HOME=" in shown and not ours else None
+
+
+def _reopened(admin: Admin, cli: Path | None, log) -> bool:
+    """_reopen's app quit and opened again with the hook's environment: its server stopped through it, the app
+    ended (SIGTERM: it reaps its server) and waited for, as cli_start opens only an app that is gone. False when
+    there is none to reopen or it did not quit: the restart then goes its usual way."""
+    pid = _reopen(admin, cli)
+    quit_ = False
+    try:
+        if pid:
+            subprocess.run([str(cli), "stop"], capture_output=True, timeout=150)
+            subprocess.run(["kill", pid], capture_output=True)
+            end = time.monotonic() + QUIT_WAIT
+            while not (quit_ := subprocess.run(["kill", "-0", pid], capture_output=True).returncode != 0) \
+                    and time.monotonic() < end:
+                time.sleep(0.5)
+            if quit_:
+                cli_start(cli)
+            else:
+                log("oMLX.app did not quit: its server restarts without metalscope")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"opening oMLX.app again failed ({exc})")
+    return quit_
 
 
 def status(admin: Admin, log=print, app: Path | None = None) -> None:
@@ -247,7 +303,7 @@ def status(admin: Admin, log=print, app: Path | None = None) -> None:
     if not admin.listening():
         log(f"server {admin.base_url}: not listening")
         return
-    pid = _pid(admin.base_url)
+    pid = server_pid(admin.base_url)
     log(f"server {admin.base_url}: listening" + (f" (omlx-server pid {pid})" if pid else ""))
     try:
         served = admin.models()
@@ -268,14 +324,13 @@ def status(admin: Admin, log=print, app: Path | None = None) -> None:
     if trace is None and admin.trace_error == 401:
         log(f"metalscope: {key_refused(admin.base_url)}")
     elif trace is None:
-        from . import install
         app = app or install.run_app()
         untested = install.untested(install.omlx_version(app))
         if untested:                  # installing again changes nothing: the hook loads and leaves oMLX alone
             log("metalscope: off in this oMLX")
             for line in untested:
                 log(f"  {line}")
-        elif admin.trace_error == 404 and _hooked(app):      # installing again changes nothing
+        elif admin.trace_error == 404 and install.hook_state()["current"]:      # installing again changes nothing
             log(f"metalscope: not loaded in this oMLX: {NOT_LOADED}")
         else:
             log("metalscope: routes not mounted (run `metalscope omlx install`, then restart oMLX)")
@@ -290,12 +345,16 @@ def restart(admin: Admin, model: str | None = None, cli: Path | None = OMLX_CLI,
     cannot; wait for /v1/models, then load ``model``. One route at a time: a second restart sent while the first is
     under way can leave the server down for minutes."""
     t0 = time.monotonic()
-    old_pid = _pid(admin.base_url) if admin.base_url == server_url() else None  # pgrep only knows the local server
+    # pgrep only knows the local server
+    old_pid = server_pid(admin.base_url) if admin.base_url == server_url() else None
     cli = cli if cli and Path(cli).exists() else None
     try:
-        admin.restart_api()
-        admin.wait(up=False, timeout=down_timeout)  # the old process answers for a moment after the 202
-        via = "admin API"
+        if _reopened(admin, cli, log):
+            old_pid, via = None, "oMLX.app opened again (it ran without metalscope's hook)"
+        else:
+            admin.restart_api()
+            admin.wait(up=False, timeout=down_timeout)  # the old process answers for a moment after the 202
+            via = "admin API"
     except ServerError as exc:
         if not cli:
             raise
@@ -308,7 +367,7 @@ def restart(admin: Admin, model: str | None = None, cli: Path | None = OMLX_CLI,
     log(f"restart requested via {via} ({time.monotonic() - t0:.1f}s)")
     if old_pid:  # don't let the old process satisfy the wait below
         end = time.monotonic() + down_timeout
-        while _pid(admin.base_url) == old_pid and time.monotonic() < end:
+        while server_pid(admin.base_url) == old_pid and time.monotonic() < end:
             time.sleep(0.5)
     up = admin.wait(up=True, timeout=min(timeout, 30) if cli else timeout)
     # Nothing started it again (no menu-bar app behind it, or a restart that only stopped it). Up to three times: on
@@ -337,11 +396,41 @@ def load(admin: Admin, model_id: str, log=print) -> None:
     log(f"{res.get('message') or 'loaded ' + model_id} ({time.monotonic() - t0:.1f}s)")
 
 
+def wait_unloaded(admin, model_id: str, timeout: float = 180.0, sleep: float = 1.0,
+                  log: Callable[[str], None] = print) -> bool:
+    """Poll oMLX until ``model_id`` is neither loaded nor loading. oMLX's
+    unload answers 202 while it aborts active requests, before the model is
+    gone, so the answer alone does not mean the memory is free."""
+    deadline = time.monotonic() + timeout
+    while True:
+        state = next((m for m in admin.admin_models() if m.get("id") == model_id), None)
+        if state is None or (not state.get("loaded") and not state.get("is_loading")):
+            return True
+        if time.monotonic() >= deadline:
+            log(f"{model_id} still {'loading' if state.get('is_loading') else 'loaded'} after {timeout:.0f}s")
+            return False
+        time.sleep(sleep)
+
+
+def wait_no_loading(admin, timeout: float = 300.0, sleep: float = 2.0, log: Callable[[str], None] = print) -> bool:
+    """Poll until no model is loading. A load that passed oMLX's guard just
+    before the lock was taken keeps going; its weights are not resident yet,
+    so a memory reading taken meanwhile would be too high."""
+    deadline = time.monotonic() + timeout
+    while True:
+        loading = [m["id"] for m in admin.admin_models() if m.get("is_loading")]
+        if not loading:
+            return True
+        if time.monotonic() >= deadline:
+            log(f"still loading after {timeout:.0f}s: {', '.join(loading)}")
+            return False
+        time.sleep(sleep)
+
+
 def unload(admin: Admin, model_id: str, log=print, timeout: float = 180.0) -> None:
     """Unload and wait until the model is gone. oMLX answers 202 ("Aborting
     active requests before unloading") while requests are in flight, before
     the memory is free; returning then let a following load overlap it."""
-    from ..gpulock import wait_unloaded
     res = admin.unload(model_id)
     log(res.get("message") or f"unloading {model_id}")
     if not wait_unloaded(admin, model_id, timeout=timeout, log=log):

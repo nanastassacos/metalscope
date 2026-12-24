@@ -44,7 +44,8 @@ def test_bundled_command_imports_this_package_and_nothing_else_of_ours(tmp_path,
 def test_a_job_runs_in_the_python_of_the_install_whose_hook_the_server_runs(tmp_path, monkeypatch):
     """Inside oMLX's server (its hook loaded) a job runs in the Python that ran `omlx install` for that hook, as the
     hook's manifest records it: of two installs, the last to run `omlx install`, whatever order, and never what
-    `pi install` recorded for Pi. With none recorded (a manifest from before, or none) the job is refused up front,
+    `metalscope pi install` recorded for the old Pi extension (cli.json). With none recorded (a manifest from before,
+    or none) the job is refused up front,
     naming the fix: oMLX's bundled Python cannot import mlx once the job's environment is cleaned. Outside oMLX (the
     ds4 proxy, run by the install's own Python) this Python."""
     import json
@@ -84,7 +85,7 @@ def test_a_job_runs_in_the_python_of_the_install_whose_hook_the_server_runs(tmp_
         (tmp_path / name / "python").write_text("")
         installs[name] = (tmp_path / name / "python", tmp_path / name / "metalscope")
     (tmp_path / "data").mkdir(exist_ok=True)
-    (tmp_path / "data" / "cli.json").write_text(json.dumps({"python": str(installs["a"][0])}))   # Pi's, not the server's
+    (tmp_path / "data" / "cli.json").write_text(json.dumps({"python": str(installs["a"][0])}))   # the old Pi extension's
     for order in (("a", "b"), ("b", "a")):
         for name in order:
             with monkeypatch.context() as m:

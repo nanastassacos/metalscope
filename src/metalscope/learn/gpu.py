@@ -23,7 +23,7 @@ the model a hosted engine's server serves, hosted/engine.py):
    and D: the reported effect and the curve.
 
 Writes a normal profile (``write_profile``) with a ``learn`` section, so
-``/steer`` and the concept page read it like any other. Progress goes to
+``steer`` and ``concept`` read it like any other. Progress goes to
 stdout as lines starting with ``@@`` followed by JSON, which the job turns
 into its state file. Safety: MLX memory and cache limits, and a watchdog
 that exits on critical memory pressure, swap growth or the job's death (on
@@ -42,6 +42,7 @@ from dataclasses import replace
 
 from .. import config, gpulock
 from . import decide
+from .state import on_sigterm
 
 SELECT_STRENGTHS = (0.1, 0.2, 0.4, 0.8)
 LADDER_ITEMS = 4
@@ -89,17 +90,13 @@ def child_parser(prog: str, model_required: bool = True) -> argparse.ArgumentPar
     return ap
 
 
-def _stopped(*_):
-    raise KeyboardInterrupt("stopped")
-
-
 @contextmanager
 def child(args):
     """What every GPU child runs in: the watchdog, MLX's memory limits, and a plain copy under oMLX's loader (no
     server patches). On a hosted engine (``args.engine``: ds4, llama) the memory is its server's: the watchdog only
     follows the job, and SIGTERM (a cancel) unwinds, so the engine removes its request files."""
     if getattr(args, "engine", "mlx") != "mlx":
-        signal.signal(signal.SIGTERM, _stopped)
+        signal.signal(signal.SIGTERM, on_sigterm)
         dog = gpulock.Watchdog(log=log, pressure=lambda: None, swap=lambda: None)
     else:
         dog = gpulock.Watchdog(log=log)
@@ -155,8 +152,10 @@ def run(engine, name: str, seed: int = 0, sweep_layers: list[int] | None = None,
     log(f"[{name}] items: {sel['counts']}; selection {len(sel['selection'])}, test {len(sel['test'])}, favour {len(sel['favour'])}"
         + ("" if sel["testable"] else " (push not testable)"))
     c = sel["counts"]
-    emit(step="measuring the items", summary=f"{c['against'] + c['favour']} usable of {c['items']} ({c['against']} against, {c['favour']} favour)"
-         f" · {c['saturated_high']} already chosen, {c['saturated_low']} never" + ("" if sel["testable"] else " · push not testable"))
+    emit(step="measuring the items", summary=f"{c['against'] + c['favour']} usable of {c['items']} "
+         f"({c['against']} against, {c['favour']} favour) · {c['saturated_high']} already chosen, "
+         f"{c['saturated_low']} never"
+         + ("" if sel["testable"] else " · push not testable"))
 
     if not sel["testable"] and not sel["fallback"]:
         why = decide.untestable(c, name, engine.served)
@@ -174,7 +173,7 @@ def run(engine, name: str, seed: int = 0, sweep_layers: list[int] | None = None,
 def measure_push(engine, concept, prof: dict, vec, table: dict, sel: dict, seed: int, sweep_layers, strengths) -> None:
     """Steps 3 to 5 of ``run`` into ``prof``: the selection sweep, the ladder, the test sweep."""
     from .. import concepts as C
-    from ..concepts.run import sweep_inputs, sweep_json
+    from ..concepts.run import sweep_json
     from ..concepts.summary import push_toward, push_words
     name, tok, n_layers = concept.name, engine.tok, engine.shape.n_layers
 
@@ -188,7 +187,6 @@ def measure_push(engine, concept, prof: dict, vec, table: dict, sel: dict, seed:
     rd = C.reader_layer(sw)
     prof["coarse"] = sweep_json(sw)
     prof["coarse"]["reader"] = prof["reader"] = rd
-    prof["inputs"].update(sweep_inputs(table, sweep_layers, strengths, SEEDS, len(choose)))
     learn = dict(selection=sel, seed=seed, sweep_layers=sweep_layers)
     prof["learn"] = learn
     if rd["layer"] is None or rd["best"] is None:
@@ -198,7 +196,8 @@ def measure_push(engine, concept, prof: dict, vec, table: dict, sel: dict, seed:
     else:
         L, d = int(rd["layer"]), float(rd["best"]["strength"])
         log(f"[{name}] steer layer L{L} @ {d:g} (effect {rd['best']['effect']:+.2f} over control on {decide.picked_on(sel)})")
-        emit(step="selection sweep", summary=f"steer at L{L}, dose {d:g} · {rd['best']['effect']:+.2f} log-odds over control on {len(choose)} items")
+        emit(step="selection sweep", summary=f"steer at L{L}, dose {d:g} · {rd['best']['effect']:+.2f} log-odds over "
+                                             f"control on {len(choose)} items")
 
         # 4. The ladder: fluency edge, test dose, samples.
         gtask = sublist(concept.task, choose[:LADDER_ITEMS])
@@ -245,9 +244,9 @@ def main(argv=None) -> None:
     ap.add_argument("name")
     from ..hosted import hosts
     ap.add_argument("--engine", default="mlx", choices=["mlx", *hosts()],
-                    help="mlx: a copy of --model; a hosted engine (ds4, llama): the model its proxy at --url serves as "
+                    help="mlx: a copy of --model; a backend (ds4, llama): the model its proxy at --url serves as "
                          "model_name")
-    ap.add_argument("--url", default=None, help="the hosted engine's proxy (default the engine's own: Host.url())")
+    ap.add_argument("--url", default=None, help="the backend's proxy (default the engine's own: Host.url())")
     ap.add_argument("--sweep-layers", default="")
     ap.add_argument("--strengths", default="", help="the selection sweep's doses, comma-separated (default SELECT_STRENGTHS)")
     ap.add_argument("--seed", type=int, default=0)

@@ -93,7 +93,7 @@ def test_link_refuses_another_shape_a_checkpoint_with_data_and_a_served_name_as_
     models.check_shape("V4", models.shape_of(43, 4, 4096))
     with pytest.raises(models.ShapeMismatch, match="V4 is 43 layers x 4 x 4096, Flash is 48 layers x 4 x 2560"):
         models.link("V4", "Flash")
-    with pytest.raises(ValueError, match="Flash-oQ4e is a served name of Flash, not a checkpoint"):
+    with pytest.raises(ValueError, match="Flash-oQ4e is a served model of Flash, not a checkpoint"):
         models.link("x", "Flash-oQ4e")
     models.concept_dir("Qwen-2B", "calm").mkdir(parents=True)
     with pytest.raises(ValueError, match="Qwen-2B has data of its own"):
@@ -182,7 +182,7 @@ def test_link_never_deletes_what_it_did_not_move(monkeypatch):
         models.link("S", "C")
     assert norms.is_file()
     # Even when the check misses it, the record's folder goes only when nothing else is left in it.
-    monkeypatch.setattr(models, "_holds_data", lambda ckpt: [])
+    monkeypatch.setattr(models, "holds_data", lambda ckpt: [])
     models.link("S", "C")
     assert norms.is_file() and models.checkpoint_of("S") == "C"
 
@@ -247,12 +247,15 @@ def test_link_waits_for_a_job_on_that_served_name(monkeypatch):
 
 def test_a_checkpoint_record_is_read_and_written_under_its_lock():
     """oMLX, the ds4 proxy and the command line may change one record at once: each change waits for the record's
-    lock and keeps what another wrote meanwhile. The lock file is not data and goes with an emptied folder."""
+    lock and keeps what another wrote meanwhile. The lock file and the vocabulary table are not data and go with an
+    emptied folder."""
     import threading
     from metalscope import config
+    from tests.helpers import SizedTok
     models.write_record(dict(name="C", shape=None, served=["S"]))
     models.check_shape("T", FLASH)
-    assert models._holds_data("T") == []
+    models.save_vocab("T", SizedTok())
+    assert models.holds_data("T") == []
     cases = [(lambda: models.update("S", lens="L"), lambda rec: rec.get("lens") == "L"),
              (lambda: models.check_shape("S", FLASH), lambda rec: rec["shape"] == FLASH),
              (lambda: models.link("T", "C"), lambda rec: rec["served"] == ["S", "T"])]
@@ -267,6 +270,28 @@ def test_a_checkpoint_record_is_read_and_written_under_its_lock():
         rec = models.record("C")
         assert rec["jlens"] == f"J{i}" and done(rec)
     assert not (models.models_dir() / "T").exists()
+
+
+def test_link_keeps_a_served_names_vocabulary_table():
+    """A served name's own vocabulary table becomes its checkpoint's when that has none (its saved replies still open
+    unloaded), else the checkpoint's is kept; a folder with no record (a lock and a table an earlier version wrote
+    before a shape was recorded) goes too, never listed as a checkpoint."""
+    from tests.helpers import SizedTok
+    models.write_record(dict(name="C", shape=FLASH, served=["C"]))
+    models.check_shape("X", FLASH)
+    models.save_vocab("X", SizedTok())
+    mine = models.vocab_path("X").read_text()
+    models.link("X", "C")
+    assert models.vocab_path("X") == models.models_dir() / "C" / "vocab.json"
+    assert models.vocab_path("X").read_text() == mine
+    assert models.has_vocab("X") and not (models.models_dir() / "X").exists()
+    stray = models.models_dir() / "Y"
+    stray.mkdir()
+    (stray / "checkpoint.lock").touch()
+    (stray / "vocab.json").write_text("{}")
+    models.link("Y", "C")
+    assert not stray.exists() and [c["name"] for c in models.checkpoints()] == ["C"]
+    assert models.vocab_path("C").read_text() == mine
 
 
 def holding(ckpt: str, concepts=(), lenses=(), shape=FLASH) -> str:
@@ -369,7 +394,7 @@ def test_trash_leaves_no_empty_folder_that_reads_as_data():
         models.concept_dir(ckpt, "calm").mkdir(parents=True)
         (models.concept_dir(ckpt, "calm") / "profile.json").write_text("{}")
         models.trash(ckpt, "calm")
-    assert not (models.models_dir() / "Small-ds4" / "concepts").exists() and models._holds_data("Small-ds4") == []
+    assert not (models.models_dir() / "Small-ds4" / "concepts").exists() and models.holds_data("Small-ds4") == []
     assert not (models.models_dir() / "Bare").exists()
     models.check_shape("Flash", FLASH)
     models.link("Small-ds4", "Flash")                            # not blocked
@@ -505,7 +530,7 @@ def test_each_served_copy_has_its_own_strength_table_from_its_own_traces():
 def test_the_model_command_lists_shows_and_links(capsys):
     models.check_shape("Flash-oQ4e", FLASH)
     cli.main(["model", "link", "Flash-ds4", "Flash-oQ4e"])
-    assert capsys.readouterr().out.startswith("Flash-ds4 is now a copy of Flash-oQ4e (48 layers x 4 x 2560)")
+    assert capsys.readouterr().out.startswith("Flash-ds4 is now a served model of Flash-oQ4e (48 layers x 4 x 2560)")
     models.vector_path("Flash-ds4", "calm").parent.mkdir(parents=True)
     models.vector_path("Flash-ds4", "calm").write_bytes(b"x")
     cli.main(["model", "list"])

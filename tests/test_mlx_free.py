@@ -77,14 +77,14 @@ def test_the_hosted_side_runs_without_mlx(tmp_path, monkeypatch):
     from metalscope.live import MANAGER
     from metalscope.llama.host import HOST
     from metalscope.store import Trace, read_index
-    from tests.hosted_helpers import wait_saved, write_norms
-    from tests.test_llama import CAPTURE, QwenTok, tensor_gguf
+    from tests.hosted_helpers import tensor_gguf, wait_saved, write_norms
+    from tests.test_llama import CAPTURE, QwenTok
 
     def refused(self, *a, **k):
         raise ConnectionRefusedError("no server is reached in this test")
     monkeypatch.setattr(socket.socket, "connect", refused)
     monkeypatch.setattr(socket.socket, "connect_ex", lambda self, *a: 111)
-    monkeypatch.setattr(doctor, "pi_listed", lambda: None)            # not the machine's Pi
+    monkeypatch.setattr(doctor, "pi_leftovers", lambda: [])           # not the machine's pi
 
     def cli_run(*words, code=0) -> str:
         """``metalscope WORDS``'s output; it must end with exit status ``code``."""
@@ -100,7 +100,7 @@ def test_the_hosted_side_runs_without_mlx(tmp_path, monkeypatch):
 
     for words in (["--help"], *([c, "--help"] for c in (
             "on", "off", "status", "jobs", "jlens", "traces", "experts", "vector", "doctor", "bench", "concept",
-            "steering", "omlx", "pi", "uninstall", "model", "llama", "ds4")),
+            "steering", "omlx", "uninstall", "model", "llama", "ds4")),
             ["llama", "install", "--help"], ["llama", "serve", "--help"], ["ds4", "serve", "--help"],
             ["concept", "learn", "--help"], ["concept", "list", "--help"]):
         cli_run(*words)
@@ -145,55 +145,52 @@ def test_the_hosted_side_runs_without_mlx(tmp_path, monkeypatch):
     MANAGER.tracers[id(t)] = t
     app = build_app(Served(name, gguf, "http://llama", t), transport=httpx.ASGITransport(app=fake))
     msg = {"model": name, "messages": [{"role": "user", "content": "pancakes"}]}
-    try:
-        with TestClient(app, base_url="http://127.0.0.1:8011", client=("127.0.0.1", 50000)) as http:
-            assert http.get("/scope/api/status").json()["engine"] == "llama"
-            saved = MANAGER.saved
-            r = http.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on"})
-            assert r.status_code == 200, r.text
-            assert seen[-1][1]["scope"]["topk"] == 10 and files["jlens"][:8] == b"DS4JLENS"
-            n_layers, width, out_width = struct.unpack_from("<III", files["jlens"], 12)
-            assert (n_layers, width, out_width) == (2, E, E)
-            assert files["jlens"][28:28 + 2 * E * E] == J[11].tobytes()     # the lens's f16 as it is
-            wait_saved(MANAGER, saved + 1, timeout=30)
-            first = read_index()[0]
-            assert Trace.load(first["path"]).meta["adapter"] == "llama"
+    with TestClient(app, base_url="http://127.0.0.1:8011", client=("127.0.0.1", 50000)) as http:
+        assert http.get("/scope/api/status").json()["engine"] == "llama"
+        saved = MANAGER.saved
+        r = http.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on"})
+        assert r.status_code == 200, r.text
+        assert seen[-1][1]["scope"]["topk"] == 10 and files["jlens"][:8] == b"DS4JLENS"
+        n_layers, width, out_width = struct.unpack_from("<III", files["jlens"], 12)
+        assert (n_layers, width, out_width) == (2, E, E)
+        assert files["jlens"][28:28 + 2 * E * E] == J[11].tobytes()     # the lens's f16 as it is
+        wait_saved(MANAGER, saved + 1, timeout=30)
+        first = read_index()[0]
+        assert Trace.load(first["path"]).meta["adapter"] == "llama"
 
-            # steering: a vector saved (numpy safetensors), steered at a layer the lens reads and one it does not
-            vec = vectors.Vector("soccer", {l: vectors.unit(rng.standard_normal(E)) for l in (3, 11)},
-                                 dict(source="test", hc_count=1))
-            vectors.save_vector(name, vec)
-            write_norms(name, [3, 11])
-            r = http.post("/v1/chat/completions", json=msg, headers={"X-Scope-Steer": "soccer@0.4", "X-Scope-Trace": "on"})
-            assert r.status_code == 200, r.text
-            magic, version, n_vec, width, n_rem = struct.unpack_from("<8sIIII", files["steer"])
-            assert (magic, version, n_vec, width, n_rem) == (b"DS4STEER", 2, 2, E, 0)
-            added = np.frombuffer(files["steer"], "<f4", E, 24 + 4)                      # layer 3's, after its index
-            loaded = vectors.load_vector(name, "soccer")
-            np.testing.assert_allclose(added, 0.4 * 10.0 * loaded.vectors[3], rtol=1e-6)
-            wait_saved(MANAGER, saved + 2, timeout=30)
-            meta = Trace.load(read_index()[0]["path"]).meta["steer"]
-            want = np.linalg.norm(J[11].astype(np.float32) @ loaded.vectors[11])
-            assert meta["name"] == "soccer" and list(meta["readout_norm"]) == ["11"], meta
-            assert abs(meta["readout_norm"]["11"] - want) < 1e-5 * want
+        # steering: a vector saved (numpy safetensors), steered at a layer the lens reads and one it does not
+        vec = vectors.Vector("soccer", {l: vectors.unit(rng.standard_normal(E)) for l in (3, 11)},
+                             dict(source="test", hc_count=1))
+        vectors.save_vector(name, vec)
+        write_norms(name, [3, 11])
+        r = http.post("/v1/chat/completions", json=msg, headers={"X-Scope-Steer": "soccer@0.4", "X-Scope-Trace": "on"})
+        assert r.status_code == 200, r.text
+        magic, version, n_vec, width, n_rem = struct.unpack_from("<8sIIII", files["steer"])
+        assert (magic, version, n_vec, width, n_rem) == (b"DS4STEER", 2, 2, E, 0)
+        added = np.frombuffer(files["steer"], "<f4", E, 24 + 4)                      # layer 3's, after its index
+        loaded = vectors.load_vector(name, "soccer")
+        np.testing.assert_allclose(added, 0.4 * 10.0 * loaded.vectors[3], rtol=1e-6)
+        wait_saved(MANAGER, saved + 2, timeout=30)
+        meta = Trace.load(read_index()[0]["path"]).meta["steer"]
+        want = np.linalg.norm(J[11].astype(np.float32) @ loaded.vectors[11])
+        assert meta["name"] == "soccer" and list(meta["readout_norm"]) == ["11"], meta
+        assert abs(meta["readout_norm"]["11"] - want) < 1e-5 * want
 
-            # a word vector: the GGUF's head row and gain through the lens, with numpy
-            r = http.post("/scope/api/steer/words", json={"name": "w-pancake", "words": ["<5>"], "ids": [5], "model": name})
-            assert r.status_code == 200, r.text
-            assert r.json()["layers"] == [11, 20]
-            word = vectors.load_vector(name, "w-pancake")
-            for l in (11, 20):
-                want = vectors.unit(((head[[5]] * gain) @ J[l].astype(np.float32)).sum(0))
-                np.testing.assert_allclose(word.vectors[l], want, rtol=1e-5, atol=1e-7)
+        # a word vector: the GGUF's head row and gain through the lens, with numpy
+        r = http.post("/scope/api/steer/words", json={"name": "w-pancake", "words": ["<5>"], "ids": [5], "model": name})
+        assert r.status_code == 200, r.text
+        assert r.json()["layers"] == [11, 20]
+        word = vectors.load_vector(name, "w-pancake")
+        for l in (11, 20):
+            want = vectors.unit(((head[[5]] * gain) @ J[l].astype(np.float32)).sum(0))
+            np.testing.assert_allclose(word.vectors[l], want, rtol=1e-5, atol=1e-7)
 
-            for route in ("/scope/api/concepts", "/scope/api/steering", "/scope/api/jobs", "/scope/api/lens/layers",
-                          f"/scope/api/lens?model={name}", f"/scope/api/concept/learn?name=soccer2&model={name}",
-                          f"/scope/api/traces/{first['id']}/routing"):
-                r = http.get(route)
-                assert r.status_code < 500, (route, r.status_code, r.text)
-            assert http.get("/scope/api/lens").json()["installed"] is True
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+        for route in ("/scope/api/concepts", "/scope/api/steering", "/scope/api/jobs", "/scope/api/lens/layers",
+                      f"/scope/api/lens?model={name}", f"/scope/api/concept/learn?name=soccer2&model={name}",
+                      f"/scope/api/traces/{first['id']}/routing"):
+            r = http.get(route)
+            assert r.status_code < 500, (route, r.status_code, r.text)
+        assert http.get("/scope/api/lens").json()["installed"] is True
 
     # a removal's rows and the steering file that carries them
     q = steer.remove_rows([vec.vectors[3], vec.vectors[3], vectors.unit(rng.standard_normal(E))])

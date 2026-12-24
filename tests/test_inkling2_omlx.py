@@ -1,4 +1,4 @@
-"""Inkling 2's adapter on oMLX's own model code (omlx/patches/inkling2, 0.8.3 on; 0.8.4's fused kernels and LoopCD too):
+"""Inkling 2's adapter on oMLX's own model code (omlx/patches/inkling2, its fused kernels and LoopCD too):
 a tiny random model with a loop, two full-attention layers, a sliding window shorter than the prompts and oMLX's Metal
 kernels. Skipped unless omlx is
 importable (oMLX's code and its MLX build ship only inside the app, so the dev venv skips this file: run it under the
@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_map, tree_map_with_path
 
-pytest.importorskip("omlx.patches.inkling2.cache")       # 0.8.3's cache layout
+pytest.importorskip("omlx.patches.inkling2.cache")
 
 from omlx.patches.inkling2 import model as ink  # noqa: E402
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed  # noqa: E402
@@ -66,19 +66,14 @@ def model():
 
 @pytest.fixture(scope="module")
 def wide():
-    """As served: bf16 activations and 128-wide heads, so 0.8.4's fused mix and norm and q/k/v's clips run
-    (test_the_wide_model_reaches_0_8_4s_kernels). The NAX banded attention is reached only where its self-check
+    """As served: bf16 activations and 128-wide heads, so the fused mix and norm and q/k/v's clips run
+    (test_the_wide_model_reaches_the_fused_kernels). The NAX banded attention is reached only where its self-check
     passes (``banded_check_passed``); on the M5 Max this was run on it does not, so no test here covers the fit's NAX
     stub."""
     return tiny(256, 128, mx.bfloat16)
 
 
-# The bf16 model, on 0.8.4's layout only (its fused kernels).
-WIDE = pytest.param("wide", marks=pytest.mark.skipif(not hasattr(ink, "fused"), reason="0.8.4's fused kernels"))
-
-
-@pytest.mark.skipif(not hasattr(ink, "fused"), reason="0.8.4's fused kernels")
-def test_the_wide_model_reaches_0_8_4s_kernels(wide, monkeypatch):
+def test_the_wide_model_reaches_the_fused_kernels(wide, monkeypatch):
     """What the bf16 model is for: its activations are bf16; a prompt chunk takes the fused mix and norm (the MoE's
     input and its float32 copy, which is the rounded input cast: the router reads the same value either way) and
     q/k/v's clips; with the kernels on a fit's plain paths but the NAX attention left on, a fit's batch of 8 rows of
@@ -121,7 +116,7 @@ class Tok:
 
 
 def own(inner, ids, cache=None):
-    """The text model's own call, as oMLX's model makes it (0.8.4: no defaults)."""
+    """The text model's own call, as oMLX's model makes it (no defaults)."""
     return inner(ids, cache, None, {})
 
 
@@ -151,13 +146,13 @@ def traced(model, ids, cache=None, armed=False, **cfg):
     return recs, calls, routed, logits
 
 
-@pytest.mark.parametrize("which", ["model", WIDE])
+@pytest.mark.parametrize("which", ["model", "wide"])
 @pytest.mark.parametrize("ids,armed", [(SHORT, False), (SHORT, True), (LONG, False), (CHUNK, False)],
                          ids=["decode-step", "row-exact-verify", "prompt-chunk", "long-chunk"])
 def test_each_visit_is_recorded_with_its_experts_as_the_model_runs(request, which, ids, armed):
     """Every visit once at its index: the head's mix, the running sum's norm, the experts the router picked (its
     kernel's ids and weights); on a compiled step, on row-exact verify rows (``_post_exact``) and on prompt chunks;
-    tracing leaves the logits as they were (bf16: to its rounding). On the bf16 model, through 0.8.4's fused kernels
+    tracing leaves the logits as they were (bf16: to its rounding). On the bf16 model, through the fused kernels
     and the Metal router."""
     model = request.getfixturevalue(which)
     tol = 1e-4 if which == "model" else 5e-2
@@ -232,7 +227,7 @@ def test_each_pass_from_a_restored_prefix_cache_is_the_models_own(model, monkeyp
         np.testing.assert_array_equal(np.array(got), want)
 
 
-@pytest.mark.parametrize("which", ["model", WIDE])
+@pytest.mark.parametrize("which", ["model", "wide"])
 def test_a_fit_takes_gradients_through_every_kernel(request, which):
     """A fit with a deep window (its prefix into a cache, restored before each pass): every Metal kernel takes its
     plain path (a kernel left on raises "[Primitive::vjp] Not implemented for CustomKernel"), and every visit's
@@ -292,7 +287,6 @@ def test_mtp_windows_are_placed_by_the_first_full_attention_visit(model):
     assert window_starts(cache, 3, 1) == [5]
 
 
-@pytest.mark.skipif(not hasattr(ink.Model, "enable_loopcd"), reason="LoopCD is oMLX 0.8.4's")
 def test_loopcds_calls_are_neither_recorded_nor_steered():
     """LoopCD on: the layers past the loop run again after the schedule (6 and 7 here), counted and recorded at no visit:
     every visit is recorded once with the experts the router picked, and the logits are LoopCD's own."""

@@ -1,4 +1,4 @@
-"""metalscope: trace, steer and read the models a local backend serves on Apple Silicon (in Pi: /scope help).
+"""metalscope: trace, steer and read the models a local backend serves on Apple Silicon.
 
 Backends (one serves a model at a time; starting one's model frees the others'):
 
@@ -9,23 +9,23 @@ Backends (one serves a model at a time; starting one's model frees the others'):
     metalscope omlx install | uninstall    hook into oMLX.app (then metalscope omlx restart) · remove the hook
     metalscope omlx status | restart [--model ID] | load ID | unload ID | settings ID key=value
     metalscope ds4|llama install | serve GGUF [-- OPTS]   build it with metalscope's patch · serve in the foreground
-    metalscope uninstall                   back to stock: engines stopped, the oMLX hook and Pi package removed (data kept)
+    metalscope uninstall                   back to stock: engines stopped, the oMLX hook removed (data kept)
 
-Front ends: this command line and Pi:
+Front ends: this command line and top:
 
-    metalscope pi install | remove         the Pi extension (/model lists both backends' models; picking one starts it)
-    metalscope top [omlx|ds4|llama|URL]    the dock in a terminal of its own: every client's traced replies (needs node)
+    metalscope top [omlx|ds4|llama|URL]    the terminal front end: every client's traced replies (needs node)
 
 Every day:
 
-    metalscope on | off · steering on|off  trace every client's requests · let requests steer (Pi's /steer does)
+    metalscope on | off · steering on|off · steer NAME [DOSE]|off   trace all requests · allow steering · steer all
     metalscope doctor [--app PATH] [--live]  check every piece is wired up (--live: trace and steer on each backend)
-    metalscope bench [--backend omlx|ds4|llama] [--quick] [--json FILE]   time the served model, tracing off and on
+    metalscope bench [--backend omlx|ds4|llama] [--quick] [--plan] [--json FILE]   time the served model: untraced, traced, watched, heads
+    metalscope needle [MODEL] [--context N] [--depth 0-1]   a needle in a haystack as one chat, to look at in top
     metalscope traces | status | keep SIZE | auto | prune | pin|unpin ID   traces under a size budget (10GB default)
     metalscope jobs | jobs cancel [JOB]    the GPU job running or last, then the last ten · stop one
-    metalscope model list | show NAME | link SERVED CKPT   checkpoints: the data every served copy shares
+    metalscope model list | show NAME | link SERVED CKPT   checkpoints: the data every served model shares
 
-The J-lens (in Pi: /jlens):
+The J-lens:
 
     metalscope jlens status [NAME]      a model's J-lens, the other lenses ranked
     metalscope jlens on|off NAME        the J-lens on, or the logit lens alone
@@ -34,7 +34,7 @@ The J-lens (in Pi: /jlens):
     metalscope jlens learn NAME [PATH] --until HH:MM | --windows N
                                         fit one as a job; the model is unloaded until then
 
-Concepts (in Pi: /concept):
+Concepts (in top: :concept):
 
     metalscope concept list [NAME]      the concept library and NAME's calibrations
     metalscope concept show CONCEPT NAME   one profile
@@ -46,10 +46,10 @@ Concepts (in Pi: /concept):
     metalscope concept pack CKPT DIR --base-model ID --license ID | pull DIR|REPO[@REV] SERVED
                                         share (docs/steering.md: Sharing concepts)
 
-Research, by hand (Pi does not need these):
+Research, by hand (top does not need these):
 
-    metalscope experts tally [--rebuild|--clear]   the expert pages' tally
-    metalscope experts layout [NAME] [--rebuild]   the expert map the dock's grids are laid out by
+    metalscope experts tally [--rebuild|--clear]   the tally EXPERTS' pages read
+    metalscope experts layout [NAME] [--rebuild]   the expert layout EXPERTS' grids are laid out by
     metalscope vector list|norms NAME   steering vectors: stored, and what dose 1.0 means per layer
 
 metalscope alone says what runs (status); metalscope help [COMMAND] is this list or one command's options.
@@ -67,7 +67,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import client, config, doctor
+from . import client, config, doctor, needle
 from .hosted import host as hosted_host, hosts
 from .omlx import admin as omlx_admin, install as omlx_install
 
@@ -87,8 +87,8 @@ def _set_mode(mode: str) -> None:
 
 
 def cmd_status(args) -> None:
-    """Both backends: running or not, their models with the context each runs at, what is loaded; tracing, memory.
-    --json is the same for programs (Pi's /model reads it)."""
+    """Every backend: running or not, their models with the context each runs at, what is loaded; tracing, memory.
+    --json is the same for programs."""
     from . import backends
     st = backends.status()
     if args.json:
@@ -116,30 +116,11 @@ def cmd_status(args) -> None:
           + "   (the other backends' models are freed first)")
     if on:
         print("stop    " + " · ".join(f"metalscope {name} stop" for name in on))
-    print("Pi      /model lists every model here; picking one starts it")
     print("help    metalscope help (every command) · metalscope help ds4 (one command's options)")
 
 
-def cmd_pi(args) -> None:
-    """The Pi front end: `pi install` or `pi remove` the extension as a Pi package (listed by `pi list`)."""
-    action = args.action
-    try:
-        subprocess.run(["pi", action, str(config.PI_PACKAGE)], check=True)
-    except FileNotFoundError:
-        raise SystemExit("pi is not on PATH: install Pi, then run this again")
-    except subprocess.CalledProcessError as exc:
-        raise SystemExit(f"pi {action} failed ({exc})")
-    if action == "install":
-        # How Pi runs this metalscope (status --json for /model, starting a backend): this Python, whatever PATH holds.
-        config.atomic_write(config.home() / "cli.json", json.dumps(dict(python=sys.executable)))
-        print(f"installed the Pi package {config.PI_PACKAGE}; in Pi: /model lists oMLX's and ds4's models (picking one "
-              "starts its backend), then /scope")
-    else:
-        print(f"removed the Pi package {config.PI_PACKAGE}")
-
-
 def cmd_top(args) -> None:
-    """The dock in a terminal of its own (top.py)."""
+    """The terminal front end (top.py)."""
     from . import top
     top.run(args.url)
 
@@ -148,14 +129,20 @@ def cmd_bench(args) -> None:
     from . import bench
     if not 0 <= (args.rest or 0) < float("inf"):       # also nan
         raise SystemExit("--rest: seconds, 0 or more")
-    bench.main(args.backend, 1 if args.quick else args.repeats, [1000] if args.quick else args.contexts,
-               args.max_tokens, args.json, args.model,
-               0 if args.quick and args.rest is None else args.rest)     # None: bench's defaults
+    bench.main(backend=args.backend, repeats=1 if args.quick else args.repeats,
+               contexts=[1000] if args.quick else args.contexts, max_tokens=args.max_tokens, json_path=args.json,
+               model=args.model, rest=0 if args.quick and args.rest is None else args.rest,     # None: bench's default
+               overnight=args.overnight, heads=args.heads, only_heads=args.heads_only, plan_only=args.plan,
+               rounds=args.heads_rounds, prompts=not args.no_prompts, top=args.top, only_memory=args.memory_only)
+
+
+def cmd_needle(args) -> None:
+    needle.main(args.model, args.context, args.depth, args.seed, args.think, args.max_tokens)
 
 
 def cmd_jobs(args) -> None:
-    """The jobs Pi and ``concept learn|calibrate`` start, from their state files (learn/state.py), as /scope jobs
-    shows them: the running or last one, then the last ten; ``cancel`` stops one (its cleanup reloads the model)."""
+    """The jobs top and ``concept learn|calibrate`` start, from their state files (learn/state.py), as top's job
+    widget shows them: the running or last one, then the last ten; ``cancel`` stops one (its cleanup reloads the model)."""
     from .learn import state
     jobs = state.list_jobs()
     if args.action == "cancel":
@@ -172,7 +159,7 @@ def cmd_jobs(args) -> None:
         return
     if not jobs:
         print("no jobs yet: concept learn, concept calibrate and jlens learn start one "
-              "(in Pi: /concept learn, /concept calibrate, /jlens learn)")
+              "(in top: :concept learn, :concept calibrate)")
         return
     def why(j: dict) -> str:
         """A job that did not finish: its reason, clipped."""
@@ -209,8 +196,7 @@ def _lens_use(lens: str, name: str) -> dict:
 
 
 def lens_use_lines(out: dict) -> list[str]:
-    """What ``jlens use|on|off`` did (``jlens.use``, and ``live`` from the server: the lens the loaded model now reads).
-    Pi's /jlens says more (jlens.ts)."""
+    """What ``jlens use|on|off`` did (``jlens.use``, and ``live`` from the server: the lens the loaded model now reads)."""
     from . import jlens
     model, lens, logit = out["model"], out["lens"], out["lens"] == jlens.LOGIT
     was = f" (was {out['was']})" if out.get("was") and out["was"] != lens else ""
@@ -262,7 +248,7 @@ def cmd_jlens(args) -> None:
             print("\n".join(lens_status_lines(jlens.status(name))))
         return
     if args.action == "learn":
-        # Always a job: it unloads the served model until the deadline and reloads it, as Pi's /jlens learn does.
+        # Always a job: it unloads the served model until the deadline and reloads it.
         if not args.until and not args.windows:
             raise SystemExit("--until HH:MM or --windows N: when to stop (the model is unloaded until then)")
         from .learn import command
@@ -302,6 +288,43 @@ def cmd_steering(args) -> None:
     data = config.save_settings(steer=args.state == "on")
     print(f"steering {'allowed' if data['steer'] else 'refused'} for requests with the {config.STEER_HEADER} header "
           f"({config.settings_path()})")
+
+
+def steer_text(words: list[str]) -> str:
+    """``steer``'s words as the X-Scope-Steer header's text: ``calm 0.4 + angry`` is ``calm@0.4+angry``."""
+    parts = []
+    for piece in " ".join(words).split("+"):
+        w = piece.split()
+        if len(w) not in (1, 2) or (len(w) == 2 and "@" in w[0]):
+            raise SystemExit(f"error: {piece.strip() or 'an empty part'}: NAME, NAME DOSE or NAME@DOSE, joined by +")
+        parts.append("@".join(w))
+    return "+".join(parts)
+
+
+def _steer_target(model: str | None) -> tuple[client.Client, str]:
+    """The server and model ``steer`` acts on: ``model``'s, else the one model served."""
+    if model:
+        return client.for_model(model), model
+    found = [(c, m) for c in client.serving() for m in c.served()]
+    if len(found) != 1:
+        raise SystemExit("error: no model is served" if not found else
+                         f"error: --model: one of {', '.join(m for _, m in found)}")
+    return found[0]
+
+
+def cmd_steer(args) -> None:
+    """``steer NAME [DOSE] [+ ...] | off | status``: the served model's standing steer (web.py /api/steer)."""
+    srv, model = _steer_target(args.model)
+    words = args.words or ["status"]
+    try:
+        if words == ["status"]:
+            d = srv.get(f"/scope/api/steer?model={urllib.parse.quote(model)}", timeout=5)
+        else:
+            d = srv.post("/scope/api/steer", {"model": model, "steer": "" if words == ["off"] else steer_text(words)})
+    except client.ServerError as exc:
+        raise SystemExit(f"error: {exc.detail or exc}")
+    on = d.get("steer")
+    print(f"{d.get('model') or model}: {on or 'no steer'}" + (" (steering is off)" if on and not d.get("enabled") else ""))
 
 
 def cmd_traces(args) -> None:
@@ -406,7 +429,7 @@ def _experts_layout(args) -> None:
         try:
             lay = layout.build_layout(name)
         except ValueError as e:
-            print(f"{name}: no expert map ({e})")
+            print(f"{name}: no expert layout ({e})")
             continue
         print(f"{name}: {lay['tokens']:,} tokens from {lay['traces']:,} traces, {layout.layout_path(name)}")
 
@@ -438,8 +461,8 @@ def cmd_vector(args) -> None:
         print(f"warning: {note}")
     if stale:
         served, n = config.short_name(args.name), len(stale)
-        print(f"{n} chat calibration{'s' * (n != 1)} on {served} {'are' if n != 1 else 'is'} out of date now (new dose "
-              f"units): metalscope concept calibrate {stale[0] if n == 1 else 'NAME'} {served}"
+        print(f"{n} chat calibration{'s' * (n != 1)} on {served} {'are' if n != 1 else 'is'} out of date now (new "
+              f"norms): metalscope concept calibrate {stale[0] if n == 1 else 'NAME'} {served}"
               + (f" ({', '.join(stale)})" if n != 1 else ""))
 
 
@@ -452,7 +475,7 @@ def _calibration_text(served: str, concept: str) -> str:
     cal = C.calibration_of(served, concept)
     if cal is None:
         path = models.calibration_path(served, concept)
-        return "out of date (the profile or the dose units changed after it)" if models.is_calibration(path) else "not calibrated"
+        return "out of date (the profile or the norms changed after it)" if models.is_calibration(path) else "not calibrated"
     return K.summary_text(cal)
 
 
@@ -485,16 +508,15 @@ def _concept_show(args) -> None:
     p = models.profile_path(args.name, args.concept)
     c = args.concept
     if not p.exists():
-        if C.shipped_dir(c) or C.definition(c) or C.texts_dir(args.name, c):
-            raise SystemExit(f"no profile at {p}; learn it: metalscope concept learn {c} {args.name}")
-        raise SystemExit(f"no profile at {p}; learn it: metalscope concept learn {args.concept} {args.name} "
-                         "--description TEXT (or --corpus DIR)")
+        needs = "" if C.shipped_dir(c) or C.definition(c) or C.texts_dir(args.name, c) else \
+            " --description TEXT (or --corpus DIR)"
+        raise SystemExit(f"no profile at {p}; learn it: metalscope concept learn {c} {args.name}{needs}")
     served = config.short_name(args.name)
     prof = config.read_json(p)
     print("\n".join(C.summary_lines(prof, C.calibration_of(served, args.concept))))
     if prof.get("package"):
         print(f"  pulled from {share.source_text(prof.get('source')) or prof['package']}; measured on "
-              f"{(prof.get('measured_on') or {}).get('served') or 'the packer copy'}")
+              + ((prof.get("measured_on") or {}).get("served") or "the packer's served model"))
     print(f"  folder {models.concept_dir(args.name, c)}")
     where = C.texts_dir(args.name, c)
     print(f"  {C.texts_line(where) if where is not None else 'texts: none on this model'}")
@@ -518,10 +540,10 @@ def _concept_calibrate(args) -> None:
         why = state.busy(exclude=args.job)       # one job at a time: a learn job unloads the model this talks to
         if why:
             raise ValueError(why)
-        if not (args.url or args.job):           # a job Pi started: its server checked the model
+        if not (args.url or args.job):           # a job the server started: it checked the model
             backends.require_served(args.name)
         server = client.Client(args.url) if args.url else client.for_model(args.name)
-        # Without --job the run is a job of its own all the same (origin cli), so while it runs Pi sees a job running
+        # Without --job the run is a job of its own all the same (origin cli), so while it runs the server sees a job running
         # and starts no learn job that would unload the model under it; its outcome, Ctrl-C included, ends it.
         job = args.job or state.new_job_id(args.concept, "calibrate", unique=True)
         st = command.run_calibrate_job(args.concept, args.name, job, origin=args.origin, max_tokens=args.max_tokens,
@@ -603,7 +625,7 @@ def _concept_pull(args) -> None:
         raise SystemExit(f"error: {exc}")
     name = config.short_name(args.name)
     if out["linked"]:
-        print(f"{name} is now a copy of checkpoint {out['checkpoint']} (metalscope model show {name})")
+        print(f"{name} is now a served model of checkpoint {out['checkpoint']} (metalscope model show {name})")
     print(f"pulled {share.source_text(out['source'])} for {name} (checkpoint {out['checkpoint']})")
     print(f"  the package is for {out.get('base_model') or 'an unnamed base model'}; you serve {name}")
     for what, names in (("placed", out["placed"]), ("already there", out["unchanged"]),
@@ -623,12 +645,12 @@ def cmd_concept(args) -> None:
 
 def cmd_omlx(args) -> None:
     """The oMLX backend: its hook (install, uninstall) and its server (status, restart, load, unload, settings)."""
+    from . import backends
     if args.action == "install":
         omlx_install.install(Path(args.app))
         for line in omlx_install.untested(omlx_install.omlx_version(Path(args.app))):
             print(f"warning: {line}")
         print("restart oMLX to activate (metalscope omlx restart); then `metalscope on`")
-        from . import backends
         for line in backends.model_lines(("omlx",)):
             print(line)
         return
@@ -636,7 +658,6 @@ def cmd_omlx(args) -> None:
         print("restart oMLX" if omlx_install.uninstall(Path(args.app)) else "not installed")
         return
     if args.action in ("start", "stop"):
-        from . import backends
         if args.action == "start":
             backends.omlx_start(args.model)
         elif not backends.omlx_stop():
@@ -647,7 +668,6 @@ def cmd_omlx(args) -> None:
         if args.action == "status":
             omlx_admin.status(admin)
         else:           # settings, restart, load, unload: as a backend switch (backends.omlx_stop)
-            from . import backends
             with backends.switching():
                 if args.action == "settings":
                     # oMLX reloads or unloads a loaded model to apply them.
@@ -668,9 +688,9 @@ def cmd_omlx(args) -> None:
 def cmd_hosted(args) -> None:
     """A hosted engine (ds4, llama): building it (install), serving a model with it (start in the background, serve in
     the foreground), stopping it."""
+    from . import backends
     engine = args.engine
     if args.action in ("start", "stop"):
-        from . import backends
         if args.action == "start":
             backends.start(engine, args.model, name=args.name, ctx=args.ctx, args=args.server_args, wait=not args.no_wait)
         elif not backends.stop(engine):
@@ -679,23 +699,22 @@ def cmd_hosted(args) -> None:
                 f" (left alone: {hosted_host(engine).server} pid {', '.join(map(str, others))}, not started by "
                 "metalscope)" if others else ""))
         return
-    build = hosted_host(engine).build()
+    host = hosted_host(engine)
     if args.action == "install":
-        build.install(args.dir, source=args.source, force=args.force, **({"cuda": True} if getattr(args, "cuda", False) else {}))
-        from . import backends
+        host.build.install(args.dir, source=args.source, force=args.force, cuda=getattr(args, "cuda", False))
         for line in backends.model_lines((engine,)):
             print(line)
     elif args.action == "serve":
-        from .backends import require_extra
-        require_extra(engine)                       # before the proxy's imports: one line, not a traceback
-        import importlib
-        serve = importlib.import_module(f"metalscope.{engine}.proxy").serve
-        serve(args.gguf, args.name, args.port, build.find_dir(args.server_dir), args.server_port, args.server_args or [])
+        backends.require_extra(engine)                     # before the proxy's imports: one line, not a traceback
+        from .hosted import proxy
+        proxy.serve(host, args.gguf, args.name, args.port, host.build.find_dir(args.server_dir), args.server_port,
+                    args.server_args or [])
 
 
 def cmd_uninstall(args) -> None:
-    """Back to stock engines: ds4 and llama stopped, the oMLX hook removed (a running oMLX restarted without it), the Pi package
-    removed. Deletes no data. Refused while a job runs; a step that fails is said, the rest still run (exit 1)."""
+    """Back to stock engines: ds4 and llama stopped, the oMLX hook removed (a running oMLX restarted without it), and a
+    Pi extension an earlier metalscope installed removed with its two files. Deletes no data. Refused while a job runs;
+    a step that fails is said, the rest still run (exit 1)."""
     from . import backends
     backends.gpu_free("uninstall")                  # before anything changes: names the job and how to stop it
     failed = []
@@ -729,15 +748,15 @@ def cmd_uninstall(args) -> None:
                 print("oMLX restarted")
             except (SystemExit, omlx_admin.ServerError) as exc:
                 fail(f"oMLX restart failed ({exc}): restart oMLX by hand to finish")
-    listed = doctor.pi_listed()
-    if not listed:
-        print("Pi: not on PATH" if listed is None else "Pi package: not in `pi list`")
-    else:
+    for source in doctor.pi_leftovers():            # `metalscope pi install`'s, from before the extension was removed
         try:
-            cmd_pi(argparse.Namespace(action="remove"))
-        except SystemExit as exc:
-            fail(f"Pi package: {exc}")
-    builds = " and ".join(f"{e} in {doctor.tilde(str(hosted_host(e).build().build_dir()))}" for e in backends.hosted())
+            subprocess.run(["pi", "remove", source], check=True)
+            print(f"removed the old Pi extension {source}")
+        except (OSError, subprocess.CalledProcessError) as exc:
+            fail(f"old Pi extension: could not remove it ({exc}): pi remove {source}")
+    for name in doctor.PI_FILES:                    # what that extension kept in the data home
+        (config.home() / name).unlink(missing_ok=True)
+    builds = " and ".join(f"{e} in {doctor.tilde(str(hosted_host(e).build.build_dir()))}" for e in backends.hosted())
     print(f"kept: your data in {doctor.tilde(str(config.home()))}, the builds and their models ({builds})")
     print("last step: uv tool uninstall metalscope")
     if failed:
@@ -757,7 +776,7 @@ def cmd_model(args) -> None:
     if args.action == "list":
         cs = models.checkpoints()
         if not cs:
-            print(f"no checkpoints under {models.models_dir()} (an engine or the ds4 proxy records one when it opens)")
+            print(f"no checkpoints under {models.models_dir()} (a model's is recorded when a backend first opens it)")
         for c in cs:
             print(f"{c['name']}: {models.shape_text(c['shape'])} · served as {', '.join(c['served']) or '(none linked)'} · "
                   f"lens {c.get('lens') or '(by name)'} · {c['vectors']} vectors, {c['profiles']} profiles")
@@ -770,7 +789,7 @@ def cmd_model(args) -> None:
         print(f"  served as {', '.join(rec['served']) or '(none linked)'}; lens {rec.get('lens') or '(by name)'}")
         print(f"  {len(models.vector_paths(args.name))} vectors, {len(models.profile_paths(args.name))} profiles "
               f"({models.model_dir(args.name)})")
-        print("  each served copy's strength table and chat calibrations:")
+        print("  each served model's norms and chat calibrations:")
         for name in dict.fromkeys(rec["served"] + [config.short_name(args.name)]):
             s = models.served_copy(name)
             print(f"    {name}: {_copy_text(s)} ({s['path']})")
@@ -785,8 +804,8 @@ def cmd_model(args) -> None:
         raise SystemExit(f"error: {exc}")
     except OSError as exc:
         raise SystemExit(f"error: {exc} (run the link again once that is fixed)")
-    print(f"{config.short_name(args.served)} is now a copy of {rec['name']} ({models.shape_text(rec['shape'])}): its vectors, "
-          f"profiles and J-lens (the strength table and calibrations stay each served copy's own); "
+    print(f"{config.short_name(args.served)} is now a served model of {rec['name']} ({models.shape_text(rec['shape'])}): its vectors, "
+          f"profiles and J-lens (the norms and calibrations stay each served model's own); "
           f"served as {', '.join(rec['served'])}")
 
 
@@ -800,9 +819,9 @@ def _model_cmd(sub, action: str, concept=False, name_help: str = "served model n
 
 
 def _job_args(sp, help: str = argparse.SUPPRESS) -> None:
-    """A run as a job: its id (Pi's; default made up) and who started it (pi: Pi announces the result)."""
+    """A run as a job: its id (default made up) and who started it (``server``: a job a front end asked for)."""
     sp.add_argument("--job", default=None, help=help)
-    sp.add_argument("--origin", default="cli", choices=["cli", "pi"], help=argparse.SUPPRESS)
+    sp.add_argument("--origin", default="cli", choices=["cli", "server"], help=argparse.SUPPRESS)
 
 
 def _csv(cast):
@@ -821,40 +840,39 @@ def _positive(text: str) -> int:
     return n
 
 
+def _tokens(text: str) -> int:
+    """An argparse type: a token count as needle.tokens reads it (8000, 8k)."""
+    try:
+        return needle.tokens(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 class _Version(argparse.Action):
     """--version: the installed package's version (as a shared concept pack records it), read only when asked."""
 
     def __call__(self, parser, namespace, values, option_string=None):
-        from .share import _version
-        print(f"metalscope {_version()}")
+        from .share import installed_version
+        print(f"metalscope {installed_version()}")
         parser.exit()
-
-
-HOSTED_TEXT = {
-    "ds4": dict(what="the ds4 backend (antirez/ds4)", repo="antirez/ds4", tools="git, make and Xcode's command-line tools",
-                example="-- --ctx 32768 --ssd-streaming"),
-    "llama": dict(what="the llama.cpp backend (llama-server)", repo="ggml-org/llama.cpp",
-                  tools="git, cmake and a C++ compiler", example="-- -c 32768 -ngl 99"),
-}
 
 
 def _hosted_parser(sub, engine: str):
     """``metalscope ENGINE install | start | stop | serve`` for a hosted engine; its subcommands' parser."""
     host = hosted_host(engine)
-    text, build, server = HOSTED_TEXT[engine], host.build(), host.server
-    p = sub.add_parser(engine, help=f"{text['what']}: build it, serve a model with it")
+    build, server = host.build, host.server
+    p = sub.add_parser(engine)
     p.set_defaults(func=cmd_hosted, engine=engine)
     acts = p.add_subparsers(dest="action", required=True)
     sp = acts.add_parser("install", help=f"fetch {engine} at the commit metalscope's patch is for, apply it, build {server}",
-                         description=f"Fetch {text['repo']} at the commit metalscope's patch is made for, apply the "
-                                     f"patch and build {server} ({text['tools']}). Done once; again only when "
-                                     "metalscope's patch changed.")
+                         description=f"Fetch {urllib.parse.urlsplit(build.repo).path.strip('/')} at the commit "
+                                     f"metalscope's patch is made for, apply the patch and build {server} "
+                                     f"({build.tools}). Done once; again only when metalscope's patch changed.")
     sp.add_argument("--dir", type=Path, default=None,
                     help=f"where to build (default ~/.local/share/metalscope/{engine}, or METALSCOPE_{engine.upper()}_DIR)")
-    sp.add_argument("--source", default=getattr(build, f"{engine.upper()}_REPO"),
-                    help=f"{engine}'s repository, or a local clone of it")
+    sp.add_argument("--source", default=build.repo, help=f"{engine}'s repository, or a local clone of it")
     sp.add_argument("--force", action="store_true", help="build again even when the build is current")
-    if engine == "llama":
+    if build.cuda:
         sp.add_argument("--cuda", action="store_true", help="build for an NVIDIA card (Linux; the CUDA toolkit)")
     sp = acts.add_parser("start", help=f"serve a {engine} model in the background (metalscope {engine} [MODEL] for short)",
                          description=f"Serve a {engine} model in the background at its full context: the other "
@@ -869,10 +887,10 @@ def _hosted_parser(sub, engine: str):
     acts.add_parser("stop", help=f"stop {engine} (the proxy and {server})")
     sp = acts.add_parser("serve", help=f"start {server} and the metalscope proxy in front of it, in the foreground",
                          description=f"Start {server} (the metalscope build) on --{engine}-port and the metalscope "
-                                     f"proxy on --port; options after -- go to {server} (e.g. {text['example']}).")
+                                     f"proxy on --port; options after -- go to {server} (e.g. {host.serve_example}).")
     sp.add_argument("gguf", type=Path)
     sp.add_argument("--name", default=None, help=f"the model id clients see (default: the file name and -{engine})")
-    sp.add_argument("--port", type=int, default=urllib.parse.urlsplit(host.url()).port)
+    sp.add_argument("--port", type=int, default=host.port)
     sp.add_argument(f"--{engine}-dir", dest="server_dir", type=Path, default=None,
                     help=f"a {engine} build with metalscope's patch (default: metalscope {engine} install's)")
     sp.add_argument(f"--{engine}-port", dest="server_port", type=int, default=host.server_port)
@@ -882,30 +900,29 @@ def _hosted_parser(sub, engine: str):
 def main(argv=None) -> None:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="replace")    # a terminal that is not UTF-8 shows ? for a mark, no traceback
-    ap =argparse.ArgumentParser(prog="metalscope", usage="metalscope [-h] COMMAND ...", description=__doc__,
+    ap = argparse.ArgumentParser(prog="metalscope", usage="metalscope [-h] COMMAND ...", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action=_Version, nargs=0, help="the installed version")
     # The docstring lists the commands; prog keeps the root's usage out of each command's own.
     sub = ap.add_subparsers(required=True, metavar="COMMAND", help=argparse.SUPPRESS, prog="metalscope")
-    sub.add_parser("on", help="trace every client's requests: experts, top 10 and both lenses",
+    sub.add_parser("on",
                    description="Trace every client's requests: each token's experts and top 10, "
                                "and the logit lens with the J-lens beside it (metalscope jlens off NAME: the logit lens "
                                "alone).").set_defaults(func=lambda a: _set_mode("on"))
     sub.add_parser("off").set_defaults(func=lambda a: _set_mode("off"))
-    p = sub.add_parser("status", help="what runs: each backend, its models and their context, what is loaded, memory")
+    p = sub.add_parser("status")
     p.set_defaults(func=cmd_status)
-    p.add_argument("--json", action="store_true", help="the same as JSON (Pi's /model reads it)")
-    p = sub.add_parser("jobs", help="the GPU jobs: the running or last one, then the last ten; cancel stops one")
+    p.add_argument("--json", action="store_true", help="the same as JSON")
+    p = sub.add_parser("jobs")
     p.set_defaults(func=cmd_jobs)
     p.add_argument("action", nargs="?", choices=["cancel"])
     p.add_argument("job", nargs="?", help="job id (default: the running job)")
-    p = sub.add_parser("jlens", help="the Jacobian lens (J-lens): a model's lens (status), fitting a new lens (learn), "
-                                     "pulling a shared one (pull), switching (use), turning it off and on")
+    p = sub.add_parser("jlens")
     p.set_defaults(func=cmd_jlens)
     lens_sub = p.add_subparsers(dest="action", required=True)
     lens_sub.add_parser("status", help="a model's J-lens, the other lenses ranked").add_argument(
         "name", nargs="?", help="served model name (default: every installed lens)")
-    sp = _model_cmd(lens_sub, "learn", help="fit a Jacobian lens for a served model, as a job that unloads it until the deadline")
+    sp = _model_cmd(lens_sub, "learn", help="fit a J-lens for a served model, as a job that unloads it until the deadline")
     sp.add_argument("source", nargs="?", default=None, help="a directory of text files or one .txt (default: the default corpus)")
     sp.add_argument("--until", default=None, help="start no window that would end after HH:MM (local time)")
     sp.add_argument("--windows", type=int, default=None, help="fit at most this many windows")
@@ -925,8 +942,7 @@ def main(argv=None) -> None:
     sp.add_argument("name", metavar="SERVED", help="the served model to use it with (as clients see it)")
     _model_cmd(lens_sub, "off", help="turn the served model's J-lens off: traces read the logit lens alone")
     _model_cmd(lens_sub, "on", help="turn the served model's J-lens back on: the one it used last, else the best scored")
-    p = sub.add_parser("traces", help="saved traces: total and budget, set the budget (keep), free space now (prune), "
-                                      "protect one (pin)",
+    p = sub.add_parser("traces",
                        description="Traces are kept under a size budget (10GB unless kept otherwise). Past it, the "
                                    "oldest automated runs go first, then the oldest chats; pinned traces and each "
                                    "model's newest unsteered traces (what steering sizes its doses from) are kept.")
@@ -945,7 +961,7 @@ def main(argv=None) -> None:
     which.add_argument("--all", action="store_true", help="remove unprotected traces")
     for name, text in (("pin", "keep a trace whatever the budget"), ("unpin", "let a pinned trace be pruned again")):
         traces_sub.add_parser(name, help=text).add_argument("id", help="the trace id (its folder's name)")
-    p = sub.add_parser("experts", help="the expert tally the dock's expert pages read, and the map its grids are laid out by")
+    p = sub.add_parser("experts")
     p.set_defaults(func=cmd_experts)
     experts_sub = p.add_subparsers(dest="action", required=True)
     sp = experts_sub.add_parser(
@@ -954,10 +970,10 @@ def main(argv=None) -> None:
     how = sp.add_mutually_exclusive_group()
     how.add_argument("--rebuild", action="store_true", help="count it afresh from the saved traces")
     how.add_argument("--clear", action="store_true", help="delete it (it is made from your chats); the saved chats stay uncounted until --rebuild")
-    sp = experts_sub.add_parser("layout", help="the expert map the dock's grids are laid out by, from the newest traces")
+    sp = experts_sub.add_parser("layout", help="the expert layout EXPERTS' grids are laid out by, from the newest traces")
     sp.add_argument("name", nargs="?", help="served model name or checkpoint (default: every one with a routed reply)")
     sp.add_argument("--rebuild", action="store_true", help="build it again where one is built")
-    p = sub.add_parser("vector", help="steering vectors: list them, the strength table (norms)")
+    p = sub.add_parser("vector")
     p.set_defaults(func=cmd_vector)
     vector_sub = p.add_subparsers(dest="action", required=True)
     _model_cmd(vector_sub, "list")
@@ -966,10 +982,8 @@ def main(argv=None) -> None:
     p.set_defaults(func=doctor.cmd_doctor)
     p.add_argument("--app", default=str(omlx_install.DEFAULT_APP))
     p.add_argument("--live", action="store_true",
-                   help="also a traced and a steered completion on each backend serving a model (after an engine update)")
-    p = sub.add_parser("bench", help="time the served model: writing speed with tracing off and at each lens size, a "
-                                     "one-word edit, the engram inspection (best effort: other requests to the server "
-                                     "skew the numbers)")
+                   help="also a traced and a steered reply on each backend serving a model (after an engine update)")
+    p = sub.add_parser("bench")
     p.set_defaults(func=cmd_bench)
     p.add_argument("--backend", choices=["omlx", *hosts()], default=None, help="when more than one serves a model")
     p.add_argument("--model", default=None, help="when the server serves several (default: the first)")
@@ -977,14 +991,36 @@ def main(argv=None) -> None:
                                                                     "(median; default 3)")
     p.add_argument("--max-tokens", type=_positive, default=None, help="each timed reply's length (default 300)")
     p.add_argument("--contexts", type=_csv(int), default=None,
-                   help="conversation lengths in tokens the engram inspection is timed after (default "
-                        "1000,4000,16000; \"\": none)")
+                   help="conversation lengths in tokens the engram inspection is timed after, and the heads rows' "
+                        "prompts (default 1000,4000,16000; \"\": none)")
+    p.add_argument("--top", choices=["board", "attention"], default=None,
+                   help="every row with top attached, on its board or attention screen")
+    p.add_argument("--heads", choices=["on", "prompt", "off"], default="on",
+                   help="oMLX and ds4: settings attn_heads off, on (prompt: and \"prompt\", oMLX), off again, at "
+                        "medium (default on)")
+    only = p.add_mutually_exclusive_group()
+    only.add_argument("--heads-only", action="store_true", help="the heads rows alone")
+    only.add_argument("--memory-only", action="store_true", help="oMLX: the memory rows alone")
+    p.add_argument("--heads-rounds", metavar="N", type=_positive, default=1,
+                   help="heads off and on N times, off again at the end; the mean cost and its spread (default 1)")
+    p.add_argument("--no-prompts", action="store_true", help="the heads rows time writing alone, no prompts read")
+    p.add_argument("--plan", action="store_true", help="what the run would do and about how long, nothing sent")
     p.add_argument("--rest", metavar="SECONDS", type=float, default=None,
                    help="idle before each measurement: the Mac slows under sustained load (default 60)")
     p.add_argument("--quick", action="store_true", help="a smoke run: --repeats 1 --contexts 1000 --rest 0")
     p.add_argument("--json", metavar="FILE", default=None, help="every raw number, each repeat included")
-    p = sub.add_parser("concept", help="the concept library: list, show, learn a new one, calibrate its chat dose, "
-                                           "pack concepts to share, pull a package")
+    p.add_argument("--overnight", action="store_true", help="mark the run as made overnight, the machine not in use")
+    p = sub.add_parser("needle")
+    p.set_defaults(func=cmd_needle)
+    p.add_argument("model", nargs="?", default=None, help="a model that can answer now (default: asked, or the first)")
+    p.add_argument("--context", type=_tokens, default=None, metavar="N",
+                   help=f"the prompt's length in tokens, about: 8000, 8k (default: asked, or {needle.CONTEXT:,})")
+    p.add_argument("--depth", type=float, default=needle.DEPTH,
+                   help="where the needle sits, 0 (the start) to 1 (the end) (default 0.5)")
+    p.add_argument("--seed", type=int, default=None, help="the haystack's seed (default: a new one each run)")
+    p.add_argument("--think", action="store_true", help="leave the model's thinking on")
+    p.add_argument("--max-tokens", type=_positive, default=None, help="the reply's length (default 48; thinking on, 4000)")
+    p = sub.add_parser("concept")
     p.set_defaults(func=cmd_concept)
     concept_sub = p.add_subparsers(dest="action", required=True)
     concept_sub.add_parser("list", help="the concept library (shipped and yours); with NAME, each one's chat "
@@ -1020,20 +1056,20 @@ def main(argv=None) -> None:
                     help="doses for the selection sweep (default 0.1,0.2,0.4,0.8)")
     sp.add_argument("--seed", type=int, default=0)
     _job_args(sp)
-    sp = concept_sub.add_parser("calibrate", help="the chat dose (/steer CONCEPT's default): conversations behind a "
+    sp = concept_sub.add_parser("calibrate", help="the chat dose (steer CONCEPT's default): conversations behind a "
                                                   "plain system prompt, graded by the served model")
     sp.add_argument("concept")
     sp.add_argument("name", help="served model name")
     sp.add_argument("--max-tokens", type=int, default=4000, help="per reply, thinking included (another budget runs its "
                                                                     "own plain conversations)")
-    sp.add_argument("--url", default=None, help="the server to ask (default: the one serving NAME, oMLX's or a hosted "
-                                                "engine's proxy)")
-    _job_args(sp, help="run as a job with a state Pi follows (/concept calibrate starts it so)")
+    sp.add_argument("--url", default=None, help="the server to ask (default: the one serving NAME, oMLX's or a "
+                                                "backend's proxy)")
+    _job_args(sp, help="run as a job with a state a front end follows (:concept calibrate in top starts it so)")
     _model_cmd(concept_sub, "delete", concept=True, help="move the concept's texts, vector, profile and calibrations on NAME's "
                "checkpoint to ~/.metalscope/trash (moving the folder back restores it); when no model has it, its "
                "description").add_argument(
         "--yes", action="store_true", help="do not ask first")
-    sp = _model_cmd(concept_sub, "pack", name_help="the checkpoint (or a served name of it) whose concepts to pack",
+    sp = _model_cmd(concept_sub, "pack", name_help="the checkpoint (or a served model of it) whose concepts to pack",
                     help="a package of a checkpoint's concepts to share: texts, vectors, profiles, its calibrations as "
                          "references, a README (no upload: that is yours)")
     sp.add_argument("out_dir", metavar="OUT_DIR", help="a new or empty folder, or an earlier package to replace")
@@ -1052,25 +1088,30 @@ def main(argv=None) -> None:
     sp.add_argument("--license-file", default=None, metavar="PATH",
                     help="the licence's text, copied in as LICENSE (default: a note naming the licence; needed with other)")
     sp = concept_sub.add_parser("pull", help="a package's concepts placed for a served model: only a shape mismatch "
-                                             "refuses; calibrate them on your copy for your own dose")
+                                             "refuses; calibrate them on your served model for your own dose")
     sp.add_argument("source", metavar="DIR|OWNER/REPO[@REV]",
                     help="a package folder, or a Hugging Face repo at a branch, tag or commit (default: its default "
                          "branch; needs huggingface_hub)")
     sp.add_argument("name", metavar="SERVED", help="the served model to use them with (as clients see it)")
-    p = sub.add_parser("steering", help="allow requests to steer (the X-Scope-Steer header), or refuse them",
+    p = sub.add_parser("steering",
                        description="steering on|off: the backends' switch. The vector tools are metalscope vector; "
                                    "concepts are metalscope concept.")
     p.set_defaults(func=cmd_steering)
     p.add_argument("state", choices=["on", "off"])
-    p = sub.add_parser("omlx", help="the oMLX backend: its hook (install, uninstall) and its server (status, restart, "
-                                    "load/unload models, model settings)")
+    p = sub.add_parser("steer",
+                       description="steer NAME [DOSE] [+ NAME [DOSE] ...] | off | status. The server keeps it in "
+                                   "memory, for requests without their own X-Scope-Steer header.")
+    p.set_defaults(func=cmd_steer)
+    p.add_argument("words", nargs="*", metavar="NAME [DOSE] | off | status")
+    p.add_argument("--model", default=None, help="the served model (default: the one served)")
+    p = sub.add_parser("omlx")
     p.set_defaults(func=cmd_omlx)
     omlx_sub = p.add_subparsers(dest="action", required=True)
     for name in ("install", "uninstall"):
         omlx_sub.add_parser(name, help="hook metalscope into oMLX.app's Python (restart oMLX after)" if name == "install"
                             else "remove the hook").add_argument("--app", default=str(omlx_install.DEFAULT_APP))
-    sp = omlx_sub.add_parser("start", help="start oMLX's server; with MODEL, ds4 stopped first and MODEL loaded "
-                                          "(metalscope omlx [MODEL] for short)")
+    sp = omlx_sub.add_parser("start", help="start oMLX's server; with MODEL, ds4 and llama stopped first and MODEL "
+                                          "loaded (metalscope omlx [MODEL] for short)")
     sp.add_argument("model", nargs="?", default=None)
     omlx_sub.add_parser("stop", help="stop oMLX's server")
     server = []          # the server's subcommands, which take its URL
@@ -1087,29 +1128,26 @@ def main(argv=None) -> None:
     server.append(sp)
     for sp in server:
         sp.add_argument("--url", default=None, help="oMLX base URL (default from ~/.omlx/settings.json)")
-    p = sub.add_parser("top", help="the dock in a terminal of its own: every client's traced replies on one server",
-                       description="The dock full-screen, outside Pi: it follows every client's traced replies on one "
-                                   "server (watch only). Its header lists the servers it knows; ctrl+n the next that "
+    p = sub.add_parser("top",
+                       description="The terminal front end: it follows every client's traced replies on one "
+                                   "server and steers it (6, :). Its header lists the servers it knows; ctrl+n the next that "
                                    "answers; ctrl+c leaves.")
     p.add_argument("url", nargs="?", default=None, metavar="SERVER",
                    help="omlx, ds4, llama or a URL (default: METALSCOPE_URL, else the first of them that answers)")
     p.set_defaults(func=cmd_top)
-    p = sub.add_parser("pi", help="the Pi front end: install or remove the extension")
-    p.set_defaults(func=cmd_pi)
-    p.add_argument("action", choices=["install", "remove"])
-    sub.add_parser("uninstall", help="back to stock engines; your data stays",
+    sub.add_parser("uninstall",
                    description="Back to stock engines: stop ds4 and llama, remove the oMLX hook (restarting a running oMLX), "
-                               "remove the Pi package. Deletes no data. Then: uv tool uninstall metalscope"
+                               "remove an old Pi extension. Deletes no data. Then: uv tool uninstall metalscope"
                    ).set_defaults(func=cmd_uninstall)
-    p = sub.add_parser("model", help="checkpoints: list them, show a served name's, link a served name to one")
+    p = sub.add_parser("model")
     p.set_defaults(func=cmd_model)
     model_sub = p.add_subparsers(dest="action", required=True)
-    model_sub.add_parser("list", help="every checkpoint: its served names, shape, lens and what it holds")
-    model_sub.add_parser("show", help="a served name's checkpoint and where its data is").add_argument("name")
-    sp = model_sub.add_parser("link", help="make a served name a copy of a checkpoint (its vectors, profiles, J-lens)",
+    model_sub.add_parser("list", help="every checkpoint: its served models, shape, lens and what it holds")
+    model_sub.add_parser("show", help="a served model's checkpoint and where its data is").add_argument("name")
+    sp = model_sub.add_parser("link", help="link a served model to a checkpoint (its vectors, profiles, J-lens)",
                               description="SERVED reads CHECKPOINT's vectors, profiles and J-lens from now on; its "
-                                          "strength table and plain chats move to ~/.metalscope/models/CHECKPOINT/served/"
-                                          "SERVED/ and its /jlens learn fits to models/CHECKPOINT/fits/. Chat "
+                                          "norms and plain chats move to ~/.metalscope/models/CHECKPOINT/served/"
+                                          "SERVED/ and its jlens learn fits to models/CHECKPOINT/fits/. Chat "
                                           "calibrations do not move: calibrate it again under CHECKPOINT. Refused when "
                                           "their recorded shapes differ, when SERVED has data of its own (a checkpoint "
                                           "itself), while a job runs on SERVED, or when CHECKPOINT has a folder by the "

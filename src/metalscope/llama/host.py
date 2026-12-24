@@ -1,29 +1,51 @@
 """llama.cpp as a host of metalscope's shared proxy, capture reader and engine (hosted/): its families, its routes, the
-options and request fields refused, and its server's answers."""
+options and request fields refused, how its server is started (`llama serve`: llama-server on a private port, one slot
+and no prompt cache, METALSCOPE_SCOPE_DIR in its environment; the proxy on the public one) and its server's answers."""
 
 from __future__ import annotations
 
+import logging
+import os
 import uuid
 from pathlib import Path
 from typing import Optional
 
+from .. import config
 from ..ds4 import host as ds4
 from ..hosted import Host
 from ..hosted.vocab import read_gguf_meta
+from .build import BUILD
+
+log = logging.getLogger("metalscope")
 
 # The GGUF architectures metalscope's llama-server capture covers, and the family each is (the capture file's names,
-# its header's family 1, 3 and 4; models.TESTED; ms-scope.cpp MS_ARCHS, which also names the final norm the lenses
-# read through). Steering needs build_cvec, which these have (qwen4exp's adds to its 4 streams, n_hc x n_embd wide).
+# its header's family 1, 3, 4, 5 and 6; models.TESTED; ms-scope.cpp MS_ARCHS, which also names the final norm the lenses
+# read through). Steering needs build_cvec, which these have (qwen4exp's adds to its 4 streams, n_hc x n_embd wide;
+# nemochonk's is the patch's, on its 3 streams the same way).
 # Qwen3.8 Flash Next is ds4's qwen4: the same GGUF schema, the same family and capture on both engines. Qwen4 35B A3B
 # is the same architecture (qwen4exp: 40 layers, 4 streams of 2048, 8 of 256 experts, its n-gram lookup at layer 1).
-FAMILIES = {"qwen35": "qwen35", "qwen35moe": "qwen35moe", "qwen4exp": "qwen4"}
+# Mistral 5 Nano (nemochonk): 40 layers (its MTP layer left out), 3 streams of 3072, 10 of 512 experts on its MoE layers.
+# Muse Glimmer 1.5 (muse-glimmer): 52 dense layers on one stream, three sliding window layers to one full.
+ARCHS = {"qwen35": ("qwen35", "Qwen3.5"), "qwen35moe": ("qwen35moe", "Qwen3.6"),
+         "qwen4exp": ("qwen4", "Qwen3.8 Flash Next and Qwen4"), "nemochonk": ("nemochonk", "Mistral 5 Nano"),
+         "muse-glimmer": ("muse_glimmer", "Muse Glimmer 1.5")}
+FAMILIES = {arch: family for arch, (family, _) in ARCHS.items()}
+COVERS = ", ".join(name.replace(" and ", ", ") for _, name in ARCHS.values())
 # The routing rule each MoE family's router follows (routing.py names), for the trace's meta.routing: Qwen3.6's is
 # softmax over the experts, top k, renormalised (build_moe_ffn), with one shared expert beside them; qwen4exp's (Flash
-# Next's k 10 of 512, Qwen4 35B's 8 of 256: the header's k) as ds4 reads it.
-ROUTING = {"qwen35moe": dict(rule="qwen3_5_moe", shared=1), "qwen4": ds4.ROUTING["qwen4"]}
+# Next's k 10 of 512, Qwen4 35B's 8 of 256: the header's k) as ds4 reads it; nemochonk's (its own name: routing.py has
+# no such rule, and nothing recomputes it) sigmoid scores plus a selection bias, top k, renormalised and scaled (the
+# weights sum to 3.16), one shared expert, its router reading the layer's input (the shortcut MoE). llama-server
+# records the experts and weights its own graph picked, so each is exact.
+ROUTING = {"qwen35moe": dict(rule="qwen3_5_moe", shared=1), "qwen4": ds4.ROUTING["qwen4"],
+           "nemochonk": dict(rule="nemochonk", shared=1)}
 # Each family's n-gram lookup, which ms-scope leaves out with scope lookup false (llama_set_ple_off): qwen4exp's PLE
 # (Flash Next's, Qwen4 35B's), read as on ds4 (its prompt rows in batches, each an output for scope next_lp)
 LOOKUP = {"qwen4": ds4.LOOKUP["qwen4"]}
+# The families whose thinking llama-server's reasoning budget of 0 was measured to end (chat_of): Mistral 5 Nano's
+# (ministral_3: [THINK], [/THINK]). Not Muse Glimmer's: llama.cpp's own muse-glimmer parser gives the budget no thinking
+# tags, so it does nothing there; nor a model whose GGUF is not known.
+BUDGET_OFF = {"nemochonk"}
 MAX_IDS = 256        # logit ids per request (ms-scope.cpp MS_MAX_IDS)
 MAX_LENS = 64        # layers each lens reads per request (ms-scope.cpp MS_MAX_LENS)
 MAX_ATTN = 64        # attention sources a layer per request (ms-scope.cpp MS_MAX_ATTN)
@@ -91,22 +113,35 @@ def unservable(path: Path, meta: Optional[dict] = None) -> Optional[str]:
 
 def model_shape(path: Path) -> dict:
     """What metalscope needs of a llama.cpp model's shape, from its GGUF: family (FAMILIES), traced layers (the MTP
-    layers left out, as llama.cpp's n_layer), streams (Flash Next's 4: ds4's reading of the same schema), width; experts
-    a token (k, a family that routes: ROUTING; else 0) and a layer. A capture's header says the k the server routes with
-    (an --override-kv can change it): it wins."""
-    m = read_gguf_meta(path, (_ROPE_SECTIONS,))
+    layers left out, as llama.cpp's n_layer), streams (Flash Next's 4: ds4's reading of the same schema; Nano's 3),
+    width; experts a token (k, a family that routes: ROUTING; else 0) and a layer; and where not every layer routes,
+    ``moe_layers``, those that do (Nano: the layers whose expert_feed_forward_length is not 0). A capture's header
+    says the k the server routes with (an --override-kv can change it): it wins."""
+    m = read_gguf_meta(path, (_ROPE_SECTIONS, *(f"{a}.{key}" for a in FAMILIES
+                                                 for key in ("expert_used_count", "expert_feed_forward_length"))))
     arch = m.get("general.architecture")
     if arch not in FAMILIES:
-        raise ValueError(f"{Path(path).name}: architecture {arch!r}; metalscope's llama.cpp capture covers Qwen3.5 "
-                         f"(qwen35), Qwen3.6 (qwen35moe), Qwen3.8 Flash Next and Qwen4 (qwen4exp)")
+        raise ValueError(f"{Path(path).name}: architecture {arch!r}; metalscope's llama.cpp tracing covers "
+                         + ", ".join(f"{name} ({a})" for a, (_, name) in ARCHS.items()))
     why = unservable(path, m)
     if why:
         raise ValueError(why)
     if arch == "qwen4exp":
         return ds4.model_shape(path)
-    k = int(m[f"{arch}.expert_used_count"]) if FAMILIES[arch] in ROUTING else 0
-    return dict(family=FAMILIES[arch], n_layer=int(m[f"{arch}.block_count"]) - int(m.get(f"{arch}.nextn_predict_layers", 0)),
-                n_hc=1, n_embd=int(m[f"{arch}.embedding_length"]), k=k, n_expert=int(m.get(f"{arch}.expert_count", 0)))
+    routes = FAMILIES[arch] in ROUTING
+    if routes and f"{arch}.expert_used_count" not in m:
+        raise ValueError(f"{Path(path).name}: a {arch} GGUF without {arch}.expert_used_count")
+    if routes and isinstance(m[f"{arch}.expert_used_count"], list):
+        raise ValueError(f"{Path(path).name}: {arch}.expert_used_count is a list (one per layer); metalscope reads "
+                         f"one number, the experts every routing layer uses")
+    n_layer = int(m[f"{arch}.block_count"]) - int(m.get(f"{arch}.nextn_predict_layers", 0))
+    shape = dict(family=FAMILIES[arch], n_layer=n_layer, n_hc=int(m.get(f"{arch}.hyper_connection.count", 1)),
+                 n_embd=int(m[f"{arch}.embedding_length"]), k=int(m[f"{arch}.expert_used_count"]) if routes else 0,
+                 n_expert=int(m.get(f"{arch}.expert_count", 0)))
+    ff = m.get(f"{arch}.expert_feed_forward_length")
+    if routes and isinstance(ff, list) and not all(ff[:n_layer]):
+        shape["moe_layers"] = [l for l, f in enumerate(ff[:n_layer]) if f]
+    return shape
 
 
 def refused(args: list[str]) -> Optional[str]:
@@ -141,6 +176,25 @@ def first(args: list[str], gguf: Path) -> list[str]:
     return FIRST
 
 
+def efforts_of(props: dict) -> tuple:
+    """The served chat template's reasoning efforts (/props)."""
+    return tuple((props.get("chat_template_caps") or {}).get("reasoning_effort_levels") or ())
+
+
+def chat_of(props: dict, family: Optional[str] = None) -> dict:
+    """The served model's thinking controls (/props): the thinking switch where the template reads one
+    (omlx.backend.chat_format's rule). Mistral 5 Nano's reads none and thinks at its efforts (low, high, max: no off;
+    "none" is dropped by llama-server and the template then defaults to high); its thinking off is llama-server's own
+    reasoning budget of 0 (``off_fields``; --reasoning-budget: "0 for immediate end"), which ends the thinking as soon
+    as it opens, on a chat format with thinking tags (Nano's ministral_3: [THINK], [/THINK]). A family not in
+    BUDGET_OFF (Muse Glimmer; an unknown one) has none: its thinking has no off, only its lowest effort
+    (grade.thinks_anyway)."""
+    switch = "enable_thinking" in (props.get("chat_template") or "")
+    budget = not switch and efforts_of(props) and family in BUDGET_OFF
+    return dict(reasoning=True, thinking_format="qwen-chat-template" if switch else None,
+                **({"off_fields": {"reasoning_budget_tokens": 0}} if budget else {}))
+
+
 class LlamaHost(Host):
     """llama-server (llama.cpp with metalscope.patch, METALSCOPE_SCOPE_DIR in its environment): a request's scope
     object makes it record and steer.
@@ -172,18 +226,30 @@ class LlamaHost(Host):
     max_attn = MAX_ATTN
     last_layer_read = False
     steer_from = 1
-    stream_bytes = {"n_probs": 1, "post_sampling_probs": True}     # each chunk's bytes, in its logprobs
+    # each chunk's bytes, in its logprobs; the thinking marks and tool call openers in the text though control tokens
+    # (config.PRESERVED_TOKENS)
+    stream_bytes = {"n_probs": 1, "post_sampling_probs": True, "preserved_tokens": config.PRESERVED_TOKENS}
     timed_jobs = False
+    build = BUILD
+    serve_example = "-- -c 32768 -ngl 99"
+    port = 8011
     server_port = 8012
     families = FAMILIES
-    covers = "Qwen3.5, Qwen3.6, Qwen3.8 Flash Next, Qwen4"
+    covers = COVERS
     ctx_options = ("-c", "--ctx-size")
 
-    gguf: Optional[Path] = None       # the model start_llama passed (-m): ready() checks llama-server serves it
+    gguf: Optional[Path] = None       # the model start passed (-m): ready() checks llama-server serves it
 
-    def url(self) -> str:
-        from .. import client
-        return client.LLAMA_URL
+    def command(self, d: Path, gguf: Path, port: int, extra: list[str]) -> tuple[list[str], Optional[dict]]:
+        """llama-server from its build: metalscope's defaults (first()), the options passed on, then metalscope's own
+        (LAST), so they win (llama.cpp keeps an option's last value). Its environment holds no option (env) and opens
+        a request's scope files only in metalscope's scope directory."""
+        self.check_options(extra, gguf)
+        self.gguf = gguf
+        env = self.env(dict(os.environ))
+        for k in sorted(set(os.environ) - set(env)):
+            log.warning("metalscope: %s left out of llama-server's environment (options go after --)", k)
+        return [str(self.build.exe(d)), *first(extra, gguf), *extra, "-m", str(gguf), "--port", str(port), *LAST], env
 
     def scope_dir(self) -> Path:
         """Resolved: llama-server takes a scope's paths only absolute (and compares them resolved)."""
@@ -200,6 +266,13 @@ class LlamaHost(Host):
 
     def shape(self, gguf: Path) -> dict:
         return model_shape(gguf)
+
+    def family_of(self, gguf) -> Optional[str]:
+        """The family of the GGUF at ``gguf`` (model_shape's); None where it is not given or not read."""
+        try:
+            return self.shape(Path(gguf))["family"] if gguf else None
+        except (OSError, ValueError, KeyError):
+            return None
 
     def unservable(self, gguf: Path) -> Optional[str]:
         return unservable(gguf)
@@ -258,7 +331,8 @@ class LlamaHost(Host):
         if httpx.get(f"{url}/health", timeout=2.0).status_code != 200:
             return False
         props = httpx.get(f"{url}/props", timeout=10.0).json()
-        self.efforts = tuple((props.get("chat_template_caps") or {}).get("reasoning_effort_levels") or ())
+        self.efforts = efforts_of(props)
+        self.chat = chat_of(props, self.family_of(self.gguf or props.get("model_path")))
         params = (props.get("default_generation_settings") or {}).get("params") or {}
         spec = params.get("speculative.types", "none")
         modal = [k for k, on in (props.get("modalities") or {}).items() if on]

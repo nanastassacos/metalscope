@@ -1,0 +1,252 @@
+{
+ "about": "Where a reply's thinking opens and ends, one rule for Python (think.py, edit.ChatText) and top (draw.ts thinkStep, thinkEnd): tests/test_think_marks.py and test/state.test.ts read these cases. marks: config.THINK_MARKS, draw.ts THINK_OPEN and THINK_CLOSE (both checked against them). opens: the prompt opened the thinking; end: the index of the token that ends it (-1: none); end_unknown: the same with the prompt's state not known (top's reply-only views without it); reasoning and content: the chat deltas ChatText gives, fed a token at a time (reasoning null: none).",
+ "marks": [
+  [
+   "<think>",
+   "</think>"
+  ],
+  [
+   "[THINK]",
+   "[/THINK]"
+  ],
+  [
+   " to=self<|message|>",
+   "<|eom|><|start|>assistant to=user<|message|>"
+  ]
+ ],
+ "cases": [
+  {
+   "what": "Qwen: </think> one token, the prompt opened the thinking",
+   "opens": true,
+   "tokens": [
+    "Let",
+    " me",
+    " think",
+    "</think>",
+    "\n\n",
+    "Hi"
+   ],
+   "end": 3,
+   "reasoning": "Let me think",
+   "content": "Hi",
+   "end_unknown": 3
+  },
+  {
+   "what": "Mistral 5 Nano: [THINK] [/THINK]",
+   "opens": false,
+   "tokens": [
+    "[THINK]",
+    "hm",
+    "[/THINK]",
+    "Hi"
+   ],
+   "end": 2,
+   "reasoning": "hm",
+   "content": "Hi",
+   "end_unknown": 2
+  },
+  {
+   "what": "Mistral 5 Nano as both engines serve it (oMLX, llama.cpp): the prompt ends [THINK], the reply's [/THINK] one token",
+   "opens": true,
+   "tokens": [
+    "Pan",
+    "cakes",
+    "[/THINK]",
+    "Mix",
+    " flour"
+   ],
+   "end": 2,
+   "reasoning": "Pancakes",
+   "content": "Mix flour",
+   "end_unknown": 2
+  },
+  {
+   "what": "Mistral 5 Nano with thinking off (oMLX's thinking budget, llama.cpp's reasoning budget of 0): [/THINK] first",
+   "opens": true,
+   "tokens": [
+    "[/THINK]",
+    "Mix",
+    " flour"
+   ],
+   "end": 0,
+   "reasoning": null,
+   "content": "Mix flour",
+   "end_unknown": 0
+  },
+  {
+   "what": "a mark split inside tokens ends at the token holding its last character",
+   "opens": true,
+   "tokens": [
+    "ok</thi",
+    "nk>Hi"
+   ],
+   "end": 1,
+   "reasoning": "ok",
+   "content": "Hi",
+   "end_unknown": 1
+  },
+  {
+   "what": "Muse Glimmer: a message to itself, then the answer's header (runs of tokens)",
+   "opens": false,
+   "tokens": [
+    " to",
+    "=self",
+    "<|message|>",
+    "Pan",
+    "cakes",
+    "<|eom|>",
+    "<|start|>",
+    "assistant",
+    " to",
+    "=user",
+    "<|message|>",
+    "Mix",
+    " flour"
+   ],
+   "end": 10,
+   "reasoning": "Pancakes",
+   "content": "Mix flour",
+   "end_unknown": 10
+  },
+  {
+   "what": "Muse Glimmer: two messages to itself; the thinking ends at the answer's header, not the first <|eom|>",
+   "opens": false,
+   "tokens": [
+    " to",
+    "=self",
+    "<|message|>",
+    "a",
+    "<|eom|>",
+    "<|start|>",
+    "assistant",
+    " to",
+    "=self",
+    "<|message|>",
+    "b",
+    "<|eom|>",
+    "<|start|>",
+    "assistant",
+    " to",
+    "=user",
+    "<|message|>",
+    "A"
+   ],
+   "end": 16,
+   "reasoning": "a<|eom|><|start|>assistant to=self<|message|>b",
+   "content": "A",
+   "end_unknown": 16
+  },
+  {
+   "what": "Muse Glimmer: cut mid-thought: thinking opened, not ended",
+   "opens": false,
+   "tokens": [
+    " to",
+    "=self",
+    "<|message|>",
+    "Pan"
+   ],
+   "end": -1,
+   "reasoning": "Pan",
+   "content": "",
+   "end_unknown": -1
+  },
+  {
+   "what": "a plain <| token and a lone <|eom|> end nothing",
+   "opens": false,
+   "tokens": [
+    "<|",
+    " hm",
+    "<|eom|>"
+   ],
+   "end": -1,
+   "reasoning": null,
+   "content": "<| hm<|eom|>",
+   "end_unknown": -1
+  },
+  {
+   "what": "an answer quotes a mark after the thinking ended: it stays answer",
+   "opens": true,
+   "tokens": [
+    "hm",
+    "</think>",
+    "Use",
+    " </",
+    "think",
+    ">",
+    " tags"
+   ],
+   "end": 1,
+   "reasoning": "hm",
+   "content": "Use </think> tags",
+   "end_unknown": 1
+  },
+  {
+   "what": "an answer quotes a mark with thinking off: it stays answer",
+   "opens": false,
+   "tokens": [
+    "Use",
+    " </",
+    "think",
+    ">",
+    " tags"
+   ],
+   "end": -1,
+   "reasoning": null,
+   "content": "Use </think> tags",
+   "end_unknown": 3
+  },
+  {
+   "what": "inside open thinking, a mark typed out as text ends it",
+   "opens": true,
+   "tokens": [
+    "I",
+    " see",
+    " </",
+    "think",
+    ">",
+    " Hi"
+   ],
+   "end": 4,
+   "reasoning": "I see ",
+   "content": " Hi",
+   "end_unknown": 4
+  },
+  {
+   "what": "a mark and the answer's first text in one token",
+   "opens": true,
+   "tokens": [
+    "hm",
+    "</think>Mix",
+    " flour"
+   ],
+   "end": 1,
+   "reasoning": "hm",
+   "content": "Mix flour",
+   "end_unknown": 1
+  },
+  {
+   "what": "the thinking, its mark and the answer in one token",
+   "opens": true,
+   "tokens": [
+    "hm[/THINK]Mix",
+    " flour"
+   ],
+   "end": 0,
+   "reasoning": "hm",
+   "content": "Mix flour",
+   "end_unknown": 0
+  },
+  {
+   "what": "an opening and its end in one token, the prompt closed: both read, in order",
+   "opens": false,
+   "tokens": [
+    "<think>b</think>",
+    "Hi"
+   ],
+   "end": 0,
+   "end_unknown": 0,
+   "reasoning": "b",
+   "content": "Hi"
+  }
+ ]
+}

@@ -7,26 +7,15 @@ as a step (``TraceManager.file_host_step``), so the live stream, the saved
 trace and every route work as they do on oMLX. ``HostedTracer`` stands in for the
 loaded-model object the manager, the live stream and the routes read.
 
-What a ds4 trace holds, per prompt and reply token: each layer's routed
-experts and their weights, each hyper-connection stream's norm and what the layer changed in it (the norm of its
-output less its input, the steer's push included), and, for the rows the head
-read (every reply token, MTP verify rows included, and a prompt chunk's last
-token), the residual's norm as the head reads it, the logit lens, the J-lens
-(Flash Next, when the model has one and ``/jlens on``), the next-token top
-10. oMLX also reads the lenses on a prompt chunk's last 64 rows and the residual
-norm on every row; ds4 leaves those rows empty (ids -1, NaN), as oMLX does
-for rows it does not read. A llama.cpp trace holds each layer's output norm (the last layer's is not read: NaN) and
-what it changed, the head's residual norm and top 10, the lenses on the head rows (the J-lens on layers below the
-last; the logit lens at the last is the output) and, on a MoE model, each layer's routed experts and weights on every
-row but the last layer's prompt rows (that layer runs on the head's rows only: ids -1, NaN).
+A row a trace holds nothing for (one the head did not read, a layer the engine does not) is empty: ids -1, NaN, as on
+oMLX. What each engine records, and on which rows: docs/capture-format.md ("Values not read").
 
-A traced request reuses the prompt prefix ds4's session already read, as an
-untraced one does, when it was read under the same steering: it records the
-rows it feeds, from the first new prompt token on. Its trace holds the whole
+A traced request reuses the prompt prefix the server already read, as an untraced one does, when it was read under
+the same steering: it records the rows it feeds, from the first new prompt token on. Its trace holds the whole
 prompt's tokens; the rows before ``meta.read_from`` are empty.
 
-The J-lens is a file ds4 loads once (frames.write_jlens, ``jlens_file``), the checkpoint's (models.py): a ds4 model
-linked to the checkpoint oMLX serves too (``metalscope model link``) reads the same vectors, profiles and J-lens.
+The J-lens is a file the server loads once (frames.write_jlens, ``jlens_file``), the checkpoint's (models.py): a hosted
+model linked to the checkpoint oMLX serves too (``metalscope model link``) reads the same vectors, profiles and J-lens.
 """
 
 from __future__ import annotations
@@ -43,13 +32,12 @@ import numpy as np
 
 from .. import config, jlens, lookup
 from ..jlens import lens_steps
-from ..live import MANAGER
+from ..live import MANAGER, Tracer
 from . import Host
-from .frames import Rewind, ScopeReader, Step, write_jlens
+from .frames import END_WAIT_S, Rewind, ScopeReader, Step, write_jlens
 
 log = logging.getLogger("metalscope")
 
-END_WAIT_S = 30.0     # how long a finished request's END record may take to appear
 POLL_S = 0.02
 
 
@@ -70,24 +58,20 @@ class _Routing:
         return dict(self._meta)
 
 
-class HostedTracer:
+class HostedTracer(Tracer):
     """What TraceManager, the live stream and the web routes read of a loaded
-    model, for one model the ``host`` serves. No hooks to install: the engine records. ``lens``
+    model (live.Tracer), for one model the ``host`` serves. No hooks to install: the engine records. ``lens``
     is loaded as ModelTracer loads it (the J-lens the model's name claims)."""
 
-    installed = True
-    model = None
-    mtp = False
-    steer = None
-    capture = None        # the engine records; what live._save reads of a capture session (routing) is here
-
     def __init__(self, host: Host, name: str, tokenizer, family: str, n_layer: int, n_hc: int, n_embd: int,
-                 k: int, n_expert: int, gguf: Optional[Path] = None):
-        self.host, self.adapter_name = host, host.name
+                 k: int, n_expert: int, gguf: Optional[Path] = None, moe_layers: Optional[list] = None):
+        self.host, self.adapter_name, self.engine = host, host.name, host.name
+        # the layers that route (the shape's moe_layers: Mistral 5 Nano's 28 of 40); every layer when not given
+        self.moe_layers = list(range(n_layer)) if moe_layers is None else list(moe_layers)
         self.name, self.tokenizer, self.family, self.gguf = name, tokenizer, family, gguf
-        self.n_layer, self.hc_count, self.n_embd = n_layer, n_hc, n_embd
+        self.n_layers, self.hc_count, self.n_embd = n_layer, n_hc, n_embd
         routing = dict(host.routing.get(family, dict(rule=family, shared=0)), k=k, exact=True, num_experts=n_expert)
-        self.n_layers, self.routing = n_layer, _Routing(routing)
+        self.routing = _Routing(routing)
         self.lock = threading.Lock()
         self.lens: Optional[jlens.LensSetup] = None
         self.lens_step = config.LENS_STEP_DEFAULT      # the step a request is sent to read the lenses at (read_layers)
@@ -159,7 +143,7 @@ class HostedTracer:
     def lens_steps(self) -> list[tuple[list[int], list[int]]]:
         """The layers each lens step reads on this model (ModelTracer.lens_steps); none where the host's server reads
         no lens (max_lens 0), so LENS lists no step."""
-        return lens_steps(self.lens, self.n_layer) if self.host.max_lens else []
+        return lens_steps(self.lens, self.n_layers) if self.host.max_lens else []
 
     def read_layers(self) -> tuple[list[int], list[int]]:
         """The layers the J-lens and the logit lens read at the step in use: what a request asks the engine for, the
@@ -172,12 +156,12 @@ class HostedTracer:
         if not self.host.last_layer_read:
             # a J-lens reads its layer's residual, which the capture holds below the last only (the logit lens reads
             # the last as the output)
-            jl = [layer for layer in jl if layer < self.n_layer - 1]
+            jl = [layer for layer in jl if layer < self.n_layers - 1]
         n = self.host.max_lens
         return jl[-n:], logit[-n:]
 
     def refresh_lens(self):
-        """Read the model's lens again (/jlens use switched it); the next traced request reads the new one."""
+        """Read the model's lens again (jlens use switched it); the next traced request reads the new one."""
         fresh = self._load_lens()
         with self.lock:
             self.lens = fresh
@@ -224,6 +208,7 @@ class Run:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._failed: Optional[str] = None      # reading the capture raised (why): nothing more is read
+        self._attn: dict = {}     # asked for attention: each row that chose a reply token, by position: whether it had it
 
     # -- following the file ---------------------------------------------------
     def start(self) -> None:
@@ -262,7 +247,7 @@ class Run:
         if end is None or end.stopped is not None:
             # Saved as partial, with why: its last forwards (and without an end record the reply's tokens) are missing.
             who = self.tracer.host.name
-            why = (f"reading {who}'s capture failed: {self._failed}" if self._failed else
+            why = (f"reading {who}'s trace failed: {self._failed}" if self._failed else
                    f"{who} wrote no end record" if end is None else f"{who}'s trace stopped: {end.stopped}")
             log.warning("metalscope: %s for %s; saving what it recorded as partial", why, self.request_id[:8])
             if rt is not None and why not in rt.partial:
@@ -273,6 +258,9 @@ class Run:
                 # the server traced the reply without it (its log says why: a head it cannot repeat, a J-lens file
                 # that is not one for this model)
                 rt.partial.append(f"{self.tracer.host.server} read no {name} (its log says why)")
+        gap = self._attn_gap(len(prompt))
+        if gap and rt is not None:
+            rt.partial.append(gap)
         k, server = self.tracer.routing.k, self.tracer.host.server
         if h is not None and h.k != k:
             if h.k:       # the server routes another k than the GGUF says (an --override-kv): its header wins
@@ -285,6 +273,17 @@ class Run:
             # reply holds it, as fed; these are its (position, tokens).
             rt.meta["inserted"] = [list(map(int, x)) for x in self.reader.inserted]
         self.manager.finish(self.request_id, prompt, sampled, self.tracer)
+
+    def _attn_gap(self, P: int) -> Optional[str]:
+        """What the reply lacks of the attention it asked for (the server stopped recording it: its log says why): none
+        of it, or none after a reply token. Only reply rows past the prompt's last count as lacking it: a prompt sweep's
+        last row records none on V4.1."""
+        last = max((p for p, has in self._attn.items() if has), default=-1)
+        if not any(p >= P and p > last and not has for p, has in self._attn.items()):
+            return None
+        server = self.tracer.host.server
+        return (f"{server} recorded attention up to reply token {last - P + 2} only (its log says why)" if last >= 0 else
+                f"{server} recorded no attention (its log says why)")
 
     def pump(self) -> None:
         if self._failed is not None:      # read once to its error (logged then), not again
@@ -301,10 +300,11 @@ class Run:
     def _file(self, st) -> None:
         if isinstance(st, Rewind):        # rows from st.pos on are fed again: those replace them
             self.next_pos = min(self.next_pos, st.pos)
+            self._attn = {p: has for p, has in self._attn.items() if p < st.pos}
             return
         P = len(self.reader.prompt) if self.reader.prompt is not None else 0
         if P and not self.prompt_noted:
-            self.manager.note_prompt(self.request_id, P, prompt=self.reader.prompt if "attn" in self.asked else None,
+            self.manager.note_prompt(self.request_id, P, prompt=self.reader.prompt, attn="attn" in self.asked,
                                      tracer=self.tracer)     # the prompt event: only with attention to place on it
             self.prompt_noted = True
         # A forward replayed over positions already filed: keep only its new rows.
@@ -315,7 +315,7 @@ class Run:
         # forward the head read whole (a decode step, an MTP verify's kept rows:
         # reply tokens one after another): the live stream takes a multi-row step
         # as prefill (LiveStreamer._process). Other forwards (prompt chunks, a
-        # suffix ds4 appends mid-reply) stay one step.
+        # suffix the server appends mid-reply) stay one step.
         if P and st.pos0 <= P - 1 < st.pos0 + st.T:
             own = P - 1 - st.pos0
         else:
@@ -331,11 +331,12 @@ class Run:
     def _records(self, st: Step, lo: int, hi: int) -> list:
         """Rows lo..hi of a forward as close_step's records: a batch axis of one,
         per-layer kinds stacked [L, 1, T, ...]; rows the head did not read (all
-        but the forward's last R) empty; no router records when the file reads no routing (0 experts a token: a dense
-        model, or a server that could not read it). The head's read-outs and attention (livestream.HEAD_KINDS) only
+        but the forward's last R) empty; router records at the layers that route (tracer.moe_layers; the capture's -1 /
+        NaN at the others, not filed), none when the file reads no routing (0 experts a token: a dense model, or a
+        server that could not read it). The head's read-outs and attention (livestream.HEAD_KINDS) only
         for a slice with a row that chose a reply token (the prompt's last on): a prompt chunk's rows are filled in
         when the trace is assembled (live.assemble), never kept."""
-        T, L, h = hi - lo, self.tracer.n_layer, self.reader.header
+        T, L, h = hi - lo, self.tracer.n_layers, self.reader.header
         layers = list(range(L))
         K = h.topk
         # Head row r is forward row st.T - st.R + r; the ones in this slice, as (slice row, r); those from the
@@ -354,8 +355,9 @@ class Run:
             return a
         recs = [("input_ids", -1, st.tokens[None, lo:hi].astype(np.int32), None)]
         if h.k:     # 0 experts a token: no router records, so no routing meta
-            recs += [("router_ids", -1, st.experts[:, None, lo:hi], layers),
-                     ("router_probs", -1, st.weights[:, None, lo:hi], layers)]
+            moe = self.tracer.moe_layers
+            recs += [("router_ids", -1, st.experts[moe, None, lo:hi], moe),
+                     ("router_probs", -1, st.weights[moe, None, lo:hi], moe)]
         recs += [
             ("hc_stream_norm", -1, st.stream_norm[:, None, lo:hi], layers),
             ("resid_write_norm", -1, st.write_norm[:, None, lo:hi], layers),
@@ -378,13 +380,25 @@ class Run:
         a = st.attn
         # the forward's last a.NR head rows (every kept row of an MTP verify) among those, as (slice row, attention row)
         rows = [] if a is None else [(t, r - (st.R - a.NR)) for t, r in chose if r >= st.R - a.NR]
+        if "attn" in self.asked:
+            got = {t for t, _ in rows}
+            self._attn.update((st.pos0 + lo + t, t in got) for t, _ in chose)
         if rows:
             na, A, C = len(a.layers), a.src.shape[-1], a.src_all.shape[-1]
+            # the weights float16, as oMLX's (livestream.HALF_KINDS): the live events read what the trace keeps
             recs += [("attn_src", -1, tail(-1, (A,), np.int32, a.src, rows, na), a.layers),
-                     ("attn_w", -1, tail(np.nan, (A,), np.float32, a.w, rows, na), a.layers),
+                     ("attn_w", -1, tail(np.nan, (A,), np.float16, a.w, rows, na), a.layers),
                      ("attn_ent", -1, tail(np.nan, (), np.float32, a.ent, rows, na), a.layers),
                      ("attn_all_src", -1, tail(-1, (C,), np.int32, a.src_all, rows), None),
-                     ("attn_all_w", -1, tail(np.nan, (C,), np.float32, a.w_all, rows), None),
+                     ("attn_all_w", -1, tail(np.nan, (C,), np.float16, a.w_all, rows), None),
                      ("attn_all_ent", -1, tail(np.nan, (), np.float32, a.ent_all, rows), None)]
+            if a.mass is not None:      # where the heads have sinks: each layer row's weight on its keys
+                recs.append(("attn_mass", -1, tail(np.nan, (), np.float32, a.mass, rows, na), a.layers))
+            if a.hmass is not None:     # ... and each head's, with the heads: [nh, 1, T, H]
+                recs.append(("attn_hmass", -1, tail(np.nan, a.hmass.shape[2:], np.float16, a.hmass, rows,
+                                                    len(a.hw_layers)), a.hw_layers))
+            if a.hw is not None:        # scope attn_heads: each head's weight at attn_src, [nh, 1, T, H, A]
+                recs.append(("attn_hw", -1, tail(np.nan, a.hw.shape[2:], np.float16, a.hw, rows, len(a.hw_layers)),
+                             a.hw_layers))
         return recs
 

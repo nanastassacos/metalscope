@@ -1,10 +1,12 @@
-"""Every oMLX name omlx/patches.py, omlx/patches_mtp.py and omlx/backend.py wrap, call or read (and what the adapters, mtp.py and lookup.py read of the model
-code oMLX bundles; Inkling 2's only where the app has 0.8.3's or 0.8.4's, INKLING), checked against the installed app's source: it
-exists, it is sync or async as wrapped, and it takes the parameters the wrapper names. AST only (nothing of oMLX is imported);
-skipped without the app. Another oMLX: ``OMLX_APP=<bundle>`` (a kept older app) or ``OMLX_SOURCE=<checkout>`` (a
-source tree, the folder holding ``omlx/``; what oMLX's bundled packages define is then skipped)."""
+"""Every oMLX name omlx/patches.py, omlx/patches_mtp.py and omlx/backend.py wrap, call or read (and what the adapters,
+mtp.py and lookup.py read of the model code oMLX bundles), checked against the installed app's source: it exists, it is
+sync or async as wrapped, and it takes the parameters the wrapper names. AST only (nothing of oMLX is imported); skipped
+without the app. It holds on each version of install.TESTED_OMLX (V089: what 0.8.9 has where 0.8.7 has another text).
+Another oMLX: ``OMLX_APP=<bundle>`` (a kept older app) or ``OMLX_SOURCE=<checkout>`` (a source tree, the folder holding
+``omlx/``; what oMLX's bundled packages define is then skipped)."""
 import ast
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -16,8 +18,9 @@ pytestmark = pytest.mark.skipif(not (RES / "omlx").is_dir(), reason=f"no oMLX at
 SITE = "Python/framework-mlx-base/lib/python*/site-packages/"
 Q4 = "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/"
 PATCHES = [Path(install.__file__).with_name(f) for f in ("patches.py", "patches_mtp.py")]
-# oMLX 0.8.4 on: DeepSeek V4's and Inkling 2's expert offload share one slot cache, its flag and slots defined there.
-SLOT_CACHE = (RES / "omlx/patches/moe_slot_cache.py").is_file()
+_VERSION = RES / "omlx/_version.py"
+VERSION = _VERSION.read_text().split('"')[1] if _VERSION.is_file() else max(install.TESTED_OMLX)
+V089 = tuple(map(int, re.match(r"(\d+)\.(\d+)\.(\d+)", VERSION).groups())) >= (0, 8, 9)
 
 # (file under Contents/Resources, class, function, async, the leading parameters the wrapper names,
 #  parameters it passes by keyword)
@@ -29,7 +32,7 @@ WRAPPED = [
     ("omlx/engine/vlm.py", "VLMBatchedEngine", "set_dflash_drafter", False, ["self", "drafter"], []),
     ("omlx/engine/batched.py", "BatchedEngine", "set_dflash_drafter", False, ["self", "drafter"], []),
     ("omlx/engine_core.py", "EngineCore", "add_request", True, ["self", "prompt", "sampling_params", "request_id"],
-     ["skip_cache_store"]),
+     ["bypass_prefix_cache"]),
     ("omlx/engine_core.py", "EngineCore", "_cleanup_request", False, ["self", "request_id"], []),
     ("omlx/scheduler.py", "Scheduler", "step", False, ["self"], []),
     ("omlx/scheduler.py", "Scheduler", "_do_external_prefill", False, ["self", "request"], []),
@@ -41,14 +44,14 @@ WRAPPED = [
     ("omlx/scheduler.py", "Scheduler", "fail_all_requests", False, ["self"], []),
     (SITE + "mlx_lm/generate.py", "GenerationBatch", "_step", False, ["self"], []),
     (SITE + "mlx_lm/generate.py", "GenerationBatch", "next", False, ["self"], []),
+    (SITE + "mlx_lm/generate.py", "GenerationBatch", "extend", False, ["self", "batch"], []),
     (SITE + "mlx_vlm/models/qwen3_5/speculative_verifier.py", "Qwen3_5BatchInvariantForward", "_layer", False,
      ["self", "layer", "hidden"], []),
     (SITE + "mlx_vlm/models/qwen3_5/speculative_verifier.py", "Qwen3_5BatchInvariantForward", "_attention", False,
      ["self", "attention", "x", "mask", "cache", "position_ids", "position_embeddings"], []),
-    ("omlx/cache/prefix_cache.py", "BlockAwarePrefixCache", "fetch_cache", False, ["self", "request_id", "tokens"], []),
-    ("omlx/cache/prefix_cache.py", "BlockAwarePrefixCache", "store_cache", False, ["self", "request_id"], []),
-    ("omlx/cache/prefix_cache.py", "BlockAwarePrefixCache", "fetch_exact_prefix", False, ["self", "request_id"], []),
-    ("omlx/patches/mlx_lm_mtp/prompt_priming.py", None, "_publish_boundary_candidate", False, ["ctx"], []),
+    # patch_mtp_rows: one of the two runs before each decode forward of a batch (the uids it feeds, or the batch's).
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", None, "_set_singleton_mrope_delta", False, ["gen_batch"], []),
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", None, "_set_batched_mrope_deltas", False, ["gen_batch", "uids"], []),
     ("omlx/patches/mlx_lm_mtp/batch_generator.py", None, "_reconcile_mtp_to_standard", False,
      ["gen_batch", "state"], []),
     ("omlx/patches/mlx_lm_mtp/batch_generator.py", None, "_arm_std_tax_probe", False,
@@ -89,14 +92,48 @@ CALLED = [
     (Q4 + "qsa_fast.py", None, "decode_block_selection_tokens", False, ["head_scores"],
      ["head_dim", "key_tokens", "compress_ratio", "block_topk"]),
     (Q4 + "qsa_fast.py", None, "_portable_indexer_head_scores", False, ["queries", "pooled_keys", "head_dim"], []),
+    (Q4 + "qsa_fast.py", None, "batched_causal_block_selection", False,           # a prefill window's rows
+     ["index_queries", "pooled_index_keys", "visible"], ["compress_ratio", "block_topk", "indexer_head_dim"]),
 ]
 # Attributes read (and one flag set): the text that defines each, in the file that should.
 READ = [
     ("omlx/scheduler.py", "self.uid_to_request_id"), ("omlx/scheduler.py", "self.requests"),
     ("omlx/scheduler.py", "self.model = model"), ("omlx/scheduler.py", "self._output_parser_factory"),
     ("omlx/scheduler.py", "state.request"), ("omlx/scheduler.py", "class _PrefillChunkPlan"),
-    ("omlx/scheduler.py", "request.packed_prefill_excluded"), ("omlx/scheduler.py", '"skip_cache_store"'),
-    ("omlx/request.py", "packed_prefill_excluded: bool"), ("omlx/request.py", "skip_cache_store: bool"),
+    ("omlx/scheduler.py", "request.packed_prefill_excluded"),
+    ("omlx/request.py", "packed_prefill_excluded: bool"),
+    # A steered request neither reads nor writes a prefix store (patch_engine_core's bypass_prefix_cache): the flag sets
+    # skip_cache_store, which stops the stores at its end and on a cancel; the scheduler's one way to a request's
+    # prefix cache gives none (so MTP's prompt history has nowhere to publish, a static prefix is not restored), nor
+    # the drafter's; a memory requeue stores nothing.
+    ("omlx/request.py", "        if self.bypass_prefix_cache:\n            self.skip_cache_store = True\n"),
+    ("omlx/engine_core.py", "            bypass_prefix_cache=bypass_prefix_cache,\n"),
+    ("omlx/scheduler.py", "        return None if request.bypass_prefix_cache else self.block_aware_cache\n"),
+    ("omlx/scheduler.py", "        prefix_cache = self._prefix_cache_for(request)\n        if prefix_cache is not None and "),
+    ("omlx/scheduler.py", "                prefix_cache=prefix_cache,\n"),
+    ("omlx/scheduler.py", "                            self._prefix_cache_for(request)\n"
+                          "                            if target_plan.system_token_count > 0\n"),
+    ("omlx/scheduler.py", "                None if request.bypass_prefix_cache else self._draft_prefix_cache\n"),
+    ("omlx/scheduler.py", "        if request.bypass_prefix_cache:\n            return 0\n"),
+    ("omlx/scheduler.py", '            and not getattr(request, "skip_cache_store", False)\n'
+                          "            and request.specprefill_indices is None\n"),
+    # What the cancel's gate (_abort_keeps_cache, the text above) stops: a running request's prefix given to a waiting
+    # one, a cancelled prefill's store, a cancelled reply's.
+    ("omlx/scheduler.py", "            or not self._abort_keeps_cache(producer)\n        ):\n            return 0\n"),
+    ("omlx/scheduler.py", "                    request.request_id in self._abort_keep_cache_ids\n"
+                          "                    and self._abort_keeps_cache(request)\n                ):\n"),
+    ("omlx/scheduler.py", "        keep_cache = keep_cache and self._abort_keeps_cache(request)\n"),
+    # The DFlash drafter's context, kept from one request to the next.
+    ("omlx/scheduler.py", "def _can_reuse_drafter_context(request: Request) -> bool:\n"
+                          "    return not request.bypass_prefix_cache and "),
+    ("omlx/scheduler.py", "        if drafter is None or not _can_reuse_drafter_context(request):\n"
+                          "            return\n"),
+    ("omlx/scheduler.py", "keep = request is not None and _can_reuse_drafter_context(request)\n"),
+    ("omlx/scheduler.py", '                        getattr(request, "skip_cache_store", False)\n'
+                          "                        or self._model_has_unreconstructible_cache()\n"),
+    ("omlx/scheduler.py", "                    if not skip_store and (\n"),
+    ("omlx/patches/mlx_lm_mtp/prompt_priming.py",
+     '    store = getattr(ctx.prefix_cache, "store_mtp_prefix_snapshot", None)\n'),
     ("omlx/request.py", "ignore_eos: bool"), ("omlx/request.py", "stop_token_ids: Optional[List[int]]"),
     ("omlx/request.py", "prompt_token_ids: Optional[List[int]]"), ("omlx/request.py", "output_token_ids: List[int]"),
     ("omlx/request.py", "request_id: str"), ("omlx/request.py", "sampling_params: SamplingParams"),
@@ -135,7 +172,6 @@ READ = [
     ("omlx/server.py", "engine_pool: Optional[EnginePool]"),
     ("omlx/server.py", "\nsecurity = HTTPBearer(auto_error=False)"), ("omlx/server.py", "    api_key: Optional[str] = None"),
     ("omlx/server.py", "app.add_middleware(RequestBodySizeLimitMiddleware)"),
-    ("omlx/patches/mlx_lm_mtp/prompt_priming.py", "ctx.request_id"),
     (SITE + "mlx_lm/generate.py", "self.uids"), (SITE + "mlx_lm/generate.py", "self.model = model"),
     (SITE + "starlette/applications.py", "self.user_middleware"),
     (SITE + "starlette/applications.py", "self.middleware_stack"),
@@ -146,11 +182,10 @@ READ = [
     # MlxEngine.lookup_chunk: an offloaded MoE module's ``cache`` (flagged), its ``capacity`` slots, and the exact path
     # a call takes while tokens * k fits them (lookup_lp's chunks stay on it).
     *((f"omlx/patches/{f}", t) for f, made in (("moe_expert_offload.py", "ExpertCache"),
-                                               ("glm_moe_dsa/moe_offload.py", "_SlotCache"),
-                                               *([] if SLOT_CACHE else [("deepseek_v4/moe_offload.py", "_SlotCache")]))
+                                               ("glm_moe_dsa/moe_offload.py", "_SlotCache"))
       for t in ("moe_offload_cache = True", f"self.cache = {made}(", "self.capacity = ", "n_tok * k <= c.capacity")),
-    *(("omlx/patches/moe_slot_cache.py", t) for t in ("moe_offload_cache = True", "self.capacity = ") if SLOT_CACHE),
-    *((f"omlx/patches/{f}", t) for f in ("deepseek_v4/moe_offload.py", "inkling2/moe_offload.py") if SLOT_CACHE
+    *(("omlx/patches/moe_slot_cache.py", t) for t in ("moe_offload_cache = True", "self.capacity = ")),
+    *((f"omlx/patches/{f}", t) for f in ("deepseek_v4/moe_offload.py", "inkling2/moe_offload.py")
       for t in ("self.cache = SlotCache(", "n_tok * k <= c.capacity")),
     ("omlx/patches/moe_expert_offload.py", "self.floor = "),        # top-k unknown: capacity // floor
     ("omlx/engine_pool.py", "executor, release, request_id, shortfall"),  # slots given back on the MLX executor
@@ -160,8 +195,22 @@ READ = [
     ("omlx/patches/mlx_vlm_mtp/qwen35_moe_vlm_runtime.py", "self._omlx_mtp_decode_enabled = bool("),
     ("omlx/patches/mlx_vlm_mtp/qwen35_vlm_runtime.py", "self._omlx_mtp_decode_enabled = bool("),
     ("omlx/patches/qwen35_deferred_realign.py", "self.offset = self.offset - self._right_padding"),
-    # The longest verify window: a context copy's drafts + 1 (test_mtp_windows_hold_omlxs_longest_verify_window).
+    # The longest verify window: a context copy's drafts + 1 (test_mtp_reads_a_verify_window_of_any_length_omlx_runs). A
+    # long one is told from a history read again by the hidden states it asks for (tracer), and a forward of several
+    # requests' rows packed in one sequence by its layout (mtp.packed_rows).
     ("omlx/patches/mlx_lm_mtp/context_copy.py", "\nMAX_COPY = 15\n"),
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", '    kwargs = {"cache": cache, "return_hidden": True}\n'),
+    # patch_mtp_next: a joining request's extend() feeds each reply's last token first, the batch's rows in their order.
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py", "        GenerationBatch.extend = patched_extend\n"),
+    ("omlx/patches/mlx_lm_mtp/batch_generator.py",
+     "    _set_batched_mrope_deltas(gen_batch, gen_batch.uids)\n"
+     "    inputs = mx.stack([state.next_main for state in states])\n"),
+    *([("omlx/patches/mlx_lm_mtp/context_copy.py", "\n_WIDE_COPIES = ((15, MAX_COPY), (30, 63), (64, 255), (64, 511))\n"),
+       (Q4 + "language.py", "    _omlx_mtp_wide_copy_rows = 512\n"),
+       ("omlx/patches/mlx_lm_mtp/packed_rows.py", "\ndef current()"),
+       ("omlx/patches/mlx_lm_mtp/fused_batch.py", "    with packed_rows.window(layout):\n"
+                                                  "        logits, hidden, gdn, captured = bg._call_backbone_captured(\n"),
+       ] if V089 else []),
     # jlens.fit's prefix_cache / restore: an ArraysCache's state is its live slot list (with its padding and lengths),
     # which a snapshot copies and the setter installs.
     (SITE + "mlx_lm/models/cache.py", "        return self.cache, self.left_padding, self.lengths\n"),
@@ -214,6 +263,8 @@ READ = [
     (Q4 + "language.py", "self.mlp_hyper_connection = "), (Q4 + "language.py", "self.ple = "),
     (Q4 + "language.py", "branch = _VERIFIER._feed_forward(mlp, mixed) if target_verify else mlp(mixed)"),
     (Q4 + "language.py", "return hyper_input, branch, injection_weights"),
+    # a layer's first hyper-connection returns the streams it read, the pending write applied, second (on_mix)
+    (Q4 + "language.py", 'mixed, hyper_input, injection_weights = self["attn_hyper_connection"]('),
     (Q4 + "hc_fused.py", "\n_DISABLED = False"), (Q4 + "hc_fused.py", "return not (_DISABLED or _WRITE_DISABLED)"),
     (Q4 + "attn_fused.py", "\n_DISABLED = False"), (Q4 + "language.py", "\n_DEPTHWISE_CONV_STATE = {"),
     ("omlx/patches/m5_gather_qmm.py", "\n_nax_host: bool"),
@@ -226,15 +277,8 @@ READ = [
     ("omlx/oqh/runtime.py", "        return plain\n"), ("omlx/oqh/runtime.py", "readers = _install_mlp(switch)"),
 ]
 
-# adapters/inkling2.py on oMLX's own Inkling 2 (oMLX 0.8.3 on; checked only where the app has 0.8.3's layout, its
-# cache.py: an older oMLX's Inkling 2 is refused, inkling2.matches). 0.8.4's (INK084: its fused kernels, fused.py) moves
-# the MoE's input and the router's into ``_post_attn`` and adds LoopCD's visits; INK_083 and INK_084 pin each layout.
-# 0.8.5's (INK085: ragged rows end early, cache.py's ``tails``) keeps the MoE's experts in expert order past ``unreduced``
-# and trims a verify window's rows in place; INK_084_ONLY and INK_085 pin what differs from 0.8.4.
+# adapters/inkling2.py on oMLX's own Inkling 2.
 INK = "omlx/patches/inkling2/"
-INKLING = (RES / INK / "cache.py").is_file()
-INK084 = INKLING and (RES / INK / "fused.py").is_file()
-INK085 = INK084 and "\ndef tails(state)" in (RES / INK / "cache.py").read_text()
 INK_CALLED = [
     (INK + "model.py", "Inkling2Layer", "__call__", False, ["self", "h", "blocks"], ["cache", "bank", "tau"]),  # hooked
     (INK + "model.py", "Inkling2Layer", "_post", False, ["self", "out", "gate", "h", "mlp_blocks"], []),   # run plain
@@ -247,19 +291,19 @@ INK_CALLED = [
     (INK + "model.py", "AttnResQuery", "__call__", False, ["self", "blocks", "partial_n"], []),
     (INK + "model.py", None, "_unit_rms", False, ["x", "eps"], []),
     (INK + "model.py", "Inkling2TextModel", "visit_caches", False, ["self", "cache"], []),
-    # jlens.fit.prefix_cache calls the text model with these by keyword (0.8.4: no defaults).
+    # jlens.fit.prefix_cache calls the text model with these by keyword (no defaults).
     (INK + "model.py", "Inkling2TextModel", "__call__", False, ["self", "inputs", "cache", "input_embeddings", "capture"],
      ["cache", "input_embeddings", "capture"]),
     (INK + "model.py", "Inkling2Attention", "log_tau", False, ["self", "kv", "length"], []),
     # An edit seeds Inkling 2's parser session token by token (patches._continued).
     ("omlx/adapter/output_parser.py", "InklingOutputParserSession", "process_token", False, ["self", "token_id"], []),
-    # 0.8.4: the second half's first part, run while recording (inkling2._eager_while_recording), the MoE as it calls
+    # The second half's first part, run while recording (inkling2._eager_while_recording), the MoE as it calls
     # it, and LoopCD's visits after the schedule's (inkling2._visits reads _reference_visits).
-    *([(INK + "model.py", "Inkling2Layer", "_post_attn", False, ["self", "out", "gate", "h", "mlp_blocks"], []),
-       (INK + "model.py", "Inkling2MoE", "unreduced", False, ["self", "x", "x32"], []),
-       (INK + "model.py", "Inkling2MoE", "route", False, ["self", "x", "x32"], []),
-       (INK + "model.py", "Inkling2TextModel", "_visit_order", False, ["self"], [])] if INK084 else []),
-] if INKLING else []
+    (INK + "model.py", "Inkling2Layer", "_post_attn", False, ["self", "out", "gate", "h", "mlp_blocks"], []),
+    (INK + "model.py", "Inkling2MoE", "unreduced", False, ["self", "x", "x32"], []),
+    (INK + "model.py", "Inkling2MoE", "route", False, ["self", "x", "x32"], []),
+    (INK + "model.py", "Inkling2TextModel", "_visit_order", False, ["self"], []),
+]
 INK_READ = [
     # The text model (matches, its layer visits, the vocabulary, the lens's norm) and how each visit calls its layer.
     (INK + "model.py", "class Inkling2TextModel(nn.Module)"), (INK + "model.py", "self.model = Inkling2TextModel("),
@@ -276,7 +320,7 @@ INK_READ = [
                        "                bank=bank if loop_pass else None,\n"
                        "                tau=None if layer.sliding else tau,\n            )\n"),
     # The MoE: its block, its router's tensors and rule, called on [B, L, H] inside the compiled second half; route
-    # takes the rows flattened, as the rule's logits do (the layouts' own pins below). Row-exact verify rows take the
+    # takes the rows flattened, as the rule's logits do. Row-exact verify rows take the
     # router's matmul a row at a time (_row_matmul, read when the rule's logits are made).
     (INK + "model.py", "self.mlp = Inkling2MoE("), (INK + "model.py", "self.top_k = args.num_experts_per_tok"),
     (INK + "model.py", "self.route_scale = args.route_scale"), (INK + "model.py", "self.router_weight = mx.zeros("),
@@ -309,8 +353,8 @@ INK_READ = [
     # (test_each_pass_from_a_restored_prefix_cache_is_the_models_own).
     (INK + "cache.py", "    if buffer is not None and buffer.view is keys:\n        return buffer\n"),
     (INK + "cache.py", "    state.cache[KEYS] = state.cache[VALUES] = buffer.view = None\n"
-                       + ("    if buffer.tails:\n" if INK085 else "    buffer.keys[:, :, buffer.n : buffer.n + length] = keys\n")),
-    *([(INK + "cache.py", "    else:\n        buffer.keys[:, :, buffer.n : buffer.n + length] = keys\n")] if INK085 else []),
+                       "    if buffer.tails:\n"),
+    (INK + "cache.py", "    else:\n        buffer.keys[:, :, buffer.n : buffer.n + length] = keys\n"),
     # The J-lens. The state after a visit: a block's first layer appends its incoming sum, unit-RMS, to ``blocks`` in
     # place; later passes restart from the prelude and read the pass before as their bank; the head reads its mix of
     # the blocks and the sum. inkling2.differentiable runs this loop itself, inkling2.lens_sources counts it from the config.
@@ -347,7 +391,7 @@ INK_READ = [
     # What a fit swaps: the layers' compiled halves (no hooks, no gradients through the threshold) and the kernels'
     # mlx.core, whose default device decides each Metal kernel's plain path (the kernels counted below).
     # 16: the tests' 5-token step runs the halves compiled, their 20-token chunk plain; Inkling 2's verify rows are
-    # capped by it (test_mtp_windows_hold_omlxs_longest_verify_window).
+    # capped by it (test_mtp_reads_a_verify_window_of_any_length_omlx_runs).
     (INK + "model.py", "\n_COMPILED_MAX_TOKENS = 16\n"), (INK + "model.py", "compiled = length <= _COMPILED_MAX_TOKENS"),
     (INK + "model.py", "    _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS\n"),
     (INK + "kernels.py", "\nimport mlx.core as mx\n"),
@@ -361,25 +405,9 @@ INK_READ = [
     (INK + "model.py", "        return mx.gather_qmm(\n"),
     ("omlx/patches/m5_gather_qmm.py", "    if _nax_host is None:\n"), ("omlx/patches/m5_gather_qmm.py", "    return _nax_host\n"),
     ("omlx/patches/m5_gather_qmm.py", "    mx.gather_qmm = _gather_qmm_rerouted\n"),
-] if INKLING else []
-INK_083 = [
-    (INK + "model.py", "    _omlx_drafter_single_row = True"),                           # window_starts: one row
-    # The MoE's input: x, called as the block (the router hook), the rule's logits from x in float32.
-    (INK + "model.py", "        flat = x.reshape(-1, shape[-1])\n        inds, w = self.route(flat)\n"),
-    (INK + "model.py", "logits = _row_matmul(x.astype(mx.float32), self.router_weight.T)"),
-    (INK + "model.py", "m = self.mlp(_norm(self.mlp_norm, y).astype(h.dtype))"),
-    # The loop differentiable runs, as the model's.
-    (INK + "model.py", "visits = [None] * self.num_visits if cache is None else self.visit_caches(cache)"),
-    (INK + "model.py", "        blocks: list = []\n        prelude = bank = tau = None\n"),
-    (INK + "model.py", "for visit, ((idx, loop_pass), c) in enumerate(zip(self._schedule, visits)):"),
-    (INK + "model.py", "            if idx == self._core_start and prelude is None:\n                prelude = (h, list(blocks))\n"
-                       "            elif idx == self._core_start:\n"),
-    (INK + "model.py", "\nfrom . import kernels\n"),
-] if INKLING and not INK084 else []
-INK_084 = [
     # The second half calls _post_attn, then the MoE's unreduced on its input and the router's float32 copy (the fused
     # mix and norm's, else None: route casts x), as _eager_while_recording hands the router hook; the plain mix is
-    # mlp_input's call on the sum's unit-RMS, as it hands _Reads. (The call itself: INK_084_ONLY, INK_085.)
+    # mlp_input's call on the sum's unit-RMS, as it hands _Reads.
     (INK + "model.py", "        return residual, x, x32, s2\n"),
     (INK + "model.py", "            x, x32 = _part(fused[0], 0), _part(fused[1], 0)\n"),
     (INK + "model.py", "                x, x32 = _norm(self.mlp_norm, y).astype(h.dtype), None\n"),
@@ -412,21 +440,12 @@ INK_084 = [
     (INK + "kernels.py", "    out = nax_attention.nax_banded_sink_attention(\n"),
     (INK + "fused.py", "    return (\n        mx.default_device() == mx.gpu\n        and q.shape[0] == 1\n"),
     (INK + "expert_mma.py", "        dtype != mx.float16\n        or mx.default_device() != mx.gpu\n"),
-] if INK084 else []
-INK_084_ONLY = [
-    # MTP verify on several rows: rows that accept different counts are realigned, each row's offset lowered (the
-    # deferred realignment pinned above), so window_starts places each row's window.
-    (INK + "model.py", "            elif any(extra):\n                kv.prepare(right_padding=extra)\n                kv.finalize()\n"),
-    (INK + "model.py", "        residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)\n"
-                       "        z, zw = self.mlp.unreduced(x, x32)\n"),
-    (INK + "kernels.py", "        mx.default_device() != mx.gpu\n        or threads > 1024\n"),
-    (INK + "verify_experts.py", '    if mx.default_device() != mx.gpu or proj.mode != "nvfp4":\n        return False\n'),
-] if INK084 and not INK085 else []
-INK_085 = [
     # Verify rows that accept different counts are trimmed in place, each row's offset lowered: window_starts as above.
     (INK + "model.py", "            elif any(extra):\n                _trim_kv_rows(kv, extra)\n"),
-    (INK + "model.py", "    kv.offset = kv.offset - mx.array(extra, dtype=kv.offset.dtype)\n"),
-    # _post_attn's call as in 0.8.4; the experts' outputs may stay in expert order past unreduced (``rows``), put back in
+    *([(INK + "model.py", "    deferred.trim_rows(kv, extra)\n"),
+       ("omlx/patches/qwen35_deferred_realign.py", "    cache.offset = cache.offset - mx.array(counts, dtype=cache.offset.dtype)\n"),
+       ] if V089 else [(INK + "model.py", "    kv.offset = kv.offset - mx.array(extra, dtype=kv.offset.dtype)\n")]),
+    # The experts' outputs may stay in expert order past unreduced (``rows``), put back in
     # token order by _post_mlp when its fused conv does not run (a fit: that kernel is behind a device check).
     (INK + "model.py", "        residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)\n"
                        "        z, zw, rows = self.mlp.unreduced(x, x32, sorted_rows=True)\n"),
@@ -440,8 +459,143 @@ INK_085 = [
     (INK + "model.py", '        return (\n            mx.default_device() == mx.gpu\n            and self.mode == "nvfp4"\n'),
     (INK + "model.py", "\nfrom ...custom_kernels.quant_matmul import fast as quant_fast\n"),
     (INK + "model.py", "            return quant_fast.nvfp4_gather_qmm_rhs("),
-] if INK085 else []
-INK_READ += INK_083 + INK_084 + INK_084_ONLY + INK_085
+]
+
+
+# Mistral 5 Nano (adapters/mistral_large5.py; ML5: its model code):
+# the layer hooked (its streams, a tuple out), the router's _route (its return recorded), the verify block swapped for
+# the layer's plain call while routing is recorded, the attention hooked with its qkv_proj (the queries), the head read
+# reused.
+ML5 = "omlx/patches/mistral_large5/"
+ML5_CALLED = [
+    (ML5 + "language.py", "MistralLarge5DecoderLayer", "__call__", False, ["self", "streams", "mask", "cache"],
+     ["shared_topk_idx", "gdn_sink"]),                                                     # hooked
+    (ML5 + "language.py", "MistralLarge5DecoderLayer", "_verify_gdp", False, ["self", "streams", "cache", "sink"], []),
+    (ML5 + "language.py", "MistralLarge5DecoderLayer", "_forward", False,
+     ["self", "streams", "mask", "cache", "shared_topk_idx", "gdn_sink"], []),             # the verify call, plain
+    (ML5 + "language.py", "LanguageModel", "_project_logits", False, ["self", "h"], []),   # the lens's head
+    (ML5 + "moe.py", "WideResidualReadout", "__init__", False, ["self", "num_residuals"], []),  # the lens's norm
+    (ML5 + "moe.py", "WideResidualReadout", "read_normed", False, ["self", "streams", "norm"], []),
+    (ML5 + "moe.py", "MistralLatentMoE", "_route", False, ["self", "router_input"], []),   # recorded as returned
+    (ML5 + "sparse_mqa.py", "MistralSparseMQAAttention", "__call__", False, ["self", "x", "mask", "cache"],
+     ["shared_topk_idx"]),                                                                  # hooked
+]
+ML5_READ = [
+    # The trunk: layers, its streams' count, the readout and norm the head reads; a layer's input streams first, its
+    # output (streams, selection); the first layer's input the embeddings broadcast to every stream (the write's base).
+    (ML5 + "language.py", "class MistralLarge5Model(nn.Module)"),
+    (ML5 + "language.py", "self.num_residual_streams = config.num_residual_streams"),
+    (ML5 + "language.py", "self.wide_residual_readout = WideResidualReadout(config.num_residual_streams)"),
+    (ML5 + "language.py", "        return self.wide_residual_readout.read_normed(streams, self.norm)\n"),
+    (ML5 + "language.py", "            streams, shared_topk = layer(\n                streams,\n"),
+    (ML5 + "language.py", "        return streams, next_topk\n"),
+    (ML5 + "language.py", "        streams = mx.broadcast_to(\n            mx.expand_dims(h, axis=-2),\n"),
+    (ML5 + "model.py", "self.language_model = LanguageModel(config.text_config)"),
+    # A layer's two writes (kept: the product of their retentions) and its parts.
+    (ML5 + "language.py", "self.is_linear_attention = spec.is_linear_attention"),
+    (ML5 + "language.py", "        self.attention_wide_residual = WideResidualConnection(\n"),
+    (ML5 + "language.py", "        self.ffn_wide_residual: WideResidualConnection | None = None\n"),
+    (ML5 + "language.py", "        streams = self.attention_wide_residual.write(streams, mixer_out)\n"),
+    (ML5 + "language.py", "            streams = self.ffn_wide_residual.write(streams, ffn_out)\n"),
+    (ML5 + "moe.py", "        self.max_forget = float(max_forget)\n"),
+    (ML5 + "moe.py", "            streams, update, self.write_logit, self.retention_logit, self.max_forget\n"),
+    (ML5 + "kernels.py", "        retention = 1.0 - max_forget * mx.sigmoid(-retention_logit.astype(mx.float32))\n"),
+    (ML5 + "kernels.py", "            streams.astype(mx.float32) * retention[None, None, :, None]\n"),
+    # The head read's mix (head_read: this path's arithmetic) and the norm after it; the head in float32.
+    (ML5 + "kernels.py", "        factors = mx.sigmoid(read_logit.astype(mx.float32)).astype(streams.dtype)\n"
+                         "        mix = mx.sum(\n"
+                         "            streams.astype(mx.float32) * factors.astype(mx.float32)[None, None, :, None],\n"
+                         "            axis=-2,\n        ).astype(streams.dtype)\n"
+                         "        return mx.fast.rms_norm(mix, weight, eps)\n"),
+    (ML5 + "moe.py", "        return wide_read_rms_norm(streams, self.read_logit, norm.weight, norm.eps)\n"),
+    # The served head read: its Metal kernel (the one-pass one at width 3072) rounds the factors and the mix to the
+    # streams' dtype as that path does, the mix summed in float32 (in its own order: float noise, not a different read).
+    (ML5 + "kernels.py", "    use_1pass = hidden <= 4096\n"),
+    (ML5 + "kernels.py", '_WIDE_READ_RMS_1PASS_SOURCE = """\n'
+                         "    // Single-pass register-cached wide read + RMSNorm for D <= 4096 (<=16 elems/thread).\n"),
+    (ML5 + "kernels.py", "    float factors[8];\n    for (uint s = 0; s < S; ++s) {\n"
+                         "        float rl = read_logit[s];\n"
+                         "        factors[s] = float(T_IO(1.0f / (1.0f + exp(-rl))));\n    }\n\n"
+                         "    const uint base = row * S * D;\n    float m_buf[16];\n"),
+    (ML5 + "kernels.py", "            mix = fma(factors[s], float(streams[base + s * D + col]), mix);\n        }\n"
+                         "        float m_cast = float(T_IO(mix));\n        m_buf[k] = m_cast;\n"),
+    (ML5 + "language.py", "        if self.unemb_logits_in_fp32:\n            h = h.astype(mx.float32)\n"),
+    # The router: its own picks returned, the MoE's mix of them; the rule's names (routing.py's nemochonk).
+    (ML5 + "moe.py", "        inds, weights = self._route(shortcut_input)\n"),
+    (ML5 + "moe.py", "        return inds, weights\n"),
+    (ML5 + "moe.py", "self.top_k = config.num_experts_per_tok"), (ML5 + "moe.py", "self.num_experts = config.n_routed_experts"),
+    (ML5 + "moe.py", "self.shared_experts = ClampedReLU2FeedForward("),
+    (ML5 + "language.py", "                self.mlp = MistralLatentMoE(\n"),
+    # The verify block: which forwards run compiled (their rows have no routing: the adapter's docstring); the plain call
+    # on its first use (what _verify_call runs on every use while routing is recorded), the cache advanced by it; the
+    # scheduling hint left out.
+    (ML5 + "language.py", "            and streams.shape[0] * streams.shape[1] <= 16\n"
+                          "            and (gdn_sink is not None or streams.shape[1] == 1)\n" if V089 else
+                          "            and streams.shape[0] == 1\n            and 2 <= streams.shape[1] <= 4\n"),
+    (ML5 + "language.py", "            output = self._verify_gdp(streams, cache, gdn_sink)\n"),
+    (ML5 + "language.py", "            y, _ = self._forward(streams, None, cache, None, sink)\n"),
+    (ML5 + "language.py", "        if armed and self.layer_idx == 8:\n            mx.async_eval(y)\n        return y\n"),
+    # The attention: queries as qkv_proj's first q_size (no RoPE), keys from the cache (a CacheList's first beside the
+    # indexer's), every key read where there is no selection, the selection's causal positions where there is one.
+    (ML5 + "sparse_mqa.py", "self.q_size = self.num_heads * self.head_dim"), (ML5 + "sparse_mqa.py", "self.scale = self.head_dim**-0.5"),
+    (ML5 + "sparse_mqa.py", "        qkv = self.qkv_proj(x)\n        queries, keys, values = mx.split(\n"
+                            "            qkv, [self.q_size, self.q_size + self.k_size], axis=-1\n        )\n"
+                            "        queries = queries.reshape(batch, q_len, self.num_heads, self.head_dim).transpose(\n"),
+    (ML5 + "sparse_mqa.py", "kv_cache = cache[0] if (cache is not None and self.indexer is not None) else cache"),
+    (ML5 + "sparse_mqa.py", "            keys, values = kv_cache.update_and_fetch(keys, values)\n"),
+    (ML5 + "sparse_mqa.py", "        topk_idx = shared_topk_idx\n        if self.indexer is not None:\n"),
+    (ML5 + "sparse_mqa.py", "        valid = topk_idx <= q_pos\n"),
+    (ML5 + "sparse_mqa.py", "        return self.o_proj(output), topk_idx\n"),
+    # MTP: mtp_decode's flag.
+    (ML5 + "language.py", "        self._omlx_mtp_decode_enabled = active\n"),
+]
+
+# Muse Glimmer (adapters/muse_glimmer.py), mlx-vlm's model as oMLX vendors it (MG): the attention
+# module hooked (its cache keyword), the language module's attention function (0.8.9: _attention_sdpa, every layer's
+# call, full and window; 0.8.7: scaled_dot_product_attention) wrapped while attention is
+# recorded (every attention call, oMLX's quantized prefill mirror included, hands it the queries and keys), the head's
+# scale and soft-cap repeated by the lens, the window layers' RotatingKVCache whose write index places each slot's
+# position (mlx-vlm's, and mlx-lm's for a restored cache: oMLX's PrefillReadyRotatingKVCache).
+MG = "omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/"
+MG_SDPA = "_attention_sdpa" if V089 else "scaled_dot_product_attention"
+MG_CALLED = [
+    *([(MG + "language.py", None, "_attention_sdpa", False, ["queries", "keys", "values"], ["cache", "scale", "mask"])]
+      if V089 else []),
+    (MG + "language.py", "Attention", "__call__", False, ["self", "x", "mask", "cache"], []),          # hooked
+    (MG + "language.py", "DecoderLayer", "__call__", False, ["self", "x", "mask", "cache"], []),       # generic's
+]
+_RING_WRITE = ("        if self._idx == self.max_size:\n            self._idx = self.keep\n\n        # Assign\n"
+               "        self.keys[..., self._idx : self._idx + S, :] = keys\n")
+MG_READ = [
+    (MG + "language.py", "from ..base import (\n    LanguageModelOutput,\n    create_attention_mask,\n"
+                         "    scaled_dot_product_attention,\n)\n"),
+    (MG + "language.py", f"        output = {MG_SDPA}(\n            queries,\n            keys,\n"
+                         "            values,\n            cache=cache,\n            scale=self.scale,\n"),
+    (MG + "language.py", "            keys, values = cache.update_and_fetch(keys, values)\n"),
+    (MG + "language.py", "        self.scale = self.head_dim**-0.5\n"),
+    (MG + "language.py", '        self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"\n'),
+    (MG + "language.py", "        self.sliding_window = args.sliding_window\n"),
+    (MG + "language.py", "                    hidden_states, sliding_cache, window_size=self.sliding_window\n" if V089 else
+                         "                window_size=self.sliding_window,\n"),
+    (MG + "language.py", "            mask = sliding_mask if layer.is_sliding else full_mask\n"),
+    (MG + "language.py", "        return self.norm(hidden_states)\n"),
+    (MG + "language.py", "        logits = self.lm_head(hidden_states) * self.output_multiplier\n"
+                         "        softcap = self.final_logit_softcapping\n"
+                         "        logits = mx.tanh(logits / softcap) * softcap\n"),
+    (MG + "language.py", "                RotatingKVCache(max_size=self.args.sliding_window)\n"),
+    ("omlx/patches/qwen35_q4_mlp.py", f"        output = muse_language.{MG_SDPA}(\n"),
+    (SITE + "mlx_vlm/models/cache.py", _RING_WRITE),
+    (SITE + "mlx_vlm/models/cache.py", "        self.offset += S\n        self._idx += S\n"),
+    (SITE + "mlx_vlm/models/cache.py", "        self._idx = self.keys.shape[2]\n        return self.keys, self.values\n"),
+    (SITE + "mlx_lm/models/cache.py", _RING_WRITE),
+    (SITE + "mlx_lm/models/cache.py", "        self.offset += S\n        self._idx += S\n"),
+    (SITE + "mlx_lm/models/cache.py", "        self._idx = self.keys.shape[2]\n        return self.keys, self.values\n"),
+    # oMLX's MTP verify writes a block of tokens into a ring in place only while it does not wrap: slots stay in order
+    ("omlx/patches/mlx_lm_mtp/cache_rollback.py", "            and self.offset + steps < self.max_size\n"
+                                                  "        ):\n            return write_block_in_place(self, keys, values)\n"),
+]
+CALLED_ALL = WRAPPED + CALLED + INK_CALLED + ML5_CALLED + MG_CALLED
+READ_ALL = READ + INK_READ + ML5_READ + MG_READ
 
 
 # Names a patch function takes from an oMLX module that defines them elsewhere.
@@ -450,8 +604,7 @@ IMPORTED = [("omlx/scheduler.py", "GenerationBatch"), ("omlx/engine_pool.py", "M
 # Whose attributes each ``_apply`` in PATCHES assigns, a class a group (None: the module's own functions).
 OWNERS = {"patch_engine_core": ["EngineCore"], "patch_scheduler": ["Scheduler", "GenerationBatch"],
           "patch_mtp_next": ["GenerationBatch"], "patch_mtp_verify": ["Qwen3_5BatchInvariantForward"],
-          "patch_prefix_cache": ["BlockAwarePrefixCache"],
-          "patch_mtp_priming": [None], "patch_mtp_reconcile": [None], "patch_engine_pool": ["EnginePool"],
+          "patch_mtp_rows": [None], "patch_mtp_reconcile": [None], "patch_engine_pool": ["EnginePool"],
           "patch_mtp_readout": ["CaptureSession"], "patch_mtp_tax": [None],
           "patch_server": [None], "name": ["VLMBatchedEngine", "BatchedEngine"]}     # name: _patch_engine, both engines
 
@@ -464,8 +617,8 @@ def source(rel: str) -> str:
     return found[0].read_text()
 
 
-@pytest.mark.parametrize("rel,cls,fn,is_async,lead,by_keyword", WRAPPED + CALLED + INK_CALLED,
-                         ids=[f"{c + '.' if c else ''}{f}" for _, c, f, *_ in WRAPPED + CALLED + INK_CALLED])
+@pytest.mark.parametrize("rel,cls,fn,is_async,lead,by_keyword", CALLED_ALL,
+                         ids=[f"{c + '.' if c else ''}{f}" for _, c, f, *_ in CALLED_ALL])
 def test_omlx_has_the_callable_as_wrapped(rel, cls, fn, is_async, lead, by_keyword):
     scope = ast.parse(source(rel)).body
     if cls:
@@ -479,35 +632,29 @@ def test_omlx_has_the_callable_as_wrapped(rel, cls, fn, is_async, lead, by_keywo
     assert set(by_keyword) <= {a.arg for a in d.args.args + d.args.kwonlyargs}
 
 
-@pytest.mark.parametrize("rel,text", READ + INK_READ, ids=[f"{Path(r).name}:{t}" for r, t in READ + INK_READ])
+@pytest.mark.parametrize("rel,text", READ_ALL, ids=[f"{Path(r).name}:{t}" for r, t in READ_ALL])
 def test_omlx_has_what_the_wrappers_read(rel, text):
     assert text in source(rel)
 
 
-def test_an_omlx_from_0_8_3_has_the_inkling_2_its_pins_are_checked_on():
-    """INK_CALLED and INK_READ are empty without 0.8.3's cache.py, and hold 0.8.3's layout pins without 0.8.4's
-    fused.py: from those versions on that would be pins dropped unseen."""
-    version = RES / "omlx/_version.py"
-    if not version.is_file():
-        pytest.skip("no omlx/_version.py in this source")
-    v = tuple(int(n) for n in version.read_text().split('"')[1].split(".")[:3])
-    assert (INKLING or v < (0, 8, 3)) and (INK084 or v < (0, 8, 4))
+def test_omlx_has_no_sitecustomize_before_ours():
+    """The hook is hook_dir()'s sitecustomize.py, last on the app's PYTHONPATH (install.hook_env): one in the bundle's own
+    entries would be imported instead of it, and oMLX would run untraced."""
+    assert not [*RES.glob("sitecustomize.py"), *RES.glob("Python/*/lib/python*/site-packages/sitecustomize.py"),
+                *RES.glob("Python/cpython-*/lib/python*/sitecustomize.py")]
 
 
-@pytest.mark.skipif(not INKLING, reason="no Inkling 2 of 0.8.3's layout in this oMLX")
 def test_inklings_metal_kernels_each_have_a_plain_path():
-    """A J-lens fit needs gradients, which no Metal kernel has: each of kernels.py's five (the attention-residual mix,
-    the flash prefill, the router, the short and the dynamic conv) is behind a default-device check (pinned in
-    INK_READ) that inkling2._fit_paths turns to the plain path. 0.8.4's eleven add the fused mix and norm, the loop
-    messages', two of flash decode, q/k/v's clips and the MoE sum's conv; fused.py's long attention and the experts'
-    kernels (verify_experts.py, expert_mma.py) are switched the same way, and its NAX banded attention (one call)
-    by a stand-in. 0.8.5's thirteen add the attention's output gate and the MoE sum's conv on expert-order rows (flash
-    decode is still two), and model.py's own NVFP4 expert kernel (INK_085). verify_attention.py's and
-    row_exact_gemv.py's run only on row-exact verify rows, never in a fit. A new one would need its own."""
-    want = {"kernels.py": 13 if INK085 else 11, "fused.py": 1, "verify_experts.py": 1, "expert_mma.py": 1} if INK084 \
-        else {"kernels.py": 5}
+    """A J-lens fit needs gradients, which no Metal kernel has: each of kernels.py's thirteen (the attention-residual mix,
+    the fused mix and norm, the loop messages', the flash prefill and decode, the router, q/k/v's clips, the output gate,
+    the short and the dynamic conv, the MoE sum's two) is behind a default-device check (pinned in INK_READ) that
+    inkling2._fit_paths turns to the plain path; fused.py's long attention and the experts' kernels (verify_experts.py,
+    expert_mma.py, model.py's own NVFP4 one) are switched the same way, and its NAX banded attention (one call) by a
+    stand-in. verify_attention.py's and row_exact_gemv.py's run only on row-exact verify rows, never in a fit. A new one
+    would need its own."""
+    want = {"kernels.py": 13, "fused.py": 1, "verify_experts.py": 1, "expert_mma.py": 1}
     assert {f: source(INK + f).count("mx.fast.metal_kernel(") for f in want} == want
-    assert source(INK + "kernels.py").count("nax_attention.") == INK084
+    assert source(INK + "kernels.py").count("nax_attention.") == 1
 
 
 def _constant(rel: str, name: str):
@@ -515,19 +662,22 @@ def _constant(rel: str, name: str):
                 if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == name for t in n.targets))
 
 
-def test_mtp_windows_hold_omlxs_longest_verify_window():
-    """mtp.MAX_WINDOW: a forward of at most that many tokens with logits is a verify window (MtpLive.step), a longer
-    one a prefill chunk. oMLX's longest: a context copy's MAX_COPY drafts + 1, Inkling 2's verify rows (capped by its
-    _COMPILED_MAX_TOKENS). capture.BATCH_MAX_TOKENS is the same 16 for speed only: a longer window would be recorded a
-    layer at a time instead of stacked."""
-    from metalscope.mtp import MAX_WINDOW
-    longest = [_constant("omlx/patches/mlx_lm_mtp/context_copy.py", "MAX_COPY") + 1]
-    if INKLING:
-        longest.append(_constant(INK + "model.py", "_COMPILED_MAX_TOKENS"))
-    assert max(longest) <= MAX_WINDOW
+def test_mtp_reads_a_verify_window_of_any_length_omlx_runs():
+    """A verify window's rows are told by where they lie (MtpLive.step), a long one's by what the forward asks for too
+    (tracer): no reading needs a bound on its length. What bounds the work a window's records cost is oMLX's own: a
+    context copy's drafts + 1, 16 rows on 0.8.7, a model's _omlx_mtp_wide_copy_rows on 0.8.9 (Qwen4 512, Muse Glimmer 32).
+    tests/test_live.py reads windows to 512. Up to capture.BATCH_MAX_TOKENS a window is stacked across layers, a longer one
+    evaluated a layer at a time; Inkling 2's stay under it."""
+    from metalscope.capture import BATCH_MAX_TOKENS
+    longest = _constant("omlx/patches/mlx_lm_mtp/context_copy.py", "MAX_COPY") + 1
+    assert max(longest, _constant(INK + "model.py", "_COMPILED_MAX_TOKENS")) == BATCH_MAX_TOKENS
+    wide = {Q4 + "language.py", MG + "language.py"} if V089 else set()
+    assert not V089 or _constant(MG + "language.py", "_MAX_VERIFY_ROWS") == 32      # Qwen4's 512: pinned in READ
+    declared = {str(p.relative_to(RES)) for p in sorted((RES / "omlx").rglob("*.py"))
+                if re.search(r"^\s+_omlx_mtp_wide_copy_rows = ", p.read_text(errors="replace"), re.M)}
+    assert declared == wide
 
 
-@pytest.mark.skipif(not INKLING, reason="no Inkling 2 of 0.8.3's layout in this oMLX")
 def test_inklings_sliding_state_keeps_mlx_lms_state():
     """jlens.fit's restore sets a sliding visit's ``state`` (mlx-lm's ArraysCache's, pinned in READ); its window size
     is the instance's own and stays: oMLX's ArraysCache does not redefine ``state``."""
@@ -560,7 +710,7 @@ def test_the_list_above_is_what_patches_wraps():
                 groups = groups * len(owners)
             assert len(groups) == len(owners)
             assigned |= {(owner, kw.arg) for owner, group in zip(owners, groups) for kw in group.elts[1].keywords}
-    assert assigned - {("CaptureSession", "_lens_reads")} | {("Server", "handle_exit")} == \
+    assert assigned - {("CaptureSession", "_lens_reads"), ("CaptureSession", "_stream_reductions")} | {("Server", "handle_exit")} == \
         {(cls, fn) for _, cls, fn, *_ in WRAPPED}
 
 

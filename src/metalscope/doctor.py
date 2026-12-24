@@ -1,5 +1,5 @@
-"""``metalscope doctor``: is every piece wired up (oMLX's hook and key, each server, the ds4 and llama.cpp builds, Pi,
-traces);
+"""``metalscope doctor``: is every piece wired up (oMLX's hook and key, each server, the ds4 and llama.cpp builds, the
+models, traces; a Pi extension an earlier metalscope installed);
 ``--live`` adds livecheck.py's end-to-end run on each backend serving a model."""
 
 from __future__ import annotations
@@ -22,12 +22,19 @@ def tilde(text: str) -> str:
     return text.replace(str(Path.home()) + "/", "~/")
 
 
-def pi_listed() -> bool | None:
-    """Whether `pi list` lists metalscope's Pi package; None when pi is not on PATH."""
+PI_LEFTOVER = "/metalscope/frontends/pi"   # the Pi extension an earlier metalscope installed (`metalscope pi install`)
+PI_FILES = ("cli.json", "pi.json")          # what it kept in the data home
+
+
+def pi_leftovers() -> list[str]:
+    """The Pi packages `pi list` lists that are that extension (its source a metalscope/frontends/pi folder, gone or
+    not); none when pi is not on PATH. `pi list` prints each source two spaces in, its installed path four."""
     try:
-        return str(config.PI_PACKAGE) in subprocess.run(["pi", "list"], capture_output=True, text=True).stdout
+        out = subprocess.run(["pi", "list"], capture_output=True, text=True).stdout
     except OSError:
-        return None
+        return []
+    sources = (line[2:].removesuffix(" (filtered)") for line in out.splitlines() if line[:2] == "  " and line[2:3] != " ")
+    return [s for s in sources if s.rstrip("/").endswith(PI_LEFTOVER)]
 
 
 def _build(engine: str, B, add) -> None:
@@ -58,7 +65,7 @@ def cmd_doctor(args) -> None:
     app = Path(args.app)
     version = omlx_install.omlx_version(app)
     hooked = False              # oMLX runs this metalscope's current hook
-    builds = {e: host(e).build() for e in backends.hosted()}
+    builds = {e: host(e).build for e in backends.hosted()}
     alone = [e for e, B in builds.items() if B.exe(B.build_dir()).exists()]
     if version is None and alone:
         add("oMLX", "info", "app", f"none at {app}: fine with {' or '.join(alone)} alone (metalscope omlx install, once "
@@ -68,11 +75,14 @@ def cmd_doctor(args) -> None:
             f"{app} · {version or 'not found'} (tested on {', '.join(sorted(omlx_install.TESTED_OMLX))})")
         for i, line in enumerate(omlx_install.untested(version)):
             add("oMLX", "warn", "" if i else "version", line)
+        drift = omlx_install.qsa_nax_drift(app) if version else None
+        if drift:
+            add("oMLX", "warn", "kernel", drift)
         try:
-            hook = omlx_install.hook_state(app)
+            hook = omlx_install.hook_state()
             hooked = hook["exists"] and hook["current"]
-            add("oMLX", ok(hooked), "hook", f"{hook['pth']}" + ("" if hooked else " · missing: metalscope omlx install"
-                if not hook["exists"] else f" · does not run `{omlx_install.PTH_IMPORT}`: oMLX starts without "
+            add("oMLX", ok(hooked), "hook", f"{hook['path']}" + ("" if hooked else " · missing: metalscope omlx install"
+                if not hook["exists"] else f" · does not run `{omlx_install.BOOT_IMPORT}`: oMLX starts without "
                 "metalscope until metalscope omlx install rewrites it"))
             if hooked:
                 add("oMLX", "info", "imports", str(hook["loads"] or "nothing: the link is missing"))
@@ -83,8 +93,8 @@ def cmd_doctor(args) -> None:
                 has_key = bool((omlx_admin.read_settings().get("auth") or {}).get("api_key"))
                 add("oMLX", ok(has_key), "API key", "set" if has_key else f"not set: open {omlx_admin.server_url()}"
                     "/admin and set one (metalscope loads and unloads models with it)")
-        except (OSError, subprocess.CalledProcessError):
-            add("oMLX", "fail", "hook", "could not run oMLX's bundled Python")
+        except (OSError, ValueError) as exc:
+            add("oMLX", "fail", "hook", f"could not read {omlx_install.hook_dir() / omlx_install.SITE_NAME}: {exc}")
     for e, B in builds.items():
         _build(e, B, add)
     for url in client.candidates():
@@ -107,12 +117,8 @@ def cmd_doctor(args) -> None:
             add(sec, "fail", "", f"patches not applied: {', '.join(s['patches']['missing'])} (its log says why)")
         if s and s.get("stale"):
             add(sec, "warn", "", f"runs older metalscope code than is installed: {s['stale']}")
-    on = pi_listed()
-    if on is None:
-        add("Pi", "info", "app", "not installed")
-    else:               # Pi is optional: a missing package is a warning, not a failure.
-        add("Pi", "ok" if on else "warn", "package", str(config.PI_PACKAGE) if on else
-            "not installed in Pi: metalscope pi install")
+    for source in pi_leftovers():    # its section shows only then
+        add("Pi", "warn", "leftover", f"metalscope's old extension, {source}: pi remove {source}")
     table = backends.model_lines()
     for i, line in enumerate(table):
         add("Models", None, None, config.paint(line, "2") if i == 0 and len(table) > 1 else line)
@@ -127,7 +133,7 @@ def cmd_doctor(args) -> None:
             "metalscope traces prune frees it")
     add("Traces", "info", None, "free space: metalscope traces prune --older-than 7d, or --all (--dry-run first)")
 
-    for n, section in enumerate(SECTIONS):
+    for n, section in enumerate(s for s in SECTIONS if s != "Pi" or any(r[0] == s for r in rows)):
         print(("\n" if n else "") + config.paint(section, "1"))
         for _, kind, label, text in (r for r in rows if r[0] == section):
             text = tilde(text if label is None else f"{label:<{LABEL}}{text}")

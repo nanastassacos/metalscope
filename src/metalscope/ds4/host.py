@@ -1,5 +1,5 @@
-"""ds4 as a host of metalscope's shared proxy, capture reader and engine (hosted/): its families, its routes and its
-server's answers."""
+"""ds4 as a host of metalscope's shared proxy, capture reader and engine (hosted/): its families, its routes, how its
+server is started (`ds4 serve`: ds4-server on a private port, the proxy on the public one) and its server's answers."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Optional
 from .. import lookup
 from ..hosted import TOKENIZE, Host
 from ..hosted.vocab import read_gguf_meta
+from .build import BUILD
 
 # The routing rule each ds4 family's router follows (routing.py names), for the trace's meta.routing: what
 # router_ids / router_probs mean.
@@ -42,7 +43,7 @@ def model_shape(path: Path) -> dict:
         return dict(family=FAMILIES[arch], n_layer=int(m["deepseek41.num_hidden_layers"]), n_hc=int(m["deepseek41.hc_mult"]),
                     n_embd=int(m["deepseek41.hidden_size"]), k=int(m["deepseek41.num_experts_per_tok"]),
                     n_expert=int(m["deepseek41.n_routed_experts"]))
-    raise ValueError(f"{Path(path).name}: architecture {arch!r}; metalscope's ds4 capture covers Qwen3.8 "
+    raise ValueError(f"{Path(path).name}: architecture {arch!r}; metalscope's ds4 tracing covers Qwen3.8 "
                      f"(qwen4exp) and DeepSeek V4.1 (deepseek41)")
 
 
@@ -73,7 +74,11 @@ class Ds4Host(Host):
     max_lens = MAX_LENS
     max_ids = MAX_IDS
     max_attn = MAX_ATTN
-    short_sums = "(a V4.1 prompt of 8192 tokens or more runs its deep layers on a suffix)"
+    heads = True                          # on the rows with attention (from the prompt's last): "prompt" adds none
+    short_sums = "(V4.1 runs layers 20-39 on a prompt's last rows only from 512 tokens, 2,541 with SSD streaming)"
+    build = BUILD
+    serve_example = "-- --ctx 32768 --ssd-streaming"
+    port = 8009
     server_port = 8010
     families = FAMILIES
     covers = "Qwen3.8 Flash Next, DeepSeek V4.1"
@@ -82,9 +87,15 @@ class Ds4Host(Host):
     # ds4-server's own messages, after its log's timestamp: "1120 03:14:15 ds4-server: unknown option: --x".
     said = re.compile(r"^(?:\d{4} \d\d:\d\d:\d\d )?ds4-server: ")
 
-    def url(self) -> str:
-        from .. import client
-        return client.DS4_URL
+    def command(self, d: Path, gguf: Path, port: int, extra: list[str]) -> tuple[list[str], Optional[dict]]:
+        """ds4-server (started in its checkout: it reads metal/*.metal relative to the working directory), serving the
+        model the proxy names, listening on this machine only, where the proxy looks for it, and opening a request's
+        scope files only in metalscope's scope directory."""
+        # Metalscope's last: ds4-server keeps an option's last value, and has no key, so a --host among the options
+        # passed on would open it to other machines, a --port would leave the proxy waiting at ``port`` and a -m would
+        # load another model than the one the proxy answers for.
+        return [str(self.build.exe(d)), *extra, "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port),
+                "--scope-dir", str(self.scope_dir().resolve())], None
 
     def shape(self, gguf: Path) -> dict:
         return model_shape(gguf)

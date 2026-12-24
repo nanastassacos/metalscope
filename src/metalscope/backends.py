@@ -8,7 +8,7 @@ options, written by `<engine> serve`) and the servable ones in its GGUF folders 
 build's `gguf/`). A model runs at its own maximum context unless told otherwise (`--ctx`): what the GGUF says (Qwen3.8
 Flash Next 262,144, DeepSeek V4.1 1,048,576; ds4 plans 89.3 and 93.9 GiB for them). oMLX's models are what its
 /v1/models lists, kept (`omlx/models.json`) for when oMLX is not running. `status()` is every backend, for
-`metalscope status` and Pi's /model."""
+`metalscope status`."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
@@ -31,7 +30,7 @@ from .models import tested
 from .omlx import admin as omlx_admin
 
 Log = Callable[[str], None]
-CHAT_MODEL_SKIP = ("markitdown", "embed", "rerank", "whisper", "tts")   # oMLX entries that are not chat models (as Pi's)
+CHAT_MODEL_SKIP = ("markitdown", "embed", "rerank", "whisper", "tts")   # oMLX entries that are not chat models
 DEFAULT_CTX = 32768                                                   # a server's context when a GGUF names none
 SERVE_EXTRA = ("fastapi", "uvicorn", "httpx", "tokenizers")           # what `<engine> serve` imports (its extra)
 LOADING = "loading"                                                   # the GPU lock's holder while one loads: "ds4 loading NAME"
@@ -90,19 +89,24 @@ def _is_server(engine: str, pid) -> bool:
     return bool(words) and Path(words[0]).name == _host(engine).server
 
 
+def _serving_path(engine: str) -> Path:
+    """The record of what our serve of ``engine`` runs (record_serving)."""
+    return _host(engine).home() / "serving.json"
+
+
 def _servers(engine: str) -> list[int]:
     """metalscope's servers of ``engine``: the one our serve started (serving.json names it), while that pid still runs
     that server, and any run from metalscope's own build (serve starts it by that absolute path: one started by hand
     from it, or left running when serve was killed, has no pid recorded). Never another one on the machine (another
     build's)."""
-    pid = config.read_json(_host(engine).home() / "serving.json", {}).get("server")
+    pid = config.read_json(_serving_path(engine), {}).get("server")
     ours = [pid] if _alive(pid) and _is_server(engine, pid) else []
-    return ours + [p for p in servers_from(engine, _host(engine).build().build_dir()) if p not in ours]
+    return ours + [p for p in servers_from(engine, _host(engine).build.build_dir()) if p not in ours]
 
 
 def servers_from(engine: str, d: Path) -> list[int]:
     """The servers of ``engine`` running the build in ``d`` (started by its absolute path, as serve starts it)."""
-    exe = str(_host(engine).build().exe(d.expanduser().resolve()))
+    exe = str(_host(engine).build.exe(d.expanduser().resolve()))
     return [p for p in _pgrep("-x", _host(engine).server) if _command(p).split()[:1] == [exe]]
 
 
@@ -157,7 +161,7 @@ def require_free_ports(ports: dict) -> None:
 
 @contextlib.contextmanager
 def switching(log: Log = print, wait: bool = True):
-    """One backend switch at a time, across processes (two Pi sessions, a terminal): deciding what runs, stopping the
+    """One backend switch at a time, across processes (two terminals): deciding what runs, stopping the
     others, and starting the new one, so two models never load at once. A hosted engine's load is held by the GPU lock
     instead (`free_for`): its serve is in serving.json (and found by is_serve) from the moment it starts. Each step
     that stops or starts something checks `gpu_free` first. A job's start holds it too (``wait`` False: ValueError
@@ -278,8 +282,8 @@ def strip_ctx(args: list[str], engine: str) -> tuple[list[str], Optional[int]]:
 
 def register(engine: str, name: str, gguf: Path, args: list[str]) -> None:
     """Remember a model of ``engine``: its name, file and server options, and that it was served last (serve calls
-    this once its server answers, so options that fail to load are not kept, nor a model that never loaded; Pi lists
-    it from now on)."""
+    this once its server answers, so options that fail to load are not kept, nor a model that never loaded; `status`
+    lists it from now on)."""
     path = _host(engine).home() / "models.json"
     reg = config.read_json(path, {})
     entry = dict(gguf=str(Path(gguf).expanduser().resolve()), args=strip_ctx(args, engine)[0])
@@ -291,7 +295,7 @@ def register(engine: str, name: str, gguf: Path, args: list[str]) -> None:
 
 def gguf_dirs(engine: str) -> list[Path]:
     env = config.env(f"{engine.upper()}_GGUF") or ""
-    return [Path(p).expanduser() for p in env.split(os.pathsep) if p] + [_host(engine).build().build_dir() / "gguf"]
+    return [Path(p).expanduser() for p in env.split(os.pathsep) if p] + [_host(engine).build.build_dir() / "gguf"]
 
 
 def models(engine: str) -> list[dict]:
@@ -332,7 +336,7 @@ def model(engine: str, spec: str, name: Optional[str] = None) -> dict:
         info = gguf_info(path, engine)
         if not info:
             raise SystemExit(_host(engine).unservable(path) or
-                             f"{path.name}: not a model metalscope's {engine} capture covers ({_host(engine).covers})")
+                             f"{path.name}: not a model metalscope's {engine} tracing covers ({_host(engine).covers})")
         known = next((m for m in have if m["gguf"] == str(path) and (name is None or m["name"] == name)), None)
         return known or dict(name=name or f"{path.stem}-{engine}", gguf=str(path),
                              args=_host(engine).default_args(info["arch"], path), **info)
@@ -344,17 +348,17 @@ def model(engine: str, spec: str, name: Optional[str] = None) -> dict:
 
 def write_serving(engine: str, name: str, ctx: Optional[int], pid: Optional[int] = None,
                   server: Optional[int] = None) -> None:
-    """`<engine> serve` running: which process serves what (`stop`, `status` and Pi read it; gone when serve exits).
+    """`<engine> serve` running: which process serves what (`stop` and `status` read it; gone when serve exits).
     Written by `start` as it spawns serve (pid: serve's) and again by serve itself, then with the server it started
     (server: its pid, the one `stop` stops)."""
     rec = dict(pid=pid or os.getpid(), name=name, ctx=ctx)
     if server is not None:
         rec["server"] = server
-    _write_json(_host(engine).home() / "serving.json", rec)
+    _write_json(_serving_path(engine), rec)
 
 
 def clear_serving(engine: str) -> None:
-    path = _host(engine).home() / "serving.json"
+    path = _serving_path(engine)
     if config.read_json(path, {}).get("pid") == os.getpid():
         path.unlink(missing_ok=True)
 
@@ -362,7 +366,7 @@ def clear_serving(engine: str) -> None:
 def _serve_pids(engine: str) -> list[int]:
     """`<engine> serve` processes: the recorded one (while that pid still runs serve: a stale record's pid may be
     another process's by now), and any other running one (started by hand while another serve held the record)."""
-    st = config.read_json(_host(engine).home() / "serving.json", {})
+    st = config.read_json(_serving_path(engine), {})
     pids = [st["pid"]] if _alive(st.get("pid")) and is_serve(_command(st["pid"]), engine) else []
     return pids + [p for p in _pgrep("-f", f"{engine} serve") if p not in pids and is_serve(_command(p), engine)]
 
@@ -381,7 +385,7 @@ def serving(engine: str) -> Optional[dict]:
     pids = _serve_pids(engine)
     if not pids:
         return None
-    st = config.read_json(_host(engine).home() / "serving.json", {})
+    st = config.read_json(_serving_path(engine), {})
     st = st if st.get("pid") in pids else {}
     data = _proxy_models(_host(engine).url())
     if data:
@@ -410,7 +414,7 @@ def _stop(engine: str, log: Log = print, timeout: float = 90.0) -> bool:
     def running() -> list[int]:
         return [p for p in servers if _alive(p) and _is_server(engine, p)]
     if not pids and not servers:
-        (_host(engine).home() / "serving.json").unlink(missing_ok=True)      # a stale record
+        _serving_path(engine).unlink(missing_ok=True)      # a stale record
         return False
     gpu_free()
     _signal(pids, signal.SIGINT)
@@ -424,7 +428,7 @@ def _stop(engine: str, log: Log = print, timeout: float = 90.0) -> bool:
     end = time.monotonic() + 15                       # its memory is free once it has exited
     while left and running() and time.monotonic() < end:
         time.sleep(0.2)
-    (_host(engine).home() / "serving.json").unlink(missing_ok=True)
+    _serving_path(engine).unlink(missing_ok=True)
     log(f"{engine} stopped" + (f" ({_host(engine).server} killed)" if left else ""))
     return True
 
@@ -445,7 +449,7 @@ def _log_tail(engine: str, name: str, n: int = 6, said=None) -> str:
 
 def _why_stopped(engine: str, since: Optional[float] = None) -> str:
     """The server's last lines (a failed load; its own error first, ``_log_tail``) when it ran since ``since``, then
-    serve's own (a GGUF refused, oMLX not freed, a port taken): the reason last, as Pi keeps a switch's last lines."""
+    serve's own (a GGUF refused, oMLX not freed, a port taken): the reason last, where a caller keeps the last lines."""
     host = _host(engine)
     log_name = f"{host.server}.log"
     path = _host(engine).home() / log_name
@@ -465,7 +469,7 @@ def start(engine: str, spec: Optional[str] = None, name: Optional[str] = None, c
     its only one. Refused before anything is stopped or unloaded when the engine's extra is missing, an option is
     refused (Host.check_options) or the GGUF is not its checkpoint's shape (Host.check_shape), and before the other
     engines are stopped when the proxy's or the server's port is taken. Serving it already, the other hosted engines
-    are stopped all the same (a record left by one whose pid was reused is removed: Pi reads it)."""
+    are stopped all the same (a record left by one whose pid was reused is removed: `status` reads it)."""
     host = _host(engine)
     require_extra(engine)
     if spec is None:
@@ -500,11 +504,11 @@ def start(engine: str, spec: Optional[str] = None, name: Optional[str] = None, c
         if same:
             stop_others(engine, log)
         else:
-            host.build().refuse_stale()           # before anything is stopped: serve would only exit while loading
+            host.build.refuse_stale()             # before anything is stopped: serve would only exit while loading
             host.check_shape(Path(m["gguf"]), m["name"])
             gpu_free()
             _stop(engine, log)                    # its ports are ours until it has stopped (a killed serve's server too)
-            require_free_ports({urllib.parse.urlsplit(host.url()).port: f"metalscope's {engine} proxy",
+            require_free_ports({host.port: f"metalscope's {engine} proxy",
                                 host.server_port: host.server})
             stop_others(engine, log)
             cmd = [sys.executable, "-m", "metalscope.cli", engine, "serve", m["gguf"], "--name", m["name"],
@@ -539,7 +543,7 @@ def _wait(engine: str, name: str, proc: Optional[subprocess.Popen], log: Log, ti
     t0, since = time.monotonic(), (time.time() if proc is not None else None)
     said = t0
     while time.monotonic() - t0 < timeout:
-        if loading and config.read_json(_host(engine).home() / "serving.json", {}).get("server"):
+        if loading and config.read_json(_serving_path(engine), {}).get("server"):
             return
         data = _proxy_models(host.url())
         if data and data[0].get("id") == name:
@@ -567,14 +571,13 @@ def _omlx_cache() -> Path:
 
 def free_omlx(log: Log = print) -> None:
     """Unload oMLX's loaded models (above a gigabyte: a document converter can stay) so another server's model fits."""
-    from . import gpulock
     a = _admin()
     if not a.listening():
         return
     try:
         if any(m.get("is_loading") for m in a.admin_models()):     # oMLX refuses to unload a model mid-load
             log("waiting for oMLX's load to finish before unloading it")
-            if not gpulock.wait_no_loading(a, log=log):
+            if not omlx_admin.wait_no_loading(a, log=log):
                 raise SystemExit("oMLX is still loading a model; try again once it has loaded")
         loaded = [m["id"] for m in a.admin_models()
                   if (m.get("loaded") or m.get("is_loading")) and (m.get("estimated_size") or 0) > 1 << 30]
@@ -642,7 +645,7 @@ def omlx_stop(log: Log = print) -> bool:
             return False
         gpu_free("stop oMLX")
         subprocess.run([str(omlx_admin.OMLX_CLI), "stop", "--timeout", "60"], capture_output=True, timeout=90)
-        pid = None if a.wait(up=False, timeout=OMLX_STOP_GRACE) else omlx_admin._pid(a.base_url)
+        pid = None if a.wait(up=False, timeout=OMLX_STOP_GRACE) else omlx_admin.server_pid(a.base_url)
         if pid and "omlx" in Path(_command(pid).split(" ")[0]).name.lower():   # never another server on the port
             log(f"`omlx stop` left it running; sending SIGTERM to pid {pid}")
             _signal([int(pid)], signal.SIGTERM)
@@ -655,13 +658,14 @@ def omlx_stop(log: Log = print) -> bool:
 def omlx_models() -> dict:
     """oMLX's chat models (name, ctx, loaded, thinking controls; tested: metalscope was run on its family, as
     metalscope's status says, else (oMLX running without our hook, or chat_formats returning {}) by the admin API's
-    config_model_type; edit: oMLX takes the dock's one-token edit for it, as the status says; each left out where
-    not known) as it lists them now, or as last seen when it is not running (up False)."""
+    config_model_type; edit: oMLX takes top's one-token edit for it, as the status says; family: that
+    config_model_type; each left out where not known) as it lists them now, or as last seen when it is not running
+    (up False)."""
     cache = _omlx_cache()
     a = _admin()
     up = a.listening()
     try:
-        data = a._request("GET", "/v1/models", bearer=True, timeout=3)[1].get("data", []) if up else None
+        data = a.v1_models(timeout=3) if up else None
     except omlx_admin.ServerError:
         data = None
     if data is None:
@@ -676,12 +680,16 @@ def omlx_models() -> dict:
     def flags(mid: str) -> dict:
         c = chat.get(mid) or {}
         out = {k: c[k] for k in ("tested", "edit") if k in c}
+        family = admin.get(mid, {}).get("config_model_type")
+        if family:
+            out["family"] = family
         if "tested" not in out and mid in admin:
-            out["tested"] = tested("omlx", admin[mid].get("config_model_type"))
+            out["tested"] = tested("omlx", family)
         return out
     models = [dict(name=m["id"], ctx=m.get("max_model_len"), loaded=bool(admin.get(m["id"], {}).get("loaded")),
                    reasoning=bool((chat.get(m["id"]) or {}).get("reasoning")),
-                   thinking_format=(chat.get(m["id"]) or {}).get("thinking_format"), **flags(m["id"]))
+                   thinking_format=(chat.get(m["id"]) or {}).get("thinking_format"),
+                   **{k: v for k, v in (chat.get(m["id"]) or {}).items() if k == "efforts"}, **flags(m["id"]))
               for m in data if not any(s in m["id"].lower() for s in CHAT_MODEL_SKIP)]
     _write_json(cache, [dict(x, loaded=False) for x in models])
     return dict(up=True, url=a.base_url, models=models, tracing=trace.get("mode"))
@@ -704,23 +712,33 @@ def require_served(name: str) -> None:
 
 def model_lines(engines: Optional[tuple] = None) -> list[str]:
     """A table of the models each backend has, nothing loaded (doctor, the end of an install), a heading then a row
-    per model: tested here or not (models.TESTED), its J-lens (yes, off, no), the concepts learned for it, whether its
-    server takes the dock's one-token edit (`?`: not known). oMLX's models as it lists them, or as last seen.
-    ``engines``: omlx and hosted names (default every one). Information only: whatever goes wrong is one line, never an
-    error."""
+    per model: tested here or not (models.TESTED), its J-lens (yes, off, no), whether a trace holds its experts and
+    its engram, the concepts learned for it, the word edit (its server takes it and its J-lens is on), whether a trace holds
+    its attention (`?`: not known: an oMLX family outside models.OMLX_READINGS, or an older oMLX that said nothing).
+    oMLX's models as it lists them, or as last seen. ``engines``: omlx and hosted names (default every one).
+    Information only: whatever goes wrong is one line, never an error."""
     try:
         from . import jlens, models as checkpoints
+
+        def reads(engine: str, family) -> dict:
+            if engine == "omlx":
+                got = checkpoints.OMLX_READINGS.get(family)
+                return {k: None if got is None else k in got for k in ("experts", "engram", "attention")}
+            h = _host(engine)
+            return dict(experts=family in h.routing, engram=family in h.lookup, attention=bool(h.max_attn))
         engines = ("omlx", *hosted()) if engines is None else engines
-        have = [("oMLX", m) for m in omlx_models()["models"]] if "omlx" in engines else []
+        have = [("oMLX", dict(m, **reads("omlx", m.get("family")))) for m in omlx_models()["models"]] if "omlx" in engines else []
         for engine in (e for e in hosted() if e in engines):
-            have += [(engine, dict(name=m["name"], **_host(engine).chat_format(m["family"]))) for m in models(engine)]
+            have += [(engine, dict(name=m["name"], **_host(engine).chat_format(m["family"]), **reads(engine, m["family"])))
+                     for m in models(engine)]
         word = lambda v: "?" if v is None else "yes" if v else "no"
-        rows = [("backend", "model", "tested", "J-lens", "concepts", "edit")] if have else []
+        rows = [("backend", "model", "tested", "J-lens", "experts", "engram", "concepts", "word edit",
+                 "attention")] if have else []
         for engine, m in have:
             lens = "yes" if jlens.find_for(m["name"]) else "off" if jlens.pick_jlens(m["name"]) else "no"
-            rows.append((engine, m["name"], word(m.get("tested")), lens, str(len(checkpoints.profile_paths(m["name"]))),
-                         word(m.get("edit"))))
-        wide = [max(len(r[i]) for r in rows) for i in range(6)] if rows else []
+            rows.append((engine, m["name"], word(m.get("tested")), lens, word(m["experts"]), word(m["engram"]),
+                         str(len(checkpoints.profile_paths(m["name"]))), word(m.get("edit")) if lens == "yes" else "no", word(m["attention"])))
+        wide = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))] if rows else []
         return ["  ".join(c.ljust(w) for c, w in zip(r, wide)).rstrip() for r in rows]
     except Exception as exc:
         return [f"the models could not be listed: {type(exc).__name__}: {exc}"]

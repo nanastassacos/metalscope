@@ -1,10 +1,9 @@
 """A model's vocabulary from its GGUF, enough to turn ids into text; the GGUF's metadata and rows of a tensor.
 
-metalscope needs each recorded id's text (the sampled tokens, every top-k and
-lens alternative) and which ids are special. The GGUFs metalscope's hosts serve (Qwen3.8 Flash Next,
-DeepSeek V4/V4.1) carry a GPT-2 style byte-level BPE vocabulary, so decoding
-is mapping each token's characters back to bytes. The table is read once from
-the GGUF header and cached in the host's home (~/.metalscope/ds4/).
+metalscope needs each recorded id's text (the sampled tokens, every top-k and lens alternative) and which ids are
+special. The GGUFs its hosts serve carry a GPT-2 style byte-level BPE vocabulary, so decoding is mapping each token's
+characters back to bytes. The table is read once from the GGUF header and cached in the host's home
+(~/.metalscope/<engine>/).
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ CONTROL, USER_DEFINED = 3, 4      # tokenizer.ggml.token_type values that decode
 _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
 
+@functools.cache
 def _byte_decoder() -> dict[str, int]:
     """GPT-2's bytes_to_unicode, inverted: printable bytes map to themselves,
     the rest to code points from 256 up."""
@@ -38,6 +38,30 @@ def _byte_decoder() -> dict[str, int]:
             cs.append(256 + n)
             n += 1
     return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def piece_bytes(piece: str) -> bytes | None:
+    """A byte-level BPE token's bytes from its characters; None when it is not one."""
+    dec = _byte_decoder()
+    return bytes(dec[c] for c in piece) if piece and all(c in dec for c in piece) else None
+
+
+class ByteVocab:
+    """A vocabulary as each id's bytes, with its ``all_special_ids``: several ids decode together (a character split
+    between two tokens whole: edit.py joins replies so)."""
+
+    def __init__(self, pieces: list[bytes], special: list[int]):
+        self._bytes, self.all_special_ids = pieces, special
+
+    def __len__(self) -> int:
+        return len(self._bytes)
+
+    def decode(self, ids: Iterable[int]) -> str:
+        return self.decode_bytes(ids).decode("utf-8", "replace")
+
+    def decode_bytes(self, ids: Iterable[int]) -> bytes:
+        n = len(self._bytes)
+        return b"".join(self._bytes[i] for i in (int(x) for x in ids) if 0 <= i < n)
 
 
 def read_gguf_meta(path: Path, arrays: tuple[str, ...] = (), tensors: bool = False):
@@ -123,13 +147,35 @@ def gguf_tensors(path: Path) -> tuple[dict, dict]:
     return _gguf_tensors(str(first), tuple((os.stat(f).st_size, os.stat(f).st_mtime_ns) for f in files))
 
 
-GGML_F32, GGML_F16, GGML_Q8_0, GGML_Q6_K, GGML_IQ4_NL, GGML_BF16 = 0, 1, 8, 14, 20, 30
 IQ4_NL_VALUES = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)   # ggml-common.h kvalues_iq4nl
 # ggml's type names (ggml.h), for saying which a head is when its rows cannot be read here
 GGML_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1", 10: "Q2_K",
               11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
               19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 29: "IQ1_M", 30: "BF16",
               34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 40: "NVFP4", 41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3"}
+
+
+def _f32(raw: bytes) -> "np.ndarray":
+    import numpy as np
+    return np.frombuffer(raw, np.float32)
+
+
+def _f16(raw: bytes) -> "np.ndarray":
+    import numpy as np
+    return np.frombuffer(raw, np.float16).astype(np.float32)
+
+
+def _bf16(raw: bytes) -> "np.ndarray":
+    import numpy as np
+    return (np.frombuffer(raw, np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+
+def _q8_0(raw: bytes) -> "np.ndarray":
+    """Q8_0 blocks of 32: an f16 scale, then 32 int8."""
+    import numpy as np
+    b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+    d = b[:, :2].copy().view(np.float16).astype(np.float32)                           # [blocks, 1]
+    return (b[:, 2:].copy().view(np.int8).astype(np.float32) * d).reshape(-1)
 
 
 def _q6_k(raw: bytes) -> "np.ndarray":
@@ -156,33 +202,29 @@ def _iq4_nl(raw: bytes) -> "np.ndarray":
     return (d * np.array(IQ4_NL_VALUES, np.float32)[q]).reshape(-1)
 
 
+# The types whose rows are read here, by ggml's id: the values in a block, its bytes, and its decoder to float32.
+ROW_TYPES = {0: (1, 4, _f32), 1: (1, 2, _f16), 30: (1, 2, _bf16), 8: (32, 34, _q8_0), 14: (256, 210, _q6_k),
+             20: (32, 18, _iq4_nl)}
+
+
 def gguf_rows(path: Path, tensor: str, rows: list[int]) -> "np.ndarray":
     """Rows of a 2-D GGUF tensor (``[n_rows][row width]``, ggml's dims (width, n_rows)), dequantised to float32:
-    the output head's rows of a few tokens without loading the model. F32, F16, BF16, Q8_0, Q6_K and IQ4_NL; any other
-    type is refused by name. A split GGUF's tensor is read from the split that holds it."""
+    the output head's rows of a few tokens without loading the model. A type not in ROW_TYPES is refused by name.
+    A split GGUF's tensor is read from the split that holds it."""
     import numpy as np
     _meta, table = gguf_tensors(path)
     if tensor not in table:
         raise ValueError(f"{Path(path).name} has no tensor {tensor!r}")
     dims, typ, off, path = table[tensor]
     width, n_rows = int(dims[0]), int(np.prod(dims[1:], dtype=np.int64))
-    if typ in (GGML_Q8_0, GGML_IQ4_NL) and width % 32:
-        raise ValueError(f"{tensor}: {GGML_TYPES[typ]} rows {width} wide, not whole blocks of 32")
-    if typ == GGML_Q8_0:
-        per = width // 32 * 34                        # blocks of 32: an f16 scale, then 32 int8
-    elif typ == GGML_Q6_K:
-        if width % 256:
-            raise ValueError(f"{tensor}: Q6_K rows {width} wide, not whole blocks of 256")
-        per = width // 256 * 210
-    elif typ == GGML_IQ4_NL:
-        per = width // 32 * 18                        # blocks of 32: an f16 scale, then 16 bytes of nibbles
-    elif typ in (GGML_F16, GGML_BF16):
-        per = 2 * width
-    elif typ == GGML_F32:
-        per = 4 * width
-    else:
-        raise ValueError(f"{tensor} is {GGML_TYPES.get(typ, f'ggml type {typ}')}: metalscope reads F32, F16, BF16, "
-                         f"Q8_0, Q6_K and IQ4_NL rows")
+    if typ not in ROW_TYPES:
+        *names, last = (GGML_TYPES[t] for t in ROW_TYPES)
+        raise ValueError(f"{tensor} is {GGML_TYPES.get(typ, f'ggml type {typ}')}: metalscope reads {', '.join(names)} "
+                         f"and {last} rows")
+    block, size, decode = ROW_TYPES[typ]
+    if width % block:
+        raise ValueError(f"{tensor}: {GGML_TYPES[typ]} rows {width} wide, not whole blocks of {block}")
+    per = width // block * size
     bad = [int(r) for r in rows if not 0 <= int(r) < n_rows]
     if bad:
         raise ValueError(f"{tensor} has {n_rows} rows: no row {bad[0]}")
@@ -190,22 +232,7 @@ def gguf_rows(path: Path, tensor: str, rows: list[int]) -> "np.ndarray":
     with open(path, "rb") as f:
         for n, r in enumerate(rows):
             f.seek(off + int(r) * per)
-            raw = f.read(per)
-            if typ == GGML_Q8_0:
-                b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
-                d = b[:, :2].copy().view(np.float16).astype(np.float32)          # [blocks, 1]
-                q = b[:, 2:].copy().view(np.int8).astype(np.float32)             # [blocks, 32]
-                out[n] = (q * d).reshape(-1)
-            elif typ == GGML_Q6_K:
-                out[n] = _q6_k(raw)
-            elif typ == GGML_IQ4_NL:
-                out[n] = _iq4_nl(raw)
-            elif typ == GGML_F16:
-                out[n] = np.frombuffer(raw, np.float16).astype(np.float32)
-            elif typ == GGML_BF16:
-                out[n] = (np.frombuffer(raw, np.uint16).astype(np.uint32) << 16).view(np.float32)
-            else:
-                out[n] = np.frombuffer(raw, np.float32)
+            out[n] = decode(f.read(per))
     return out
 
 
@@ -219,31 +246,16 @@ def read_gguf_vocab(path: Path) -> tuple[list[str], list[int], str, list[str]]:
             meta.get("tokenizer.ggml.merges") or [])
 
 
-class GgufTokenizer:
+class GgufTokenizer(ByteVocab):
     """What metalscope asks of a tokenizer: ``decode(ids)``, ``all_special_ids``
     and, with the GGUF's merges, ``encode(text)`` (a word's first token, for
     a word vector: byte-level BPE with the merges, no special tokens)."""
 
     def __init__(self, tokens: list[str], types: list[int], merges: list[str] | None = None):
         self._tokens, self._merges, self._bpe = tokens, merges, None
-        dec = _byte_decoder()
-        self._bytes: list[bytes] = []
-        for tok, typ in zip(tokens, types):
-            # Special and added tokens are stored as their text; the rest as byte-level characters.
-            byte_level = typ not in (CONTROL, USER_DEFINED) and all(c in dec for c in tok)
-            self._bytes.append(bytes(dec[c] for c in tok) if byte_level else tok.encode("utf-8"))
-        self.all_special_ids = [i for i, typ in enumerate(types) if typ == CONTROL]
-
-    def __len__(self) -> int:
-        return len(self._bytes)
-
-    def decode(self, ids: Iterable[int]) -> str:
-        return self.decode_bytes(ids).decode("utf-8", "replace")
-
-    def decode_bytes(self, ids: Iterable[int]) -> bytes:
-        """The tokens' bytes: a character can be split between two tokens (edit.py joins replies so)."""
-        n = len(self._bytes)
-        return b"".join(self._bytes[i] for i in (int(x) for x in ids) if 0 <= i < n)
+        # Special and added tokens are stored as their text; the rest as byte-level characters.
+        super().__init__([(typ not in (CONTROL, USER_DEFINED) and piece_bytes(tok)) or tok.encode("utf-8")
+                          for tok, typ in zip(tokens, types)], [i for i, typ in enumerate(types) if typ == CONTROL])
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         if not self._merges:

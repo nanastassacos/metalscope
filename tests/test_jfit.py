@@ -54,9 +54,23 @@ def test_window_fit_matches_full_sequence_jacobian():
     model = tiny_llama()
     ids = [5, 9, 2, 7, 1, 3, 8, 4, 6, 2, 9, 9, 1, 4, 7, 3]
     window = 6
-    lens = fit(model, Tok(), [{"ids": ids, "window": window}], dim_batch=16, log=lambda *_: None)
+    lens = fit(model, Tok(), [{"ids": ids, "window": window}], dim_batch=16, skip_first=8, log=lambda *_: None)
     valid = np.zeros(len(ids), bool)
-    valid[len(ids) - window:len(ids) - 1] = True
+    valid[len(ids) - window:len(ids) - 1] = True          # 10 deep: past the 8 sink positions
+    for layer in (0, 1):
+        ref = reference_jacobian(model, ids, layer, 0, valid=valid)
+        got = np.array(lens.jacobians[layer].astype(mx.float32))
+        np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-3)
+
+
+def test_a_shallow_deep_window_skips_the_attention_sink_positions():
+    """A window less than skip_first tokens deep (jlens.corpus draws its depth from 0 up) still starts among the
+    attention-sink positions: those are skipped as in a shallow window, counted from the sequence's start."""
+    model = tiny_llama()
+    ids = [5, 9, 2, 7, 1, 3, 8, 4, 6, 2, 9, 9, 1, 4, 7, 3]
+    lens = fit(model, Tok(), [{"ids": ids, "window": 12}], dim_batch=16, skip_first=8, log=lambda *_: None)
+    valid = np.zeros(len(ids), bool)
+    valid[8:len(ids) - 1] = True
     for layer in (0, 1):
         ref = reference_jacobian(model, ids, layer, 0, valid=valid)
         got = np.array(lens.jacobians[layer].astype(mx.float32))
@@ -85,8 +99,8 @@ def test_window_fit_does_not_depend_on_dim_batch_with_recurrent_state():
     ArraysCache slot list once let each pass start from the previous one's state.)"""
     model = tiny_qwen3_next()
     prompt = [{"ids": [5, 9, 2, 7, 1, 3, 8, 4, 6, 2, 9, 9, 1, 4, 7, 3], "window": 6}]
-    one = fit(model, Tok(), prompt, dim_batch=32, log=lambda *_: None)
-    many = fit(model, Tok(), prompt, dim_batch=4, log=lambda *_: None)
+    one = fit(model, Tok(), prompt, dim_batch=32, skip_first=8, log=lambda *_: None)
+    many = fit(model, Tok(), prompt, dim_batch=4, skip_first=8, log=lambda *_: None)
     for layer in one.layers:
         np.testing.assert_allclose(np.array(many.jacobians[layer].astype(mx.float32)),
                                    np.array(one.jacobians[layer].astype(mx.float32)), rtol=2e-2, atol=2e-3)

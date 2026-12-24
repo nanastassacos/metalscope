@@ -1,15 +1,16 @@
 /**
  * The Steer page's data (board.ts draws it): the served model's learned concepts ranked by the chat test, each
- * concept's doses, and the saved test chats of a concept with their thinking hidden and their markdown drawn by Pi's
- * own renderer. Applying (enter, x) is /steer's own handler, run by the dock through its host (widget.ts); nothing here
- * steers.
+ * concept's doses, and the saved test chats of a concept with their thinking hidden and their markdown drawn by
+ * pi-tui's renderer. Applying (enter, x) is the steer command's handler, run by the dock through its host (steering.ts);
+ * nothing here steers.
  *
  * The data is web.py's /api/steering and /api/steering/NAME/chats, shaped by `parseSteering` and `parseExamples`.
  */
 
 import { Markdown, type MarkdownTheme, truncateToWidth } from "@earendil-works/pi-tui";
+import { NAME } from "./args.ts";
 import { ranAway } from "./concept.ts";
-import { ansiBold, clean } from "./draw.ts";
+import { RAMP, ansiBold, clean, thinkChanges } from "./draw.ts";
 
 /** One measured dose of a concept: the chat test's good turns (null: not chat-tested) and the grader's mean scores
  * (0-3; null where nothing was graded). */
@@ -26,7 +27,7 @@ export interface SteerConcept {
 	name: string;
 	title: string;
 	description: string;
-	layer: number | null; // where /steer pushes it (the concept list's steer layer, else the calibration's); null: none
+	layer: number | null; // where :steer pushes it (the concept list's steer layer, else the calibration's); null: none
 	chat: boolean; // chat-tested (a calibration that fits its profile)
 	stale: boolean; // its chat test predates the profile (so chat is false)
 	good: number; // good turns at the picked dose, the most of any dose tried (0 without a chat test)
@@ -47,7 +48,7 @@ const num = (x: any): number | null => (typeof x === "number" && Number.isFinite
 const str = (x: any): string => (typeof x === "string" ? clean(x) : "");
 
 /** /api/steering's answer as the Steer page shows it, ranked (rankConcepts). `layers`: the steer layer of each concept as
- * /steer resolves it (the concept list's reader layer; null where it has none). */
+ * :steer resolves it (the concept list's reader layer; null where it has none). */
 export function parseSteering(json: any, model: string, layers: Record<string, number | null> = {}): SteerList {
 	const out: SteerConcept[] = [];
 	for (const c of Array.isArray(json?.concepts) ? json.concepts : []) {
@@ -94,7 +95,7 @@ export function pickIndex(c: SteerConcept): number {
 	return k;
 }
 
-/** A dose as /steer takes it and the Steer page shows it: "0", "0.3", "1.6". */
+/** A dose as :steer takes it and the Steer page shows it: "0", "0.3", "1.6". */
 export const fmt = (d: number) => String(+d.toFixed(3));
 
 // -- the link offer --------------------------------------------------------------------------------------------------
@@ -111,15 +112,14 @@ export interface LinkOffer {
 const count = (x: any) => (Number.isInteger(x) && x > 0 ? (x as number) : 0);
 const within = (x: any, most: number) => Number.isInteger(x) && x >= 1 && x <= most;
 const isShape = (s: any) => !!s && within(s.n_layers, 10_000) && within(s.width, 1e7);
-/** A model's name as the server takes one (models.NAME_RE): anything else is dropped, never drawn. */
-const MODEL_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 
 /** The server's answer for `model` (a name) as the offer, or null: another model's, linked already, data of its own,
- * no same-shape model with data, or an answer it cannot read. A shape out of reason is left out, the offer kept. */
+ * no same-shape model with data, or an answer it cannot read. A candidate whose name is not one (NAME) is dropped, a
+ * shape out of reason left out, the offer kept. */
 export function parseOffer(json: any, model: string): LinkOffer | null {
 	if (!model || !json || typeof json !== "object" || json.model !== model || json.linked === true || json.own === true || !Array.isArray(json.candidates))
 		return null;
-	const candidates = json.candidates.filter((c: any) => typeof c?.name === "string" && MODEL_NAME.test(c.name) && (count(c.concepts) || count(c.lenses)))
+	const candidates = json.candidates.filter((c: any) => typeof c?.name === "string" && NAME.test(c.name) && (count(c.concepts) || count(c.lenses)))
 		.map((c: any) => ({ name: c.name, concepts: count(c.concepts), lenses: count(c.lenses) }));
 	return candidates.length ? { model, shape: isShape(json.shape) ? { n_layers: json.shape.n_layers, width: json.shape.width } : null, candidates } : null;
 }
@@ -130,26 +130,23 @@ export const keepOffer = (json: any) => !!json && typeof json === "object" && is
 	(json.linked === true || json.own === true || (Array.isArray(json.candidates) && json.candidates.length > 0));
 /** The model a refused link was found linked to on reload (the server's answer for `model`), else "". */
 export const linkedTo = (json: any, model: string) =>
-	json?.linked === true && json.model === model && typeof json.checkpoint === "string" && MODEL_NAME.test(json.checkpoint) ? json.checkpoint : "";
+	json?.linked === true && json.model === model && typeof json.checkpoint === "string" && NAME.test(json.checkpoint) ? json.checkpoint : "";
 
 /** "14 concepts · 1 lens" (a count of none left out). */
 export const dataTag = (concepts: number, lenses: number) =>
 	[concepts ? `${concepts} concept${concepts === 1 ? "" : "s"}` : "", lenses ? `${lenses} lens${lenses === 1 ? "" : "es"}` : ""].filter(Boolean).join(" · ");
-/** A candidate as the page and the pick list name it: "Qwen3.8-Flash-Next · 14 concepts · 1 lens". */
+/** A candidate as the page names it: "Qwen3.8-Flash-Next · 14 concepts · 1 lens". */
 export const linkLabel = (c: LinkOffer["candidates"][number]) => `${c.name} · ${dataTag(c.concepts, c.lenses)}`;
-/** The pick list (l): its title, then keeping it separate first (enter's answer), then each candidate. */
-export const LINK_KEEP = "Keep it separate";
-export const linkTitle = (model: string) => `Link ${model} to`;
 /** The note after a link (POST /scope/api/model/link's answer; `c` the candidate picked, should it not say), and the
  * server's own note (the J-lens not read again, and why) on a line under it. */
 export const linkedNote = (res: any, c: LinkOffer["candidates"][number]) => [
-	`linked to ${typeof res?.checkpoint === "string" && MODEL_NAME.test(res.checkpoint) ? res.checkpoint : c.name}`,
+	`linked to ${typeof res?.checkpoint === "string" && NAME.test(res.checkpoint) ? res.checkpoint : c.name}`,
 	dataTag(Number.isInteger(res?.concepts) ? count(res.concepts) : c.concepts, Number.isInteger(res?.lenses) ? count(res.lenses) : c.lenses),
 ].filter(Boolean).join(" · ") + (typeof res?.note === "string" && res.note.trim() ? `\n${clean(res.note.replace(/\s+/g, " ").trim())}` : "");
 /** A refused link found linked on reload (linkedTo). */
 export const alreadyLinked = (to: string) => `already linked to ${to}`;
 /** LENS's pointer where the model reads the logit lens alone and a candidate has a J-lens; the shorter where narrow. */
-export const LENS_LINK = ["no J-lens here · 5 to link a model that has one", "no J-lens · 5 to link a model that has one"];
+export const LENS_LINK = ["no J-lens here · 6 to link a model that has one", "no J-lens · 6 to link a model that has one"];
 
 // -- the test chats --------------------------------------------------------------------------------------------------
 
@@ -158,7 +155,6 @@ export interface Side {
 	style: number | null;
 	sense: number | null;
 	good: boolean;
-	useless?: boolean; // not good only because it wasn't useful
 }
 export interface ExampleTurn {
 	conv: string; // the conversation's title
@@ -173,13 +169,14 @@ export interface Examples {
 	turns: ExampleTurn[]; // every conversation's turns, in order
 }
 
-/** A reply as the Steer page shows it: the thinking taken out (a closed <think>…</think>, an unclosed <think> to the end,
- * and everything before a lone </think>), blank runs cut to one blank line. Nothing left: says so. */
+/** A reply as the Steer page shows it: the thinking taken out, by the one rule (draw.ts thinkChanges, the state not
+ * known at the start: the text before an end mark that ends it, an opening to its end or to the text's end; a mark
+ * quoted after the thinking ended stays), blank runs cut to one blank line. Nothing left: says so. */
 export function answerText(t: string): string {
-	let s = (t ?? "").replace(/<think>[\s\S]*?<\/think>/g, "");
-	s = s.replace(/<think>[\s\S]*$/, "");
-	const close = s.lastIndexOf("</think>");
-	if (close >= 0) s = s.slice(close + "</think>".length);
+	const text = t ?? "", ch = thinkChanges(text);
+	let s = "", from = 0;
+	for (const [i, end, opens] of ch) (s += opens ? text.slice(from, i) : ""), (from = end);
+	if (!ch.at(-1)?.[2]) s += text.slice(from);
 	s = s.split("\n").map((l) => l.replace(/\s+$/, "")).join("\n").replace(/\n{3,}/g, "\n\n").trim();
 	return s || "(no answer, only thinking)";
 }
@@ -188,9 +185,7 @@ export function answerText(t: string): string {
 export function parseExamples(json: any): Examples {
 	const side = (s: any): Side => {
 		const g = s?.grade && typeof s.grade === "object" ? s.grade : null;
-		const why = Array.isArray(s?.why_not) ? s.why_not : [];
-		return { text: answerText(str(s?.text)), style: num(g?.style), sense: num(g?.coherence), good: !!s?.good,
-			useless: why.length === 1 && why[0] === "not useful" };
+		return { text: answerText(str(s?.text)), style: num(g?.style), sense: num(g?.coherence), good: !!s?.good };
 	};
 	const turns: ExampleTurn[] = [];
 	for (const conv of Array.isArray(json?.conversations) ? json.conversations : []) {
@@ -203,7 +198,7 @@ export function parseExamples(json: any): Examples {
 
 // -- markdown -----------------------------------------------------------------------------------------------------------
 
-/** Pi's markdown renderer in the dock's colours (`theme`: the dock's, not Pi's global one). */
+/** pi-tui's markdown renderer in the dock's colours (`theme`: the dock's). */
 export function mdTheme(theme: any): MarkdownTheme {
 	const bold = (s: string) => (theme.bold ? theme.bold(s) : ansiBold(s));
 	const italic = (s: string) => (theme.italic ? theme.italic(s) : `\x1b[3m${s}\x1b[23m`);
@@ -235,15 +230,15 @@ export function mdLines(theme: any, text: string, width: number, colour?: string
 
 // -- the detail ---------------------------------------------------------------------------------------------------------
 
-/** What the last enter or x said: a steer set, what is on (a warning with it: "warning"); else /steer's own words (its
- * error in red). */
+/** What the last enter or x said: a steer set, what is on (a warning with it: "warning"); else the steer command's
+ * words (its error in red). */
 export interface Note {
 	text: string;
 	level: "info" | "warning" | "error" | "busy";
 }
 
-/** The note from what came back (in order): the last error (Pi's warning a refusal too), else the first line of the
- * last message; "caution" (a steer set with the server's warning, widget.ts) its warning level. */
+/** The note from what came back (in order): the last error (a warning a refusal too), else the first line of the
+ * last message; "caution" (a steer set with the server's warning, steering.ts) its warning level. */
 export function noteOf(msgs: { text: string; level: string }[]): Note | undefined {
 	const err = [...msgs].reverse().find((m) => m.level === "error" || m.level === "warning");
 	if (err) return { text: err.text, level: "error" };
@@ -251,19 +246,18 @@ export function noteOf(msgs: { text: string; level: string }[]): Note | undefine
 	return last ? { text: last.text.split("\n")[0], level: last.level === "caution" ? "warning" : "info" } : undefined;
 }
 
-const BARS = " ▁▂▃▄▅▆▇█";
 /** A share 0..1 as an eighth-block (blank at 0 and for nothing measured). */
-export const block = (v: number | null) => (v === null ? " " : BARS[Math.max(0, Math.min(8, Math.round(v * 8)))]);
+export const block = (v: number | null) => (v === null ? " " : RAMP[Math.max(0, Math.min(8, Math.round(v * 8)))]);
 
 /** The one-line reading of dose `d` of `c`; `on`: the concepts steering now (dose 0 then turns them off). */
 export function reading(c: SteerConcept, d: DoseRow, on: string[] = []): [string, string] {
-	if (d.dose === 0 && on.length) return ["warning", `enter turns steering off (${on.join(" + ")} ${on.length === 1 ? "is" : "are"} on)`];
+	if (d.dose === 0 && on.includes(c.name)) return ["warning", "enter takes it out of the steer"];
 	if (!c.chat) {     // with no layer, neither command takes it (the title says so)
-		const what = c.stale ? "chat test out of date" : "not chat-tested";
-		return ["warning", c.layer === null ? what : `${what}: /steer ${c.name} DOSE, or /concept calibrate ${c.name}`];
+		const what = c.stale ? "calibration out of date" : "not calibrated";
+		return ["warning", c.layer === null ? what : `${what}: c calibrates it, or :steer ${c.name} DOSE`];
 	}
 	const away = d.runaway ? ranAway(d.runaway, d.sense !== null) : "";
-	if (d.dose === c.pick) return ["success", `the dose the chat test picked (most good)${away ? `; ${away}` : ""}`];
+	if (d.dose === c.pick) return ["success", `the dose the calibration picked (most good)${away ? `; ${away}` : ""}`];
 	if (d.dose === 0) return ["muted", "what the model does on its own"];
 	if (away) return ["muted", away];
 	if ((d.good ?? 0) >= c.good && c.good > 0) return ["muted", "as many good as the pick"];

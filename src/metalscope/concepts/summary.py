@@ -1,6 +1,6 @@
-"""What a profile says, in short: for the server API and Pi, and for the terminal.
+"""What a profile says, in short: for the server API and top, and for the terminal.
 
-``summarize`` gives the headline numbers /steer needs,
+``summarize`` gives the headline numbers steer needs,
 ``summary_lines`` the few lines the CLI prints, ``push_words`` learn's push in plain words (learn's job result
 too). Where a model's profiles live: models.py.
 """
@@ -15,6 +15,7 @@ from .. import config, models
 from .measure import fluency_rungs
 from .stats import floor_of, p_text, peak_layer, reader_best
 
+
 def steer_layer(prof) -> Optional[int]:
     """The layer a concept steers at: its profile's reader layer; None without a profile (``prof`` not a dict) or a
     reader."""
@@ -23,7 +24,7 @@ def steer_layer(prof) -> Optional[int]:
 
 
 def steer_dose(prof: dict, calibration: Optional[dict] = None) -> Optional[dict]:
-    """The default dose for ``/steer <concept>``: the chat calibration's (``calibration``, learn/calibrate.py version
+    """The default dose for ``steer <concept>``: the chat calibration's (``calibration``, learn/calibrate.py version
     4) when it steered at the reader layer. ``{layer, strength, basis: "chat"}``; None otherwise: a dose is a default
     only when measured in conversation."""
     layer = steer_layer(prof)
@@ -35,16 +36,14 @@ def steer_dose(prof: dict, calibration: Optional[dict] = None) -> Optional[dict]
 
 
 def generation_dose(prof: dict) -> Optional[dict]:
-    """Where learn's GPU stage runs its test sweep (learn/gpu.py), before any calibration: at the reader layer, the
-    stored generation's dose when it ran there, else the reader's; half the fluency edge when that is at or past it.
-    ``{layer, strength}``; None without a reader. Never a /steer default (``steer_dose``)."""
+    """Where learn's GPU stage runs its test sweep (learn/gpu.py), before any calibration: at the reader's
+    layer and dose, or half the stored generation's fluency edge when that dose is at or past it.
+    ``{layer, strength}``; None without a reader. Never a steer default (``steer_dose``)."""
     r, b = reader_best(prof)
     if r.get("layer") is None or b.get("strength") is None:
         return None
-    g = prof.get("generation")
-    ran_here = g and g.get("layer") == r["layer"] and g.get("strength") is not None
-    strength = float(g["strength"] if ran_here else b["strength"])
-    edge = (fluency_rungs(g) or {}).get("edge")
+    strength = float(b["strength"])
+    edge = (fluency_rungs(prof.get("generation")) or {}).get("edge")
     if edge is not None and strength >= edge - 1e-9:
         strength = float(edge) / 2
     return dict(layer=int(r["layer"]), strength=strength)
@@ -78,7 +77,7 @@ def generation_dose_why(prof: dict) -> str:
 
 
 def summarize(prof: dict, calibration: Optional[dict] = None) -> dict:
-    """What Pi reads of a profile (/scope/api/concepts): the reader's layer and dose with its task log-odds, the
+    """What top reads of a profile (/scope/api/concepts): the reader's layer and dose with its task log-odds, the
     ladder's fluency edge, ``steer`` (the default dose, ``steer_dose``; None when not calibrated) and learn's push
     both ways in words (``push_words_of``)."""
     r, b = reader_best(prof)
@@ -96,7 +95,7 @@ def summarize(prof: dict, calibration: Optional[dict] = None) -> dict:
 
 def push_words_of(prof: dict) -> Optional[dict]:
     """``concept learn``'s push on held-out items in plain words, both ways (``push_words``); None without one."""
-    push =(prof.get("learn") or {}).get("push")
+    push = (prof.get("learn") or {}).get("push")
     words = push_words(push, prof["concept"]) if push else None
     return words if words and words["toward"] else None
 
@@ -213,7 +212,7 @@ def reader_choice(prof: dict) -> Optional[dict]:
 
 
 def summary_lines(prof: dict, calibration: Optional[dict] = None) -> list[str]:
-    """A few lines for the terminal; ``calibration``: the served copy's (``calibration_of``), for the /steer default."""
+    """A few lines for the terminal; ``calibration``: the served copy's (``calibration_of``), for the steer default."""
     w, c, r = prof.get("writer") or {}, prof.get("carrier"), prof.get("reader")
     on = prof.get("measured_on") or {}
     via = f" (measured on {on['served']}, {on['engine']})" if on.get("served") and on["served"] != prof["model"] else ""
@@ -229,9 +228,10 @@ def summary_lines(prof: dict, calibration: Optional[dict] = None) -> list[str]:
         lines.append("  carrier: no band of adjacent layers keeps the direction")
     if r and r.get("layer") is not None and r.get("best"):
         b, ch = r["best"], reader_choice(prof)
-        lines.append(f"  reader: L{r['layer']} at strength {b['strength']:g}: target log-odds {b['concept']:+.2f} (control {b['control']:+.2f}; "
-                     f"baseline p {r['base_p']:.2f}), letter mass kept {100 * b['concept_mass_ratio']:.0f}%; target chosen "
-                     f"{100 * ch['base']:.0f}% → {100 * ch['concept']:.0f}% (control {100 * ch['control']:.0f}%) as the most likely option letter")
+        lines.append(f"  reader: L{r['layer']} at dose {b['strength']:g}: target log-odds {b['concept']:+.2f} "
+                     f"(control {b['control']:+.2f}; baseline p {r['base_p']:.2f}), letter mass kept "
+                     f"{100 * b['concept_mass_ratio']:.0f}%; target chosen {100 * ch['base']:.0f}% → "
+                     f"{100 * ch['concept']:.0f}% (control {100 * ch['control']:.0f}%) as the most likely option letter")
     elif r:
         lines.append("  reader: no layer moved the choice at a dose that kept the answer well formed")
     pw = push_words_of(prof)
@@ -240,17 +240,17 @@ def summary_lines(prof: dict, calibration: Optional[dict] = None) -> list[str]:
     g = prof.get("generation")
     if g:
         s, fr = g["summary"], fluency_rungs(g)
-        edge = "" if not fr else ((f"; fluency edge {fr['edge']:g}" if fr["edge"] is not None else "; no fluency edge within the ladder")
+        at = fr["edge"] if fr else None
+        edge = "" if not fr else ((f"; fluency edge {at:g}" if at is not None else "; no fluency edge within the ladder")
                                   + " (against the unsteered rung)")
-        lines.append(f"  generation at L{g['layer']} @ {g['strength']:g}: opens with the target on {100 * s['base']['target']:.0f}% / "
-                     f"{100 * s['concept']['target']:.0f}% / {100 * s['control']['target']:.0f}% of replies (unsteered / concept / control), "
-                     f"uses a concept word on {100 * s['base']['concept_words']:.0f}% / {100 * s['concept']['concept_words']:.0f}% / {100 * s['control']['concept_words']:.0f}%"
-                     + edge + f" (dose: {generation_dose_why(prof)})")
+        shares = lambda m: " / ".join(f"{100 * s[k][m]:.0f}%" for k in ("base", "concept", "control"))
+        lines.append(f"  generation at L{g['layer']} @ {g['strength']:g}: opens with the target on {shares('target')} of "
+                     f"replies (unsteered / concept / control), uses a concept word on {shares('concept_words')}{edge} "
+                     f"(dose: {generation_dose_why(prof)})")
     sd = steer_dose(prof, calibration)
     if sd:
-        lines.append(f"  /steer default: L{sd['layer']} @ {sd['strength']:g} (the most good replies in conversation: "
+        lines.append(f"  steer default: L{sd['layer']} @ {sd['strength']:g} (the most good replies in conversation: "
                      f"{calibration.get('good')}/{calibration.get('turns')})")
     elif r and r.get("layer") is not None:
-        lines.append("  /steer default: not calibrated (concept calibrate sets it)")
+        lines.append("  steer default: not calibrated (concept calibrate sets it)")
     return lines
-

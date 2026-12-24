@@ -3,6 +3,7 @@ stream, the steering file, the GGUF vocabulary, and the proxy end to end
 against a stand-in ds4-server."""
 
 import asyncio
+import json
 import struct
 import threading
 import time
@@ -19,7 +20,7 @@ from metalscope.hosted.frames import ScopeReader, write_steering
 from metalscope.hosted.vocab import GgufTokenizer, _byte_decoder
 from metalscope.live import TraceManager
 from metalscope.store import Trace, read_index
-from tests.hosted_helpers import wait_saved, write_norms
+from tests.hosted_helpers import drain, file_capture, wait_saved, write_norms
 
 L, HC, E, K_EXP, N_EXP, V, TOPK = 6, 4, 8, 2, 16, 50, 10
 PROXY = "http://127.0.0.1:8009"     # the Host clients send the proxy (a test client's own, testserver, is refused)
@@ -60,16 +61,37 @@ def attn_at(q, layers):
             np.where(src_all >= 0, 0.4 * 0.5 ** c, 0).astype("<f4"), np.float32(2.0))
 
 
+def heads_at(q, layers, H):
+    """What ScopeWriter records row ``q``'s H heads weigh at attn_at's sources (STEP flag 256): head h the layer's
+    weight times 2 (h + 1) / (H + 1), so their mean is the layer's weight; [na, H, A] float16."""
+    w = attn_at(q, layers)[1]
+    return (w[:, None, :] * (2 * (np.arange(H) + 1) / (H + 1))[None, :, None]).astype("<f2")
+
+
+def mass_at(q, layers):
+    """What ScopeWriter records row ``q``'s j-th attention layer weighs on its keys (STEP flag 512, where the heads
+    have sinks): 0.9 - j / 10 - q / 1000, the sinks' the rest. [na] float32."""
+    return (0.9 - np.arange(len(layers)) / 10 - q / 1000).astype("<f4")
+
+
+def hmass_at(q, layers, H):
+    """What ScopeWriter records row ``q``'s heads weigh on their keys (STEP flag 512 with 256): head h of the j-th
+    layer mass_at's less (h - (H - 1) / 2) / 100, their mean the layer's. [na, H] float16."""
+    return (mass_at(q, layers)[:, None] - (np.arange(H) - (H - 1) / 2)[None] / 100).astype("<f2")
+
+
 class ScopeWriter:
     """Writes ds4's capture format (ds4_scope.inc, scope_emit_forward and friends) to a file it creates, as ds4 does
     (ds4_scope_trace_create, O_EXCL): a request naming a file that exists fails, so every path the proxy and the
     measurement engine send must be fresh."""
 
-    def __init__(self, path, lens, jlens=(), ids=(), attn=()):
+    def __init__(self, path, lens, jlens=(), ids=(), attn=(), heads=0, mass=False):
         """``jlens``: the J-lens layers read; ``ids``: the logit ids (LIDS); ``attn``: the attention layers read
-        (scope attn: STEP flag 128 on every head row of a forward, attn_at)."""
+        (scope attn: STEP flag 128 on every head row of a forward, attn_at); ``heads``: with them, this many heads'
+        weights at those layers (scope attn_heads: STEP flag 256, heads_at); ``mass``: each layer row's weight on its
+        keys, as where the heads have sinks (V4.1: STEP flag 512, mass_at)."""
         self.f, self.lens, self.jlens, self.attn = open(path, "xb"), lens, list(jlens), list(attn)
-        self.ids = list(ids)
+        self.ids, self.heads, self.mass = list(ids), heads, mass
         self.f.write(b"DS4SCOPE" + struct.pack("<10I", 6, 1, L, HC, E, K_EXP, N_EXP, V, TOPK, len(lens)))
         self.f.write(struct.pack(f"<{len(lens)}I", *lens))
         if self.jlens:
@@ -99,7 +121,8 @@ class ScopeWriter:
         writes = write_norm(pos[None, :, None], np.arange(L)[:, None, None], np.arange(HC)[None, None, :])
         at_ids = out_top is not None and bool(self.ids)
         flags = (2 if self.lens else 0) | 4 | (1 if out_top is not None else 0) | (16 if self.jlens else 0) \
-            | (64 if at_ids else 0) | (128 if self.attn and R else 0)
+            | (64 if at_ids else 0) | (128 if self.attn and R else 0) | (256 if self.attn and R and self.heads else 0) \
+            | (512 if self.attn and R and self.mass else 0)
         body = struct.pack("<IIII", pos0, T, flags, R) + np.asarray(tokens, "<i4").tobytes()
         body += experts.astype("<i4").tobytes() + weights.tobytes() + streams.tobytes() + writes.astype("<f4").tobytes()
         body += (np.arange(1, L + 1, dtype="<f4") + np.arange(R, dtype="<f4")[:, None]).tobytes()
@@ -121,6 +144,13 @@ class ScopeWriter:
         if self.attn and R:
             body += struct.pack(f"<IIII{len(self.attn)}I", len(self.attn), ATTN_A, ATTN_C, R, *self.attn)
             body += b"".join(np.asarray(x).tobytes() for q in range(pos0 + T - R, pos0 + T) for x in attn_at(q, self.attn))
+            if self.heads:
+                body += struct.pack(f"<II{len(self.attn)}I", self.heads, len(self.attn), *self.attn)
+                body += b"".join(heads_at(q, self.attn, self.heads).tobytes() for q in range(pos0 + T - R, pos0 + T))
+            if self.mass:
+                body += b"".join(mass_at(q, self.attn).tobytes()
+                                 + (hmass_at(q, self.attn, self.heads).tobytes() if self.heads else b"")
+                                 for q in range(pos0 + T - R, pos0 + T))
         self.rec(b"STEP", body)
 
     def rsum(self, sink, n, total, last):
@@ -144,12 +174,12 @@ class ScopeWriter:
         self.f.close()
 
 
-def write_request(path, prompt, replies, chunk=4, attn=()):
+def write_request(path, prompt, replies, chunk=4, attn=(), heads=0, mass=False):
     """A request as ds4 records it: the prompt in chunks of ``chunk`` (each chunk's last row predicts), then
     one forward per fed reply token; the last sampled token (a stop token) is never fed. ``attn``: as llama-server
-    records it with scope attn, the attention at those layers."""
+    records it with scope attn, the attention at those layers; ``heads``: with attn_heads, this many heads'."""
     lens = [0, 4, 5]                                    # the layers a ds4 trace's logit lens read: some of L
-    w = ScopeWriter(path, lens, attn=attn)
+    w = ScopeWriter(path, lens, attn=attn, heads=heads, mass=mass)
     w.prompt(prompt)
     for i in range(0, len(prompt), chunk):
         part = prompt[i:i + chunk]
@@ -158,6 +188,18 @@ def write_request(path, prompt, replies, chunk=4, attn=()):
         w.step(len(prompt) + j, [tok], out_top=replies[j + 1])
     w.end(replies)
     return lens
+
+
+def proxied(t, upstream, tmp_path, **client):
+    """A test client (``client``: its options) of the proxy that serves ``t`` in front of a stand-in ds4-server, the
+    httpx transport ``upstream``. ``t`` goes on MANAGER, as the proxy's tracer does (conftest takes it off)."""
+    from fastapi.testclient import TestClient
+
+    from metalscope.hosted.proxy import Served, build_app
+    from metalscope.live import MANAGER
+    MANAGER.tracers[id(t)] = t
+    app = build_app(Served(t.name, tmp_path / "x.gguf", "http://ds4", t), transport=upstream)
+    return TestClient(app, base_url=PROXY, **client)
 
 
 def test_reader_waits_for_whole_records(tmp_path):
@@ -259,6 +301,261 @@ def test_reader_takes_the_attention_of_each_head_row(tmp_path):
     assert bare.attn is None and bare.R == 0
 
 
+def test_reader_takes_each_heads_weight_and_refuses_heads_without_attention(tmp_path):
+    """STEP flag 256 (scope attn_heads), after flag 128's part: H, the layers, then each kept row's [layers, H, A]
+    float16; a record with heads and no attention, or with other layers than its attention's, is refused."""
+    path = tmp_path / "r.bin"
+    w = ScopeWriter(path, [1], attn=[1, 3], heads=4)
+    w.prompt([1, 2, 3])
+    w.step(0, [1, 2, 3], out_top=9)
+    w.step(3, [9, 10], out_top=[10, 11], head_rows=2)
+    w.end([9, 10, 11, 0])
+    first, verify = ScopeReader(path).poll()
+    for st, qs in ((first, [2]), (verify, [3, 4])):
+        a = st.attn
+        assert a.hw_layers == [1, 3] and a.hw.shape == (len(qs), 2, 4, ATTN_A) and a.hw.dtype == np.float16
+        for j, q in enumerate(qs):
+            np.testing.assert_array_equal(a.hw[j], heads_at(q, [1, 3], 4))
+            np.testing.assert_allclose(a.hw[j].astype(np.float64).mean(1), a.w[j], rtol=1e-3)
+    other = tmp_path / "other.bin"                          # the heads' layers are the attention's, in its order
+    other.write_bytes(path.read_bytes().replace(struct.pack("<4I", 4, 2, 1, 3), struct.pack("<4I", 4, 2, 3, 1), 1))
+    with pytest.raises(ValueError, match=r"heads' layers \[3, 1\] are not its attention's \[1, 3\]"):
+        ScopeReader(other).poll()
+    bad = tmp_path / "bad.bin"
+    w = ScopeWriter(bad, [1])
+    w.step(0, [1, 2], out_top=9)
+    data = bytearray(bad.read_bytes())
+    at = data.index(b"STEP") + 8 + 8                        # the STEP's flags
+    data[at:at + 4] = struct.pack("<I", struct.unpack_from("<I", data, at)[0] | 256)
+    bad.write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="flags 0x107"):
+        ScopeReader(bad).poll()
+
+
+def test_the_sinks_weight_is_read_saved_sent_and_replayed(tmp_path):
+    """Where the heads have sinks (V4.1) STEP flag 512, after the heads' part: each kept row's weight on its keys at
+    each attention layer (refused without flag 128). It is saved (attn_mass/<layer>, NaN on rows without attention)
+    and the live feed's attn carries the sinks', Lsink: 1 - it, per layer; the replay sends the same. A model without
+    sinks records none and sends no Lsink. With the heads, each head's own (attn_hmass, the feed's Hs: its sink's)."""
+    import base64
+    from metalscope.livestream import replay
+    path = tmp_path / "m.bin"
+    w = ScopeWriter(path, [1], attn=[1, 3], heads=4, mass=True)
+    w.prompt([1, 2, 3])
+    w.step(0, [1, 2, 3], out_top=9)
+    w.step(3, [9, 10], out_top=[10, 11], head_rows=2)
+    w.end([9, 10, 11, 0])
+    first, verify = ScopeReader(path).poll()
+    for st, qs in ((first, [2]), (verify, [3, 4])):
+        np.testing.assert_array_equal(st.attn.mass, [mass_at(q, [1, 3]) for q in qs])
+        np.testing.assert_array_equal(st.attn.hmass, [hmass_at(q, [1, 3], 4) for q in qs])     # each head's, with them
+        np.testing.assert_array_equal(st.attn.hw, [heads_at(q, [1, 3], 4) for q in qs])
+    bad = tmp_path / "bad.bin"
+    w = ScopeWriter(bad, [1])
+    w.step(0, [1, 2], out_top=9)
+    data = bytearray(bad.read_bytes())
+    at = data.index(b"STEP") + 8 + 8
+    data[at:at + 4] = struct.pack("<I", struct.unpack_from("<I", data, at)[0] | 512)
+    bad.write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="flags 0x207"):
+        ScopeReader(bad).poll()
+
+    config.save_settings(attn_heads=True)
+    prompt, replies, layers = [1, 2, 3, 4, 5, 6], [11, 12, 13, 0], [1, 3]
+    for sinks in (True, False):
+        t, path = tracer(), tmp_path / f"rid-s{int(sinks)}.bin"
+        write_request(path, prompt, replies, attn=layers, mass=sinks, heads=4)
+        entry, tr, events = file_capture(t, path, asked=("attn",), attn=True)
+        n, firstq = len(tr.tokens), len(prompt) - 1
+        tokens = [e for e in json.loads(json.dumps(events)) if e["type"] == "token"]
+        assert len(tokens) == 3
+        if not sinks:
+            assert "attn_mass" not in {k.rsplit("/", 1)[0] for k in tr.arrays}
+            assert all("Lsink" not in e["attn"] and "Hs" not in e["attn"] for e in tokens)
+        else:
+            for j, layer in enumerate(layers):
+                m = tr.get("attn_mass", layer)
+                assert m.shape == (n,) and np.isnan(m[:firstq]).all()
+                np.testing.assert_array_equal(m[firstq:], [mass_at(p, layers)[j] for p in range(firstq, n)])
+            for i, e in enumerate(tokens):
+                want = [round(1 - float(x), 5) for x in mass_at(firstq + i, layers)]
+                assert e["attn"]["Lsink"] == want
+                hs = np.frombuffer(base64.b64decode(e["attn"]["Hs"]), "<f2").reshape(len(layers), 4)
+                np.testing.assert_allclose(hs, 1 - hmass_at(firstq + i, layers, 4).astype(np.float32), atol=1e-3)
+                np.testing.assert_array_equal(tr.get("attn_hmass", 1)[firstq + i], hmass_at(firstq + i, layers, 4)[0])
+        assert [e for e in replay(tr, t, entry["id"], attn=True) if e["type"] == "token"] == tokens
+
+
+def test_a_sink_models_trace_saved_before_the_entropy_marker_replays_without_its_reads(tmp_path):
+    """A trace says which entropy its attention holds (meta attn_entropy, store.ENTROPY: the keys' weights renormalised
+    to 1). One saved without it on a model with sinks (V4.1: by its name or its routing rule) holds the entropy of
+    weights summing to less than 1: its replay and /attn rows send the reads (Lreads, reads, spread) null, the rest as
+    it is. Without sinks the two entropies are one: such a trace replays as it is."""
+    from metalscope.livestream import attn_range, replay
+    from metalscope.store import ENTROPY, meta_fields, old_entropy
+    t, path = tracer(), tmp_path / "e.bin"
+    write_request(path, [1, 2, 3, 4, 5, 6], [11, 12, 13, 0], attn=[1, 3], mass=True)
+    entry, tr, _ = file_capture(t, path, asked=("attn",))
+    assert tr.meta["attn_entropy"] == ENTROPY and not old_entropy(tr.meta)
+    toks = lambda: [e for e in replay(tr, t, entry["id"], attn=True) if e["type"] == "token"]   # noqa: E731
+    now = toks()
+    assert all(e["attn"]["reads"] is not None and None not in e["attn"]["Lreads"] for e in now)
+    del tr.meta["attn_entropy"]
+    assert toks() == now                                  # no sinks named: the same entropy
+    base = dict(tr.meta)
+    for older in (dict(model="DeepSeek-V4.1-Flash-Q2"), dict(routing=dict(rule="deepseek_v4"))):
+        tr.meta.clear()
+        tr.meta.update(base, **older)
+        assert old_entropy(tr.meta)
+        then = toks()
+        for a, b in zip(then, now):
+            assert a["attn"]["Lreads"] == [None, None] and a["attn"]["reads"] is None and a["attn"]["spread"] is None
+            assert {k: v for k, v in a["attn"].items() if k not in ("Lreads", "reads", "spread")} == \
+                   {k: v for k, v in b["attn"].items() if k not in ("Lreads", "reads", "spread")}
+    meta = json.loads((Path(entry["path"]) / "meta.json").read_text())
+    assert meta_fields(entry["path"], tokens=False)["old_entropy"] is False
+    rows = attn_range(entry["path"], 5, 8, reads=False)["rows"]
+    assert rows and all(r["reads"] is None and r["Lreads"] == [None, None] and r["L"] for r in rows)
+    meta.pop("attn_entropy")
+    meta["model"] = "DeepSeek-V4.1-Flash"
+    (Path(entry["path"]) / "meta.json").write_text(json.dumps(meta))
+    assert meta_fields(entry["path"], tokens=False)["old_entropy"] is True
+
+
+def test_the_entropy_marker_only_where_the_entropies_are_known_renormalised(tmp_path):
+    """meta attn_entropy is stamped only where the entropies are known to be the keys' renormalised ones: the model has
+    no sinks, or its rows recorded each layer's mass (attn_mass, flag 512). A sink model served by a build without the
+    mass (an older patch: its entropies those of weights summing to less than 1) is saved unmarked (store.old_entropy),
+    and the live feed sends its reads null by the same rule."""
+    from metalscope.livestream import replay
+    from metalscope.store import ENTROPY, old_entropy
+    for model, mass, known in (("DeepSeek-V4.1-Flash", False, False), ("DeepSeek-V4.1-Flash", True, True),
+                               ("Qwen4-35B", False, True)):
+        t, path = tracer(), tmp_path / f"rid-k{int(mass)}{model[0]}.bin"
+        write_request(path, [1, 2, 3, 4, 5, 6], [11, 12, 13, 0], attn=[1, 3], mass=mass)
+        entry, tr, events = file_capture(t, path, asked=("attn",), meta=dict(model=model), attn=True)
+        assert (tr.meta.get("attn_entropy") == ENTROPY) is known and old_entropy(tr.meta) is not known, (model, mass)
+        tokens = [e for e in json.loads(json.dumps(events)) if e["type"] == "token"]
+        assert len(tokens) == 3
+        assert all((e["attn"]["reads"] is not None and None not in e["attn"]["Lreads"]) is known for e in tokens), \
+            (model, mass)
+        assert [e for e in replay(tr, t, entry["id"], attn=True) if e["type"] == "token"] == tokens
+
+
+def test_a_template_reply_token_says_its_kind_on_the_feed(tmp_path):
+    """A reply token whose text is the chat template's (livestream.template_text: a special such as </think> or
+    <|im_end|>) carries ``kind: 0`` on its token event, as the prompt's template tokens do; top reads it instead of a
+    rule of its own. Other tokens carry 4 (the reply's)."""
+    class Specials(Tok):
+        def decode(self, ids):
+            return "".join({12: "</think>", 13: "<|im_end|>"}.get(int(i), f"<{int(i)}>") for i in ids)
+    t = HostedTracer(HOST, "tiny-ds4", Specials(), "qwen4", L, HC, E, K_EXP, N_EXP)
+    path = tmp_path / "k.bin"
+    write_request(path, [1, 2, 3, 4, 5, 6], [11, 12, 13, 0])
+    _, _, events = file_capture(t, path)
+    tokens = [e for e in events if e["type"] == "token"]
+    assert [(e["text"], e.get("kind")) for e in tokens] == [("<11>", 4), ("</think>", 0), ("<|im_end|>", 0)]
+
+
+def test_ds4s_heads_are_saved_sent_replayed_and_served_by_range(tmp_path):
+    """With attn_heads, each row with attention keeps each head's weight at its sources: attn_hw/<layer> [n, H, A]
+    float16 from the prompt's last row (meta attn_hw_from), NaN before; the live feed's attn carries Hn and Hb (each
+    layer's [H, its sources in L], their mean L's weight); the replay sends the same and /attn serves the same rows.
+    At V4.1's 64 heads."""
+    import base64
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from metalscope import middleware, web
+    from metalscope.hosted import proxy
+    from metalscope.livestream import replay
+    H = 64
+    config.save_settings(attn_heads=True)
+    t, path = tracer(), tmp_path / "r.bin"
+    prompt, replies, layers = [1, 2, 3, 4, 5, 6], [11, 12, 13, 0], [1, 3]
+    write_request(path, prompt, replies, attn=layers, heads=H)
+    entry, tr, events = file_capture(t, path, asked=("attn",), attn=True)
+    n, first = len(tr.tokens), len(prompt) - 1
+    assert tr.meta["attn_hw_from"] == first and tr.layers("attn_hw") == layers
+    for j, layer in enumerate(layers):
+        hw = tr.get("attn_hw", layer)
+        assert hw.shape == (n, H, ATTN_A) and hw.dtype == np.float16 and np.isnan(hw[:first]).all()
+        for p in range(first, n):
+            np.testing.assert_array_equal(hw[p], heads_at(p, layers, H)[j])
+    tokens = [e for e in json.loads(json.dumps(events)) if e["type"] == "token"]
+    assert len(tokens) == 3
+    for i, e in enumerate(tokens):
+        a, p = e["attn"], first + i
+        assert a["Hn"] == H and len(a["Hb"]) == len(layers)
+        for j, (pairs, b) in enumerate(zip(a["L"], a["Hb"])):
+            hs = np.frombuffer(base64.b64decode(b), "<f2").reshape(H, -1)
+            assert hs.shape[1] == len(pairs)
+            np.testing.assert_array_equal(hs, heads_at(p, layers, H)[j][:, :len(pairs)])
+            np.testing.assert_allclose(hs.astype(np.float64).mean(0), [w for _, w in pairs], rtol=1e-3)
+    assert [e for e in replay(tr, t, entry["id"], attn=True) if e["type"] == "token"] == tokens
+    app = FastAPI()
+    web.mount(app, proxy.backend_for(HOST))
+    app.dependency_overrides[middleware.local_only] = lambda: None
+    rows = TestClient(app).get(f"/scope/api/traces/{entry['id']}/attn?from=0&to={n}").json()["rows"]
+    assert [r is not None and "Hb" in r for r in rows] == [p >= first for p in range(n)]
+    assert rows[first:first + len(tokens)] == [e["attn"] for e in tokens]
+
+
+def test_ds4s_heads_go_first_at_the_trace_cap(tmp_path, monkeypatch):
+    """At the trace cap the heads' block is dropped first, as on oMLX: the reply is kept whole, meta attn_hw_to is the
+    row where they stopped, and from there the live feed sends no Hb; each head's sink (attn_hmass, Hs) with them."""
+    from metalscope import live
+    calls = []
+    over_cap = TraceManager._over_cap
+
+    def spy(self, rt, nbytes, step, fed, heads=0):
+        calls.append((nbytes, heads, rt.step_pos.get(step)))
+        return over_cap(self, rt, nbytes, step, fed, heads)
+
+    monkeypatch.setattr(TraceManager, "_over_cap", spy)
+    config.save_settings(attn_heads=True)
+    prompt, replies, layers, p2 = [1, 2, 3, 4, 5, 6], [11, 12, 13, 14, 15, 0], [1, 3], 7
+
+    def run(rid):
+        path = tmp_path / f"{rid}.bin"
+        write_request(path, prompt, replies, attn=layers, heads=256, mass=True)
+        _, tr, events = file_capture(tracer(), path, asked=("attn",), attn=True)
+        return tr, [e for e in events if e["type"] == "token"]
+
+    run("whole")
+    # Room for every row's records, and for the heads up to row p2 only (256 heads: most of a row, as V4.1's 64 at 25 sources are).
+    monkeypatch.setattr(live, "TRACE_MAX_BYTES", sum(n - h * (p >= p2) for n, h, p in calls))
+    calls.clear()
+    tr, tokens = run("capped")
+    first, n = len(prompt) - 1, len(tr.tokens)
+    assert "capped" not in tr.meta and n == len(prompt) + len(replies) - 1
+    assert tr.meta["attn_hw_from"] == first and tr.meta["attn_hw_to"] == p2
+    hw = tr.get("attn_hw", layers[0])
+    assert np.isfinite(hw[first:p2]).all() and np.isnan(hw[p2:]).all()
+    assert (tr.get("attn_src", layers[0])[first:] >= 0).any(-1).all()       # the attention itself kept to the end
+    assert [("Hb" in e["attn"]) for e in tokens] == [first + i < p2 for i in range(len(tokens))]
+    hm = tr.get("attn_hmass", layers[0])                    # each head's sink goes with the heads
+    assert np.isfinite(hm[first:p2]).all() and np.isnan(hm[p2:]).all()
+    assert [("Hs" in e["attn"]) for e in tokens] == [first + i < p2 for i in range(len(tokens))]
+
+
+def test_a_stalled_subscribers_queue_is_bounded_by_bytes_too(monkeypatch):
+    """With ds4's heads a token event is ~187 KB: a subscriber that reads none holds about QUEUE_BYTES of them, the
+    newest (the oldest dropped as at QUEUE_MAX), an event without heads counting a kilobyte."""
+    from metalscope import livestream
+    from metalscope.livestream import LiveHub
+    monkeypatch.setattr(livestream, "QUEUE_BYTES", 10 * 21024)
+    hub, loop = LiveHub(), asyncio.new_event_loop()
+    q = hub.subscribe(loop, None, attn=True)
+    for i in range(50):
+        hub.publish(dict(type="token", i=i, attn=dict(Hb=["x" * 10000, "y" * 10000])))
+    got = drain(loop, q)
+    assert [e["i"] for e in got] == list(range(40, 50)) and q.nbytes == 0
+    for i in range(30):
+        hub.publish(dict(type="token", i=i))
+    assert len(drain(loop, q)) == 30
+    loop.close()
+
+
 def test_reader_refuses_another_capture_version(tmp_path):
     """A file from a ds4 built from an older patch (format 5, without the layers' writes): rebuild ds4."""
     path = tmp_path / "r.bin"
@@ -268,19 +565,10 @@ def test_reader_refuses_another_capture_version(tmp_path):
 
 
 def test_a_request_is_saved_as_a_trace_with_every_row_in_place(tmp_path):
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    mgr.register("rid-1", "on", dict(conversation="c1", turn=1, last_user="hi"))
     path = tmp_path / "r.bin"
     prompt, replies = [1, 2, 3, 4, 5, 6], [11, 12, 13, 0]
     lens = write_request(path, prompt, replies)
-    run = Run("rid-1", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    (entry,) = read_index()
-    tr = Trace.load(entry["path"])
+    entry, tr, _ = file_capture(tracer(), path)
     fed = prompt + replies[:-1]
     assert tr.tokens == fed and tr.prompt_len == len(prompt)
     assert entry["experts"] and tr.meta["adapter"] == "ds4"
@@ -302,23 +590,34 @@ def test_a_request_is_saved_as_a_trace_with_every_row_in_place(tmp_path):
     assert entry["replay"] and tr.meta["last_token"] == 0 and "vocab" not in tr.meta
 
 
+def test_a_model_routing_at_some_layers_files_router_records_at_those_alone(tmp_path):
+    """Mistral 5 Nano routes at 28 of its 40 layers (moe_layers): the capture holds -1 / NaN at the others, which are
+    not filed (as an oMLX model's dense layers: no router records there), so the live stream's expert_layers name the
+    layers that route and no token's routing holds a -1 (top drops a token's routing with one)."""
+    t = HostedTracer(HOST, "some-moe", Tok(), "qwen4", L, HC, E, K_EXP, N_EXP, moe_layers=[1, 2, 4])
+    path = tmp_path / "r.bin"
+    prompt, replies = [1, 2, 3, 4, 5, 6], [11, 12, 13, 0]
+    write_request(path, prompt, replies)
+    _, tr, events = file_capture(t, path, experts=True)
+    assert tr.layers("router_ids") == [1, 2, 4] and tr.layers("router_probs") == [1, 2, 4]
+    pos = np.arange(len(tr.tokens))
+    for l in (1, 2, 4):
+        np.testing.assert_array_equal(tr.get("router_ids", l)[:, 0], (pos * 3 + l) % N_EXP)
+    tokens = [e for e in events if e["type"] == "token"]
+    assert tokens and all(e["expert_layers"] == [1, 2, 4] and len(e["experts"]) == 3 * K_EXP and min(e["experts"]) >= 0
+                          for e in tokens)
+
+
 def test_a_requests_attention_is_saved_at_the_rows_that_read_it(tmp_path):
     """Each head row with attention, from the prompt's last on (the rows that chose a reply token; an earlier prompt
     chunk's is not kept) keeps its attention, stacked per
     layer (attn_src / attn_w [n, A], attn_ent [n]) and the layers' mean row (attn_all_src / attn_all_w [n, C],
-    attn_all_ent [n]); the other rows are empty (-1 / NaN); meta attn_layers names the layers."""
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    mgr.register("rid-a", "on", dict(conversation="ca", turn=1))
+    attn_all_ent [n]), the weights as float16; the other rows are empty (-1 / NaN); meta attn_layers names the
+    layers."""
     path = tmp_path / "r.bin"
     prompt, replies, layers = [1, 2, 3, 4, 5, 6], [11, 12, 13, 0], [1, 3]
     write_request(path, prompt, replies, attn=layers)
-    run = Run("rid-a", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, _ = file_capture(tracer(), path)
     n, read = len(prompt) + len(replies) - 1, [5, 6, 7, 8]
     assert tr.meta["attn_layers"] == layers
     assert tr.get("attn_src", 1).shape == (n, ATTN_A) and tr.get("attn_all_src").shape == (n, ATTN_C)
@@ -328,11 +627,42 @@ def test_a_requests_attention_is_saved_at_the_rows_that_read_it(tmp_path):
         src, w, ent, src_all, w_all, ent_all = attn_at(q, layers)
         for j, layer in enumerate(layers):
             np.testing.assert_array_equal(tr.get("attn_src", layer)[q], src[j])
-            np.testing.assert_array_equal(tr.get("attn_w", layer)[q], w[j])
+            np.testing.assert_array_equal(tr.get("attn_w", layer)[q], w[j].astype(np.float16))
             assert tr.get("attn_ent", layer)[q] == ent[j]
         np.testing.assert_array_equal(tr.get("attn_all_src")[q], src_all)
-        np.testing.assert_array_equal(tr.get("attn_all_w")[q], w_all)
+        np.testing.assert_array_equal(tr.get("attn_all_w")[q], w_all.astype(np.float16))
         assert tr.get("attn_all_ent")[q] == ent_all
+
+
+@pytest.mark.parametrize("asked, rows, partial", [
+    (("attn",), (5, 6, 7, 8), None),                                  # whole
+    (("attn",), (), ["ds4-server recorded no attention (its log says why)"]),
+    (("attn",), (3, 5, 6), ["ds4-server recorded attention up to reply token 2 only (its log says why)"]),
+    (("attn",), (5,), ["ds4-server recorded attention up to reply token 1 only (its log says why)"]),
+    (("attn",), (6, 7, 8), None),       # the prompt's last row without (a V4.1 prompt sweep records none), then all
+    ((), (), None),                     # not asked for
+])
+def test_attention_asked_for_and_missing_from_the_reply_saves_the_trace_partial_saying_so(tmp_path, asked, rows,
+                                                                                          partial):
+    """ds4 stops recording attention for the rest of a request when a row's keys are not what it expects (its log
+    says why): a reply with none, or none after some reply token, is saved partial saying so (reply token n: the one
+    the row at the prompt's last position + n - 1 chose)."""
+    config.save_settings(mode="on")
+    mgr, t = TraceManager(), tracer()
+    mgr.tracers[id(t)] = t
+    mgr.register("rid-g", "on", dict(conversation="cg", turn=1))
+    path = tmp_path / "r.bin"
+    prompt, replies, layers = [1, 2, 3, 4, 5, 6], [11, 12, 13, 0], [1, 3]
+    w = ScopeWriter(path, [0, 4, 5], attn=layers)
+    w.prompt(prompt)
+    for pos0, tokens, top in ((0, prompt[:4], 7), (4, prompt[4:], replies[0]),
+                              *((len(prompt) + j, [tok], replies[j + 1]) for j, tok in enumerate(replies[:-1]))):
+        w.attn = layers if pos0 + len(tokens) - 1 in rows else []    # the forward's head row: its last
+        w.step(pos0, tokens, out_top=top)
+    w.end(replies)
+    Run("rid-g", t, path, manager=mgr, asked=asked).finish(True)
+    wait_saved(mgr, 1)
+    assert Trace.load(read_index()[0]["path"]).meta.get("partial") == partial
 
 
 def test_an_attn_subscriber_gets_the_prompt_and_each_tokens_attention_from_the_row_that_chose_it(tmp_path):
@@ -353,12 +683,7 @@ def test_an_attn_subscriber_gets_the_prompt_and_each_tokens_attention_from_the_r
     run.pump()
     run.finish(True)
     wait_saved(mgr, 1)
-    loop.run_until_complete(asyncio.sleep(0.05))
-    got = {}
-    for q in (want, plain):
-        got[q] = []
-        while not q.empty():
-            got[q].append(q.get_nowait())
+    got = {q: drain(loop, q, mgr) for q in (want, plain)}
     events = got[want]
     assert [e["type"] for e in events][:2] == ["start", "prompt"]
     assert events[1]["n"] == 5 and events[1]["tokens"] == [["<0>", 0]] + [[f"<{i}>", 1] for i in (1, 2, 3, 4)]
@@ -368,6 +693,7 @@ def test_an_attn_subscriber_gets_the_prompt_and_each_tokens_attention_from_the_r
         q = len(prompt) - 1 + i                         # the row that chose it
         src, w, ent, src_all, w_all, ent_all = attn_at(q, layers)
         a = e["attn"]
+        w, w_all = w.astype(np.float16), w_all.astype(np.float16)      # the weights as kept (livestream.HALF_KINDS)
         assert a["layers"] == layers and a["top"] == [[int(s), round(float(x), 5)] for s, x in zip(src_all, w_all)]
         assert a["L"] == [[[int(s), round(float(x), 5)] for s, x in zip(sr, wr) if s >= 0] for sr, wr in zip(src, w)]
         assert a["Lreads"] == [round(float(np.exp(h)), 1) for h in ent]
@@ -382,43 +708,22 @@ def test_an_attn_subscriber_gets_the_prompt_and_each_tokens_attention_from_the_r
 
 
 def test_the_live_stream_announces_each_reply_token(tmp_path):
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    loop = asyncio.new_event_loop()
-    q = mgr.hub.subscribe(loop, None)
-    mgr.register("rid-2", "on", dict(conversation="c2", turn=1, client="pi-1"))
     path = tmp_path / "r.bin"
     write_request(path, [1, 2, 3, 4, 5], [11, 12, 13, 0])
-    run = Run("rid-2", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    loop.run_until_complete(asyncio.sleep(0.05))
-    events = []
-    while not q.empty():
-        events.append(q.get_nowait())
+    _, _, events = file_capture(tracer(), path)
     tokens = [e for e in events if e["type"] == "token"]
     assert [e["id"] for e in tokens] == [11, 12, 13] and tokens[0]["p"] == pytest.approx(0.9, abs=1e-3)
     assert tokens[0]["lens"] and tokens[0]["lens_by"] == "logit" and events[-1]["type"] == "end"
-    loop.close()
 
 
 def test_a_replayed_forward_files_only_its_new_rows(tmp_path):
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    mgr.register("rid-3", "on", dict(conversation="c3", turn=1))
     path = tmp_path / "r.bin"
     w = ScopeWriter(path, [0])
     w.prompt([1, 2, 3])
     w.step(0, [1, 2, 3], out_top=9)
     w.step(1, [2, 3, 9], out_top=10)       # replay from position 1: only position 3 is new
     w.end([9, 0])
-    run = Run("rid-3", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, _ = file_capture(tracer(), path)
     assert tr.tokens == [1, 2, 3, 9]
     np.testing.assert_array_equal(tr.get("router_ids", 0)[:, 0], np.arange(4) * 3 % N_EXP)
 
@@ -427,12 +732,6 @@ def test_a_request_that_reused_a_prompt_prefix_keeps_the_whole_prompt_and_record
     """ds4 reused the first 6 prompt rows its session held (an earlier turn read them): the request fed positions 6 .. on.
     The trace holds every prompt token, its records start empty (-1 / NaN) and say where reading began (read_from);
     the prompt's last row still predicts the reply's first token, and the live stream reads the reply as usual."""
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    loop = asyncio.new_event_loop()
-    q = mgr.hub.subscribe(loop, None)
-    mgr.register("rid-p", "on", dict(conversation="cp", turn=2))
     path = tmp_path / "r.bin"
     prompt, replies, N = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [11, 12, 13, 0], 6
     lens = [0, 4, 5]                                    # the layers a ds4 trace's logit lens read: some of L
@@ -442,12 +741,7 @@ def test_a_request_that_reused_a_prompt_prefix_keeps_the_whole_prompt_and_record
     for j, tok in enumerate(replies[:-1]):
         w.step(len(prompt) + j, [tok], out_top=replies[j + 1])
     w.end(replies)
-    run = Run("rid-p", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    (entry,) = read_index()
-    tr = Trace.load(entry["path"])
+    entry, tr, events = file_capture(tracer(), path)
     fed = prompt + replies[:-1]
     assert tr.tokens == fed and tr.prompt_len == len(prompt) and entry["prompt_tokens"] == len(prompt)
     assert tr.meta["read_from"] == N and tr.read_from == N
@@ -461,15 +755,10 @@ def test_a_request_that_reused_a_prompt_prefix_keeps_the_whole_prompt_and_record
         assert np.isnan(sn[:N]).all()
         np.testing.assert_allclose(sn[N:, 0], pos[N:] + l / 10, rtol=1e-6)
     assert (tr.get("input_ids")[:N] == -1).all() and tr.get("input_ids")[N:].tolist() == fed[N:]
-    loop.run_until_complete(asyncio.sleep(0.05))
-    events = []
-    while not q.empty():
-        events.append(q.get_nowait())
     tokens = [e for e in events if e["type"] == "token"]
     assert [e["id"] for e in tokens] == [11, 12, 13] and tokens[0]["p"] == pytest.approx(0.9, abs=1e-3)
     assert tokens[0]["lens"]                                  # the prompt's last row read the reply's first token
     assert [e["read"] for e in events if e["type"] == "prefill"] == [len(prompt) - N - 1]
-    loop.close()
 
 
 def test_a_trace_saved_before_read_from_reads_from_its_start(tmp_path):
@@ -541,10 +830,8 @@ def test_proxy_passes_requests_through_and_traces_a_traced_one(tmp_path):
     ds4's scope options (trace file, lens layers) and is saved as a trace."""
     from fastapi import FastAPI, Request
     from fastapi.responses import StreamingResponse
-    from fastapi.testclient import TestClient
     import httpx
 
-    from metalscope.hosted.proxy import Served, build_app
     from metalscope.live import MANAGER
 
     config.save_settings(mode="off")
@@ -569,31 +856,34 @@ def test_proxy_passes_requests_through_and_traces_a_traced_one(tmp_path):
         return StreamingResponse(sse(), media_type="text/event-stream")
 
     t = tracer("proxy-ds4")
-    MANAGER.tracers[id(t)] = t
-    try:
-        served = Served("proxy-ds4", tmp_path / "x.gguf", "http://ds4", t)
-        app = build_app(served, transport=httpx.ASGITransport(app=fake))
-        with TestClient(app, base_url=PROXY) as client:
-            listed = client.get("/v1/models").json()["data"][0]
-            assert listed["id"] == "proxy-ds4" and listed["max_model_len"] == 32768
-            assert client.get("/scope/api/ds4").json() == dict(name="proxy-ds4", gguf=str(tmp_path / "x.gguf"),
-                                                               upstream="http://ds4")
-            msg = {"model": "proxy-ds4", "stream": True, "messages": [{"role": "user", "content": "hello"}]}
-            r = client.post("/v1/chat/completions", json=msg)
-            assert r.status_code == 200 and b"[DONE]" in r.content and "scope" not in seen[-1]
+    with proxied(t, httpx.ASGITransport(app=fake), tmp_path) as client:
+        listed = client.get("/v1/models").json()["data"][0]
+        assert listed["id"] == "proxy-ds4" and listed["max_model_len"] == 32768
+        assert client.get("/scope/api/ds4").json() == dict(name="proxy-ds4", gguf=str(tmp_path / "x.gguf"),
+                                                           upstream="http://ds4")
+        wrong = client.post("/v1/chat/completions", json={"model": "other-ds4"})
+        assert wrong.status_code == 409 and not seen
+        msg = {"model": "proxy-ds4", "stream": True, "messages": [{"role": "user", "content": "hello"}]}
+        r = client.post("/v1/chat/completions", json=msg)
+        assert r.status_code == 200 and b"[DONE]" in r.content and "scope" not in seen[-1]
+        saved = MANAGER.saved
+        r = client.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on", "X-Scope-Trace-Client": "t1"})
+        assert r.status_code == 200 and b"[DONE]" in r.content
+        scope = seen[-1]["scope"]
+        assert scope["topk"] == 10 and scope["lens"] == t.lens_steps()[config.LENS_STEP_DEFAULT][1] == [0, 2, 3, 5] and scope["trace"].endswith(".bin")
+        assert scope["attn"] == 25                  # attention, every traced request (settings attn: on by default)
+        assert "attn_heads" not in scope            # each head's weight only with settings attn_heads
+        wait_saved(MANAGER, saved + 1)
+        entry = read_index()[0]
+        assert entry["model"] == "proxy-ds4" and entry["client"] == "t1"
+        assert Trace.load(entry["path"]).tokens == [1, 2, 3, 11]
+        for heads in (True, "prompt"):              # "prompt": ds4 records no attention before the prompt's last row
+            config.save_settings(attn_heads=heads)
             saved = MANAGER.saved
-            r = client.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on", "X-Scope-Trace-Client": "t1"})
-            assert r.status_code == 200 and b"[DONE]" in r.content
-            scope = seen[-1]["scope"]
-            assert scope["topk"] == 10 and scope["lens"] == t.lens_steps()[config.LENS_STEP_DEFAULT][1] == [0, 2, 3, 5] and scope["trace"].endswith(".bin")
-            assert scope["attn"] == 25                  # attention, every traced request (settings attn: on by default)
+            assert client.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on"}).status_code == 200
+            assert seen[-1]["scope"]["attn_heads"] is True
             wait_saved(MANAGER, saved + 1)
-            entry = read_index()[0]
-            assert entry["model"] == "proxy-ds4" and entry["client"] == "t1"
-            assert Trace.load(entry["path"]).tokens == [1, 2, 3, 11]
-            assert not list((config.home() / "ds4" / "scope" / "runs").glob("*"))      # the request's files are gone
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+        assert not list((config.home() / "ds4" / "scope" / "runs").glob("*"))      # the request's files are gone
 
 
 def test_through_the_proxy_each_layers_writes_reach_the_trace_and_a_writes_subscriber(tmp_path):
@@ -602,10 +892,8 @@ def test_through_the_proxy_each_layers_writes_reach_the_trace_and_a_writes_subsc
     in order, as on oMLX; a subscriber that did not ask gets none."""
     from fastapi import FastAPI, Request
     from fastapi.responses import StreamingResponse
-    from fastapi.testclient import TestClient
     import httpx
 
-    from metalscope.hosted.proxy import Served, build_app
     from metalscope.live import MANAGER
 
     config.save_settings(mode="off")
@@ -624,12 +912,10 @@ def test_through_the_proxy_each_layers_writes_reach_the_trace_and_a_writes_subsc
         return StreamingResponse(sse(), media_type="text/event-stream")
 
     t = tracer("writes-ds4")
-    MANAGER.tracers[id(t)] = t
     loop = asyncio.new_event_loop()
     want, plain = MANAGER.hub.subscribe(loop, "w1", writes=True), MANAGER.hub.subscribe(loop, "w1", experts=True)
     try:
-        app = build_app(Served("writes-ds4", tmp_path / "x.gguf", "http://ds4", t), transport=httpx.ASGITransport(app=fake))
-        with TestClient(app, base_url=PROXY) as client:
+        with proxied(t, httpx.ASGITransport(app=fake), tmp_path) as client:
             saved = MANAGER.saved
             msg = {"model": "writes-ds4", "stream": True, "messages": [{"role": "user", "content": "hello"}]}
             r = client.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on", "X-Scope-Trace-Client": "w1"})
@@ -641,14 +927,7 @@ def test_through_the_proxy_each_layers_writes_reach_the_trace_and_a_writes_subsc
         pos = np.arange(len(fed))
         for l in range(L):
             np.testing.assert_allclose(tr.get("resid_write_norm", l), write_norm(pos[:, None], l, np.arange(HC)), rtol=1e-6)
-        loop.run_until_complete(asyncio.sleep(0.05))
-        got = {}
-        for q in (want, plain):
-            got[q] = []
-            while not q.empty():
-                e = q.get_nowait()
-                if e["type"] == "token":
-                    got[q].append(e)
+        got = {q: [e for e in drain(loop, q, MANAGER) if e["type"] == "token"] for q in (want, plain)}
         tokens = got[want]
         assert [e["id"] for e in tokens] == [11, 12] and all(e["write_k"] == HC for e in tokens)
         for e, row in zip(tokens, (2, 3)):         # 11 was chosen at the prompt's last row, 12 at 11's
@@ -663,7 +942,6 @@ def test_through_the_proxy_each_layers_writes_reach_the_trace_and_a_writes_subsc
     finally:
         MANAGER.hub.unsubscribe(want)
         MANAGER.hub.unsubscribe(plain)
-        MANAGER.tracers.pop(id(t), None)
         loop.close()
 
 
@@ -672,15 +950,13 @@ def test_two_requests_at_two_lens_steps_ask_ds4_for_two_layer_sets(monkeypatch, 
     """The lens step is the server's setting: each traced request sends ds4 the step's layers (the logit lens's in the
     scope, the J-lens's in the file it names), and its trace saves the step and its decode speed.
     The speed is the stream's: a stand-in ds4-server writes the capture rows at once and streams a token every 40 ms
-    after 0.2 s on the prompt (25 tok/s)."""
+    (25 a second) after 1 s on the prompt, on a clock of the test's own."""
     import json
     import mlx.core as mx
-    from fastapi.testclient import TestClient
     import httpx
 
-    from metalscope import jlens as J
+    from metalscope import jlens as J, live
     from metalscope.hosted import vocab
-    from metalscope.hosted.proxy import Served, build_app
     from metalscope.live import MANAGER
 
     J.save(J.Lens({l: mx.full((E, HC * E), 0.01) for l in range(L)}, dict(checkpoint="steps-ds4")), J.lenses_dir("steps-ds4") / "steps-learned")
@@ -688,7 +964,8 @@ def test_two_requests_at_two_lens_steps_ask_ds4_for_two_layer_sets(monkeypatch, 
     monkeypatch.setattr(vocab, "gguf_rows", lambda gguf, tensor, ids: np.ones((len(ids), E), np.float32))
     monkeypatch.setattr(config, "LENS_SMALL", 2)                # L layers: small would read as many as large
     config.save_settings(mode="on")
-    asked = {}
+    asked, now = {}, [0.0]
+    monkeypatch.setattr(live.time, "perf_counter", lambda: now[0])       # what the relayed pieces are timed by
 
     async def chat(request: httpx.Request):
         body = json.loads(request.content)
@@ -705,60 +982,55 @@ def test_two_requests_at_two_lens_steps_ask_ds4_for_two_layer_sets(monkeypatch, 
 
         async def sse():
             yield b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'      # before the prompt is read
-            await asyncio.sleep(0.2)
+            now[0] += 1.0                                                       # left out of the speed: with it, 8 a second
             for j in range(13):                                                 # 11..23; the stop token 0 is not sent
-                if j:
-                    await asyncio.sleep(0.04)
+                now[0] += 0.04 if j else 0
                 yield b'data: {"choices":[{"delta":{"content":"w"}}]}\n\n'
             yield b"data: [DONE]\n\n"
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse())
 
     t = HostedTracer(HOST, "steps-ds4", Tok(), "qwen4", L, HC, E, K_EXP, N_EXP, gguf=Path("x.gguf"))
     t.install(None)
-    MANAGER.tracers[id(t)] = t
-    try:
-        app = build_app(Served("steps-ds4", tmp_path / "x.gguf", "http://ds4", t), transport=httpx.MockTransport(chat))
-        steps = t.lens_steps()
-        assert len(steps) == 3 and steps[0][0] != steps[2][0]
-        with TestClient(app, base_url=PROXY, client=("127.0.0.1", 50000)) as client:     # the /scope routes: this machine
-            for k, step in enumerate((0, 2)):
-                saved = MANAGER.saved
-                r = client.post("/scope/api/lens/layers", json=dict(step=step))
-                assert r.status_code == 200 and r.json()["at"] == step, r.text
-                assert client.post("/v1/chat/completions", json={"model": "steps-ds4", "messages": [
-                    {"role": "user", "content": f"turn {k}"}]}).status_code == 200
-                wait_saved(MANAGER, saved + 1)
-            by = {e["title"]: e for e in read_index()[:2]}
-            for k, (step, name) in enumerate([(0, "small"), (2, "large")]):
-                e = by[f"turn {k}"]
-                assert asked[f"turn {k}"] == (steps[step][0], steps[step][1])
-                assert e["lens_step"] == name and e["lens_layers"] == len(steps[step][0]) and e["decode_tps"] == pytest.approx(25.0, rel=0.15)
-            got = client.get("/scope/api/lens/layers", params=dict(model="steps-ds4")).json()
-            assert got["at"] == 2 and [s["n"] for s in got["steps"]] == [len(j) for j, _ in steps]
-            assert [s["name"] for s in got["steps"]] == ["small", "medium", "large"]
-            assert got["steps"][2]["replies"] == 1 and got["steps"][2]["tps"] == by["turn 1"]["decode_tps"]
-            assert got["steps"][1]["tps"] is None
-            bad = client.post("/scope/api/lens/layers", json=dict(step=3))
-            assert bad.status_code == 400 and bad.json()["detail"] == "step must be 0 to 2, or -1 (off)"
-            assert client.post("/scope/api/lens/layers", json=dict(step="large")).status_code == 400, "the index, not the name"
-            from metalscope import jlens
-            assert t.lens is not None and got["edit_band"] == list(jlens.workspace_band(L))      # where the word edit acts
-            # A step's speed: the mean of the newest 5 unsteered replies read at it.
-            from metalscope.store import append_index
-            for k, tps in enumerate([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 99.0]):
-                (tmp_path / f"t{k}").mkdir()
-                append_index(dict(id=f"t{k}", path=str(tmp_path / f"t{k}"), time=time.time() + 10 + k, model="steps-ds4", lens_step="medium",
-                                  lens_layers=len(steps[1][0]), decode_tps=tps, steer="joy 0.3" if tps == 99.0 else None))
-            # Not this size's: read at an index of the five steps before; "medium" at the sizes before (another count);
-            # "medium" saved without a count.
-            for name, step, n in [("old", 1, None), ("older-medium", "medium", len(steps[1][0]) + 3), ("uncounted", "medium", None)]:
-                (tmp_path / name).mkdir()
-                append_index(dict(id=name, path=str(tmp_path / name), time=time.time() + 20, model="steps-ds4", lens_step=step,
-                                  lens_layers=n, decode_tps=5.0))
-            s1 = client.get("/scope/api/lens/layers", params=dict(model="steps-ds4")).json()["steps"][1]
-            assert s1 == dict(name="medium", n=len(steps[1][0]), layers=sorted({*steps[1][0], *steps[1][1]}), tps=40.0, replies=5)       # 20-60, newest first
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+    steps = t.lens_steps()
+    assert len(steps) == 3 and steps[0][0] != steps[2][0]
+    # From this machine: the /scope routes are its own.
+    with proxied(t, httpx.MockTransport(chat), tmp_path, client=("127.0.0.1", 50000)) as client:
+        for k, step in enumerate((0, 2)):
+            saved = MANAGER.saved
+            r = client.post("/scope/api/lens/layers", json=dict(step=step))
+            assert r.status_code == 200 and r.json()["at"] == step, r.text
+            assert client.post("/v1/chat/completions", json={"model": "steps-ds4", "messages": [
+                {"role": "user", "content": f"turn {k}"}]}).status_code == 200
+            wait_saved(MANAGER, saved + 1)
+        by = {e["title"]: e for e in read_index()[:2]}
+        for k, (step, name) in enumerate([(0, "small"), (2, "large")]):
+            e = by[f"turn {k}"]
+            assert asked[f"turn {k}"] == (steps[step][0], steps[step][1])
+            assert e["lens_step"] == name and e["lens_layers"] == len(steps[step][0]) and e["decode_tps"] == 25.0
+        got = client.get("/scope/api/lens/layers", params=dict(model="steps-ds4")).json()
+        assert got["at"] == 2 and [s["n"] for s in got["steps"]] == [len(j) for j, _ in steps]
+        assert [s["name"] for s in got["steps"]] == ["small", "medium", "large"]
+        assert got["steps"][2]["replies"] == 1 and got["steps"][2]["tps"] == by["turn 1"]["decode_tps"]
+        assert got["steps"][1]["tps"] is None
+        bad = client.post("/scope/api/lens/layers", json=dict(step=3))
+        assert bad.status_code == 400 and bad.json()["detail"] == "step must be 0 to 2, or -1 (off)"
+        assert client.post("/scope/api/lens/layers", json=dict(step="large")).status_code == 400, "the index, not the name"
+        from metalscope import jlens
+        assert t.lens is not None and got["edit_band"] == list(jlens.workspace_band(L))      # where the word edit acts
+        # A step's speed: the mean of the newest 5 unsteered replies read at it.
+        from metalscope.store import append_index
+        for k, tps in enumerate([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 99.0]):
+            (tmp_path / f"t{k}").mkdir()
+            append_index(dict(id=f"t{k}", path=str(tmp_path / f"t{k}"), time=time.time() + 10 + k, model="steps-ds4", lens_step="medium",
+                              lens_layers=len(steps[1][0]), decode_tps=tps, steer="joy 0.3" if tps == 99.0 else None))
+        # Not this size's: read at an index of the five steps before; "medium" at the sizes before (another count);
+        # "medium" saved without a count.
+        for name, step, n in [("old", 1, None), ("older-medium", "medium", len(steps[1][0]) + 3), ("uncounted", "medium", None)]:
+            (tmp_path / name).mkdir()
+            append_index(dict(id=name, path=str(tmp_path / name), time=time.time() + 20, model="steps-ds4", lens_step=step,
+                              lens_layers=n, decode_tps=5.0))
+        s1 = client.get("/scope/api/lens/layers", params=dict(model="steps-ds4")).json()["steps"][1]
+        assert s1 == dict(name="medium", n=len(steps[1][0]), layers=sorted({*steps[1][0], *steps[1][1]}), tps=40.0, replies=5)       # 20-60, newest first
 
 
 @pytest.mark.mlx
@@ -768,12 +1040,10 @@ def test_with_the_lenses_off_ds4_is_asked_for_no_lens_and_the_trace_keeps_routin
     refused. Started again while off, the J-lens files are kept (+ reads one again unwritten)."""
     import json
     import mlx.core as mx
-    from fastapi.testclient import TestClient
     import httpx
 
     from metalscope import jlens as J
     from metalscope.hosted import proxy, vocab
-    from metalscope.hosted.proxy import Served, build_app
     from metalscope.live import MANAGER
     from metalscope.store import Trace
 
@@ -801,12 +1071,10 @@ def test_with_the_lenses_off_ds4_is_asked_for_no_lens_and_the_trace_keeps_routin
 
     t = HostedTracer(HOST, "off-ds4", Tok(), "qwen4", L, HC, E, K_EXP, N_EXP, gguf=Path("x.gguf"))
     t.install(None)
-    MANAGER.tracers[id(t)] = t
     loop = asyncio.new_event_loop()
     q = MANAGER.hub.subscribe(loop, None, experts=True, lens=True)
     try:
-        app = build_app(Served("off-ds4", tmp_path / "x.gguf", "http://ds4", t), transport=httpx.MockTransport(chat))
-        with TestClient(app, base_url=PROXY, client=("127.0.0.1", 50000)) as client:
+        with proxied(t, httpx.MockTransport(chat), tmp_path, client=("127.0.0.1", 50000)) as client:
             assert client.post("/scope/api/lens/layers", json=dict(step=-2)).status_code == 400
             r = client.post("/scope/api/lens/layers", json=dict(step=config.LENS_OFF))
             assert r.status_code == 200 and r.json()["at"] == config.LENS_OFF and len(r.json()["steps"]) == config.LENS_STEPS
@@ -819,18 +1087,13 @@ def test_with_the_lenses_off_ds4_is_asked_for_no_lens_and_the_trace_keeps_routin
         e = read_index()[0]
         assert e["lens_step"] == "off"
         assert "router_ids" in Trace.load(e["path"]).kinds()
-        loop.run_until_complete(asyncio.sleep(0.05))
-        events = []
-        while not q.empty():
-            events.append(q.get_nowait())
-        tokens = [e for e in events if e["type"] == "token"]
+        tokens = [e for e in drain(loop, q, MANAGER) if e["type"] == "token"]
         assert [e["id"] for e in tokens] == [11, 12, 13, 14]
         assert all(e["p"] is not None for e in tokens) and not any(e.get("lens") for e in tokens)
         assert sum(bool(e.get("experts")) for e in tokens) >= 3
     finally:
         MANAGER.hub.unsubscribe(q)
         loop.close()
-        MANAGER.tracers.pop(id(t), None)
     # Started again while off: no J-lens file named, none removed.
     kept = config.home() / "ds4" / "scope" / "jlens-off-learned-abc.bin"
     kept.parent.mkdir(parents=True, exist_ok=True)
@@ -838,10 +1101,7 @@ def test_with_the_lenses_off_ds4_is_asked_for_no_lens_and_the_trace_keeps_routin
     monkeypatch.setattr(ds4_host, "model_shape", lambda gguf: dict(family="qwen4", n_layer=L, n_hc=HC, n_embd=E, k=K_EXP, n_expert=N_EXP))
     monkeypatch.setattr(vocab, "tokenizer_for", lambda gguf, cache: Tok())
     served = proxy.make_served(HOST, Path("x.gguf"), "off-ds4", "http://ds4")
-    try:
-        assert served.tracer.lens_step == config.LENS_OFF and served.tracer.jlens_file() is None and kept.exists()
-    finally:
-        MANAGER.tracers.pop(id(served.tracer), None)
+    assert served.tracer.lens_step == config.LENS_OFF and served.tracer.jlens_file() is None and kept.exists()
 
 
 @pytest.mark.mlx
@@ -862,28 +1122,24 @@ def test_the_proxy_starts_on_the_saved_lens_step_and_keeps_only_its_j_lens_file(
     stale.parent.mkdir(parents=True, exist_ok=True)
     stale.write_bytes(b"x")
     served = proxy.make_served(HOST, Path("x.gguf"), "keep-ds4", "http://ds4")
-    try:
-        t = served.tracer
-        kept = t.jlens_file()
-        assert t.lens_step == 2 and not stale.exists() and kept.exists()
-        assert struct.unpack_from("<I", kept.read_bytes(), 12)[0] == len(t.lens_steps()[2][0])
-        stamp = kept.stat().st_mtime_ns
-        MANAGER.tracers.pop(id(t), None)
-        again = proxy.make_served(HOST, Path("x.gguf"), "keep-ds4", "http://ds4")
-        assert again.tracer.jlens_file() == kept and kept.stat().st_mtime_ns == stamp
-        MANAGER.tracers.pop(id(again.tracer), None)
-    finally:
-        MANAGER.tracers.pop(id(served.tracer), None)
+    t = served.tracer
+    kept = t.jlens_file()
+    assert t.lens_step == 2 and not stale.exists() and kept.exists()
+    assert struct.unpack_from("<I", kept.read_bytes(), 12)[0] == len(t.lens_steps()[2][0])
+    stamp = kept.stat().st_mtime_ns
+    MANAGER.tracers.pop(id(t))
+    again = proxy.make_served(HOST, Path("x.gguf"), "keep-ds4", "http://ds4")
+    assert again.tracer.jlens_file() == kept and kept.stat().st_mtime_ns == stamp
 
 
 def test_ds4_serve_gives_ds4_server_what_follows_the_dashes(monkeypatch, tmp_path):
     from metalscope import cli
-    from metalscope.ds4 import proxy
+    from metalscope.hosted import proxy
     (tmp_path / "metal").mkdir()
     (tmp_path / "ds4-server").write_text("x")
     monkeypatch.setenv("METALSCOPE_DS4_DIR", str(tmp_path))       # a build, wherever this runs
     got = {}
-    monkeypatch.setattr(proxy, "serve", lambda gguf, name, port, ds4_dir, ds4_port, extra: got.update(
+    monkeypatch.setattr(proxy, "serve", lambda host, gguf, name, port, ds4_dir, ds4_port, extra: got.update(
         gguf=str(gguf), name=name, port=port, extra=extra))
     cli.main(["ds4", "serve", "m.gguf", "--name", "n-ds4", "--port", "9001", "--", "--ctx", "8192", "--name", "x"])
     assert got == dict(gguf="m.gguf", name="n-ds4", port=9001, extra=["--ctx", "8192", "--name", "x"])
@@ -894,12 +1150,6 @@ def test_ds4_serve_gives_ds4_server_what_follows_the_dashes(monkeypatch, tmp_pat
 def test_an_mtp_verify_files_each_kept_row_as_a_reply_token(tmp_path):
     """A verify forward fed two tokens and kept both (R = 2 head rows): each row is its own step with its own
     prediction, in the trace and in the live stream."""
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    loop = asyncio.new_event_loop()
-    q = mgr.hub.subscribe(loop, None)
-    mgr.register("rid-v", "on", dict(conversation="cv", turn=1))
     path = tmp_path / "r.bin"
     w = ScopeWriter(path, [0, 5])
     w.prompt([1, 2, 3])
@@ -907,32 +1157,17 @@ def test_an_mtp_verify_files_each_kept_row_as_a_reply_token(tmp_path):
     w.step(3, [11, 12], out_top=[12, 13], head_rows=2)   # verify of 11 and the draft 12, both kept
     w.step(5, [13], out_top=0)
     w.end([11, 12, 13, 0])
-    run = Run("rid-v", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, events = file_capture(tracer(), path)
     assert tr.tokens == [1, 2, 3, 11, 12, 13]
     rn = tr.get("resid_norm", 2)
     assert np.isnan(rn[:2]).all() and rn[2:].tolist() == [3.0, 3.0, 4.0, 3.0]     # verify rows r = 0, 1
-    loop.run_until_complete(asyncio.sleep(0.05))
-    events = []
-    while not q.empty():
-        events.append(q.get_nowait())
     # Each row its own prediction: every token announced was the top of the row before it.
     assert [(e["id"], e["p"]) for e in events if e["type"] == "token"] == [(11, 0.9), (12, 0.9), (13, 0.9)]
-    loop.close()
 
 
 def test_every_kept_row_of_an_mtp_verify_keeps_its_attention(tmp_path):
     """Verifies keeping two rows (R = 2) and three (R = 3) carry each kept row's attention (STEP flag 128, NR = R):
     every reply token, in the trace and in the live stream, has the attention of the row that chose it."""
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    loop = asyncio.new_event_loop()
-    q = mgr.hub.subscribe(loop, None, attn=True)
-    mgr.register("rid-m", "on", dict(conversation="cm", turn=1))
     path, layers = tmp_path / "r.bin", [1, 3]
     w = ScopeWriter(path, [0], attn=layers)
     w.prompt([1, 2, 3])
@@ -941,35 +1176,23 @@ def test_every_kept_row_of_an_mtp_verify_keeps_its_attention(tmp_path):
     w.step(5, [13, 14, 15], out_top=[14, 15, 16], head_rows=3)
     w.step(8, [16], out_top=0)
     w.end([11, 12, 13, 14, 15, 16, 0])
-    run = Run("rid-m", t, path, manager=mgr, asked=("attn",))
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, events = file_capture(tracer(), path, asked=("attn",), attn=True)
     assert np.nonzero(np.isfinite(tr.get("attn_all_ent")))[0].tolist() == list(range(2, 9))
     for p in range(2, 9):
         src, _, ent, src_all, _, _ = attn_at(p, layers)
         np.testing.assert_array_equal(tr.get("attn_src", 3)[p], src[1])
         np.testing.assert_array_equal(tr.get("attn_all_src")[p], src_all)
         assert tr.get("attn_ent", 1)[p] == ent[0]
-    loop.run_until_complete(asyncio.sleep(0.05))
-    events = []
-    while not q.empty():
-        events.append(q.get_nowait())
     tokens = [e for e in events if e["type"] == "token"]
     assert [e["id"] for e in tokens] == [11, 12, 13, 14, 15, 16]
     for i, e in enumerate(tokens):
         src_all, w_all = attn_at(2 + i, layers)[3:5]
-        assert e["attn"]["top"] == [[int(s), round(float(x), 5)] for s, x in zip(src_all, w_all) if s >= 0]
-    loop.close()
+        assert e["attn"]["top"] == [[int(s), round(float(x), 5)] for s, x in zip(src_all, w_all.astype(np.float16))
+                                    if s >= 0]
 
 
 def test_rows_fed_again_after_a_rewind_replace_the_dropped_ones(tmp_path):
     """The server dropped a verify's second row (RWND) and fed another token there: the trace holds the new row."""
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    mgr.register("rid-w", "on", dict(conversation="cw", turn=1))
     path = tmp_path / "r.bin"
     w = ScopeWriter(path, [0])
     w.prompt([1, 2, 3])
@@ -978,11 +1201,7 @@ def test_rows_fed_again_after_a_rewind_replace_the_dropped_ones(tmp_path):
     w.rec(b"RWND", struct.pack("<I", 4))
     w.step(4, [99], out_top=0)
     w.end([11, 99, 0])
-    run = Run("rid-w", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, _ = file_capture(tracer(), path)
     assert tr.tokens == [1, 2, 3, 11, 99]
     assert tr.get("input_ids").tolist() == [1, 2, 3, 11, 99]
     np.testing.assert_array_equal(tr.get("router_ids", 0)[:, 0], np.arange(5) * 3 % N_EXP)
@@ -991,10 +1210,6 @@ def test_rows_fed_again_after_a_rewind_replace_the_dropped_ones(tmp_path):
 def test_text_the_server_inserts_into_the_reply_is_part_of_it(tmp_path):
     """An invalid tool call: ds4 dropped the unfed stop token, fed a tool-error suffix (SUFX) and decoded on. The
     reply as recorded is the one fed, so every row stays in place, and the trace says where the inserted text is."""
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    mgr.register("rid-s", "on", dict(conversation="cs", turn=1))
     path = tmp_path / "r.bin"
     w = ScopeWriter(path, [0])
     w.prompt([1, 2, 3])
@@ -1004,11 +1219,7 @@ def test_text_the_server_inserts_into_the_reply_is_part_of_it(tmp_path):
     w.step(4, [50, 51], out_top=13)
     w.step(6, [13], out_top=0)
     w.end([11, 50, 51, 13, 0])
-    run = Run("rid-s", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, _ = file_capture(tracer(), path)
     assert tr.tokens == [1, 2, 3, 11, 50, 51, 13] and tr.get("input_ids").tolist() == tr.tokens
     assert tr.meta["inserted"] == [[4, 2]]
     np.testing.assert_array_equal(tr.get("router_ids", 0)[:, 0], np.arange(7) * 3 % N_EXP)   # every row in place
@@ -1017,10 +1228,8 @@ def test_text_the_server_inserts_into_the_reply_is_part_of_it(tmp_path):
 def test_the_proxy_traces_anthropic_messages_and_responses(tmp_path):
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
-    from fastapi.testclient import TestClient
     import httpx
 
-    from metalscope.hosted.proxy import Served, build_app
     from metalscope.live import MANAGER
 
     config.save_settings(mode="off")
@@ -1036,23 +1245,18 @@ def test_the_proxy_traces_anthropic_messages_and_responses(tmp_path):
         return JSONResponse({"ok": True})
 
     t = tracer("proxy-ds4b")
-    MANAGER.tracers[id(t)] = t
-    try:
-        app = build_app(Served("proxy-ds4b", tmp_path / "x.gguf", "http://ds4", t), transport=httpx.ASGITransport(app=fake))
-        with TestClient(app, base_url=PROXY) as client:
-            saved = MANAGER.saved
-            on = {"X-Scope-Trace": "on"}
-            r = client.post("/v1/messages", headers=on, json={
-                "model": "proxy-ds4b", "system": "be brief", "max_tokens": 8,
-                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]})
-            assert r.status_code == 200 and seen["messages"]["scope"]["trace"].endswith(".bin")
-            r = client.post("/v1/responses", headers=on, json={"model": "proxy-ds4b", "input": "hi there"})
-            assert r.status_code == 200 and "trace" in seen["responses"]["scope"]
-            wait_saved(MANAGER, saved + 2)
-            titles = {e["title"] for e in read_index()[:2]}
-            assert titles == {"hello", "hi there"}
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+    with proxied(t, httpx.ASGITransport(app=fake), tmp_path) as client:
+        saved = MANAGER.saved
+        on = {"X-Scope-Trace": "on"}
+        r = client.post("/v1/messages", headers=on, json={
+            "model": "proxy-ds4b", "system": "be brief", "max_tokens": 8,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]})
+        assert r.status_code == 200 and seen["messages"]["scope"]["trace"].endswith(".bin")
+        r = client.post("/v1/responses", headers=on, json={"model": "proxy-ds4b", "input": "hi there"})
+        assert r.status_code == 200 and "trace" in seen["responses"]["scope"]
+        wait_saved(MANAGER, saved + 2)
+        titles = {e["title"] for e in read_index()[:2]}
+        assert titles == {"hello", "hi there"}
 
 
 @pytest.mark.mlx
@@ -1062,15 +1266,10 @@ def test_the_j_lens_reaches_the_live_stream(tmp_path):
 
     from metalscope import jlens as J
 
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
+    t = tracer()
     lens = J.Lens({0: mx.zeros((E, HC * E)), 3: mx.zeros((E, HC * E)), 4: mx.zeros((E, HC * E))})
     t.lens = J.LensSetup(lens, name="tiny-lens")
     t._loaded = True                      # set by hand: install() would read them from the (empty) home
-    mgr.tracers[id(t)] = t
-    loop = asyncio.new_event_loop()
-    q = mgr.hub.subscribe(loop, None, lens=True)
-    mgr.register("rid-m", "on", dict(conversation="cm", turn=1))
     path = tmp_path / "r.bin"
     w = ScopeWriter(path, [0, 5], jlens=[0, 4])
     w.prompt([1, 2, 3])
@@ -1078,19 +1277,11 @@ def test_the_j_lens_reaches_the_live_stream(tmp_path):
     w.step(3, [11], out_top=12)
     w.step(4, [12], out_top=0)
     w.end([11, 12, 0])
-    run = Run("rid-m", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    loop.run_until_complete(asyncio.sleep(0.05))
-    events = []
-    while not q.empty():
-        events.append(q.get_nowait())
+    _, _, events = file_capture(t, path, lens=True)
     tokens = [e for e in events if e["type"] == "token"]
     assert [e["id"] for e in tokens] == [11, 12]
     first = tokens[0]                                         # read on the row before it: position 2
     assert first["lens_by"] == "jlens" and first["lens"][-1][:2] == [4, 104] and first["lens10"]
-    loop.close()
 
 
 @pytest.mark.mlx
@@ -1148,12 +1339,6 @@ def test_a_ds4_lens_replaced_on_disk_is_written_for_ds4_once_it_is_read_again():
 def test_mtp_verify_rows_and_an_unknown_record_leave_the_reply_tokens(tmp_path):
     """Qwen3.8's MTP on ds4: the verify at 3 keeps 11 and 12, and the model's own 14 is fed at 5. A record with a tag
     the reader does not know is skipped by its length, so the trace and the live stream hold the reply tokens."""
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    loop = asyncio.new_event_loop()
-    q = mgr.hub.subscribe(loop, None)
-    mgr.register("rid-d", "on", dict(conversation="cd", turn=1))
     path = tmp_path / "r.bin"
     w = ScopeWriter(path, [0])
     w.prompt([1, 2, 3])
@@ -1162,22 +1347,12 @@ def test_mtp_verify_rows_and_an_unknown_record_leave_the_reply_tokens(tmp_path):
     w.step(3, [11, 12], out_top=[12, 14], head_rows=2)     # the verify's kept rows
     w.step(5, [14], out_top=0)
     w.end([11, 12, 14, 0])
-    run = Run("rid-d", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, events = file_capture(tracer(), path)
     assert tr.tokens == [1, 2, 3, 11, 12, 14]
     assert not any(k.startswith("mtp") for k in [*tr.kinds(), *tr.meta])
-    loop.run_until_complete(asyncio.sleep(0.05))
-    tokens = []
-    while not q.empty():
-        e = q.get_nowait()
-        if e["type"] == "token":
-            tokens.append(e)
+    tokens = [e for e in events if e["type"] == "token"]
     assert [e["id"] for e in tokens] == [11, 12, 14]
     assert not any(k.startswith("mtp") for e in tokens for k in e)
-    loop.close()
 
 
 @pytest.mark.mlx
@@ -1217,38 +1392,35 @@ def test_the_ds4_proxy_refuses_by_capability_and_says_what_it_serves(monkeypatch
     MANAGER.tracers[id(t)] = t
     started = []
     monkeypatch.setattr(spawn, "learn", lambda *a, **k: started.append(a + tuple(k.values())) or dict(job="x-1", pid=1))
-    try:
-        app = FastAPI()
-        web.mount(app, proxy.backend_for(HOST))
-        app.dependency_overrides[middleware._local_only] = lambda: None
-        with TestClient(app) as client:
-            for path in ("/scope/api/lens/learn",):
-                r = client.post(path, json={"model": "proxy-ds4c"})
-                assert r.status_code == 409 and "loads its own copy" in r.json()["detail"], path
-                assert "not available on this server" in r.json()["detail"] and "ds4" not in r.json()["detail"]
-            # /concept learn measures the served model here (measure_served), asking this server.
-            r = client.post("/scope/api/concept/learn", json={"name": "x", "description": "y", "model": "proxy-ds4c"})
-            assert r.status_code == 200 and started == [("x", "y", "proxy-ds4c", None, "ds4", "http://testserver:80", None)]
-            # concept delete is the same route here (nothing of x on this checkpoint: 404, not a missing route's).
-            r = client.post("/scope/api/concept/delete", json={"name": "x", "model": "proxy-ds4c"})
-            assert r.status_code == 404 and r.json()["detail"] == "x has nothing on proxy-ds4c"
-            r = client.post("/scope/api/steer/words", json={"name": "w", "words": ["cat"], "model": "proxy-ds4c"})
-            assert r.status_code == 400 and "no Jacobian lens" in r.json()["detail"]        # served here, given a lens
-            monkeypatch.setattr(web, "_BOOT", web.code_stamp())          # the code it runs is the code installed
-            st = client.get("/scope/api/status").json()
-            assert (st["engine"], st["caps"]) == ("ds4", ["edit_at", "measure_served", "token_prompts"])
-            assert st["stale"] is None
-            # The package's source changed on disk since the proxy started (web.code_stamp): its restart.
-            monkeypatch.setattr(web, "_BOOT", web._BOOT + 1)
-            assert client.get("/scope/api/status").json()["stale"] == "metalscope ds4 stop, then metalscope ds4"
-            # Each model's flags: run on its family on ds4 (models.TESTED), and the edit (edit_at): as `metalscope
-            # status` lists a ds4 model not served (Host.chat_format), so Pi's dock reads the same either way.
-            assert st["chat"] == {"proxy-ds4c": dict(reasoning=True, thinking_format="qwen-chat-template", tested=True, edit=True)}
-            assert st["chat"]["proxy-ds4c"] == HOST.chat_format("qwen4")
-            t.family = "qwen5"                                               # a family never run here: marked, not refused
-            assert client.get("/scope/api/status").json()["chat"]["proxy-ds4c"]["tested"] is False
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+    app = FastAPI()
+    web.mount(app, proxy.backend_for(HOST))
+    app.dependency_overrides[middleware.local_only] = lambda: None
+    with TestClient(app) as client:
+        for path in ("/scope/api/lens/learn",):
+            r = client.post(path, json={"model": "proxy-ds4c"})
+            assert r.status_code == 409 and "loads its own copy" in r.json()["detail"], path
+            assert "not available on this server" in r.json()["detail"] and "ds4" not in r.json()["detail"]
+        # concept learn measures the served model here (measure_served), asking this server.
+        r = client.post("/scope/api/concept/learn", json={"name": "x", "description": "y", "model": "proxy-ds4c"})
+        assert r.status_code == 200 and started == [("x", "y", "proxy-ds4c", None, "ds4", "http://testserver:80", None)]
+        # concept delete is the same route here (nothing of x on this checkpoint: 404, not a missing route's).
+        r = client.post("/scope/api/concept/delete", json={"name": "x", "model": "proxy-ds4c"})
+        assert r.status_code == 404 and r.json()["detail"] == "x has nothing on proxy-ds4c"
+        r = client.post("/scope/api/steer/words", json={"name": "w", "words": ["cat"], "model": "proxy-ds4c"})
+        assert r.status_code == 400 and "no J-lens" in r.json()["detail"]        # served here, given a lens
+        monkeypatch.setattr(web, "_BOOT", web.code_stamp())          # the code it runs is the code installed
+        st = client.get("/scope/api/status").json()
+        assert (st["engine"], st["caps"]) == ("ds4", ["edit_at", "measure_served", "token_prompts"])
+        assert st["stale"] is None
+        # The package's source changed on disk since the proxy started (web.code_stamp): its restart.
+        monkeypatch.setattr(web, "_BOOT", web._BOOT + 1)
+        assert client.get("/scope/api/status").json()["stale"] == "metalscope ds4 stop, then metalscope ds4"
+        # Each model's flags: run on its family on ds4 (models.TESTED), and the edit (edit_at): as `metalscope
+        # status` lists a ds4 model not served (Host.chat_format), so top reads the same either way.
+        assert st["chat"] == {"proxy-ds4c": dict(reasoning=True, thinking_format="qwen-chat-template", tested=True, edit=True)}
+        assert st["chat"]["proxy-ds4c"] == HOST.chat_format("qwen4")
+        t.family = "qwen5"                                               # a family never run here: marked, not refused
+        assert client.get("/scope/api/status").json()["chat"]["proxy-ds4c"]["tested"] is False
 
 
 @pytest.mark.mlx
@@ -1280,24 +1452,21 @@ def test_a_typed_word_gets_its_lens_direction_on_ds4_from_the_ggufs_head(monkeyp
     mx.eval(list(jac.values()))                                    # no lazy arrays across threads
     t.lens = J.LensSetup(J.Lens(jac), name="tiny-lens")
     MANAGER.tracers[id(t)] = t
-    try:
-        app = FastAPI()
-        web.mount(app, proxy.backend_for(HOST))
-        app.dependency_overrides[middleware._local_only] = lambda: None
-        with TestClient(app) as client:
-            r = client.post("/scope/api/steer/words", json={"name": "soccer", "words": ["soccer"], "model": "word-ds4"})
-            assert r.status_code == 200, r.text
-            assert r.json() == dict(name="soccer", model="word-ds4", layers=[2, 3], words=["soccer"], cut=[],
-                                    band=list(J.workspace_band(L)))
-            r = client.post("/scope/api/steer/words", json={"name": "pineapple", "words": ["pineapple"], "model": "word-ds4"})
-            assert r.json()["cut"] == ["pineapple"]
-        assert asked[0] == (Path("x.gguf"), "output.weight", [6])
-        vec = vectors.load_vector("word-ds4", "soccer")
-        assert vec.meta["hc_count"] == HC
-        want = np.array(J.concept_vectors(t.lens.lens, 2, mx.array(rows(None, None, [6])), None)).sum(0)
-        np.testing.assert_allclose(vec.vectors[2], vectors.unit(want), atol=1e-6)
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+    app = FastAPI()
+    web.mount(app, proxy.backend_for(HOST))
+    app.dependency_overrides[middleware.local_only] = lambda: None
+    with TestClient(app) as client:
+        r = client.post("/scope/api/steer/words", json={"name": "soccer", "words": ["soccer"], "model": "word-ds4"})
+        assert r.status_code == 200, r.text
+        assert r.json() == dict(name="soccer", model="word-ds4", layers=[2, 3], words=["soccer"], cut=[],
+                                band=list(J.workspace_band(L)))
+        r = client.post("/scope/api/steer/words", json={"name": "pineapple", "words": ["pineapple"], "model": "word-ds4"})
+        assert r.status_code == 400 and "pineapple: more than one token" in r.json()["detail"]
+    assert asked[0] == (Path("x.gguf"), "output.weight", [6])
+    vec = vectors.load_vector("word-ds4", "soccer")
+    assert vec.meta["hc_count"] == HC
+    want = np.array(J.concept_vectors(t.lens.lens, 2, mx.array(rows(None, None, [6])), None)).sum(0)
+    np.testing.assert_allclose(vec.vectors[2], vectors.unit(want), atol=1e-6)
 
 
 def test_the_proxy_sends_ds4_a_removal_with_no_vector_to_add(tmp_path):
@@ -1317,21 +1486,50 @@ def test_the_proxy_sends_ds4_a_removal_with_no_vector_to_add(tmp_path):
 
     config.save_settings(steer=True)
     save_word("leak-ds4", "soccer", [1, 2, 3])
-    t, mgr, client = _leak_proxy(tmp_path, chat)
+    mgr, client = _leak_proxy(tmp_path, chat)
     before = set(mgr.requests)
-    try:
-        with client:
-            r = client.post("/v1/chat/completions", json=MSG, headers={"X-Scope-Steer": "remove~soccer/1-2;positions=decode"})
-            assert r.status_code == 200, r.text
-            assert r.headers["x-scope-steer-accepted"] == "remove~soccer/1-2"            # the label: parts only
-        scope, sent = seen[0]
-        assert scope["steer_decode_only"] is True and "trace" not in scope
-        assert struct.unpack_from("<IIII", sent, 8) == (2, 0, HC * E, 2)
-        assert [struct.unpack_from("<II", sent, 24 + i * (8 + 4 * HC * E)) for i in range(2)] == [(1, 1), (2, 1)]
-        assert _until_released(mgr, before) == set()
-        assert not Path(scope["steer"]).exists()
-    finally:
-        mgr.tracers.pop(id(t), None)
+    with client:
+        r = client.post("/v1/chat/completions", json=MSG, headers={"X-Scope-Steer": "remove~soccer/1-2;positions=decode"})
+        assert r.status_code == 200, r.text
+        assert r.headers["x-scope-steer-accepted"] == "remove~soccer/1-2"            # the label: parts only
+    scope, sent = seen[0]
+    assert scope["steer_decode_only"] is True and "trace" not in scope
+    assert struct.unpack_from("<IIII", sent, 8) == (2, 0, HC * E, 2)
+    assert [struct.unpack_from("<II", sent, 24 + i * (8 + 4 * HC * E)) for i in range(2)] == [(1, 1), (2, 1)]
+    assert _until_released(mgr, before) == set()
+    assert not Path(scope["steer"]).exists()
+
+
+def test_the_proxy_steers_a_request_without_a_header_by_the_standing_steer(tmp_path):
+    """POST /scope/api/steer on the proxy sets its model's standing steer (any name: the proxy serves one model); a
+    request with no scope header, trace mode off, then reaches ds4-server steered as the header would have it."""
+    import json
+
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    seen = []
+
+    async def chat(request: Request):
+        seen.append(json.loads(await request.body()).get("scope"))
+        return JSONResponse({"choices": [{"message": {"content": "hi"}}]})
+
+    from fastapi.testclient import TestClient
+
+    save_word("leak-ds4", "soccer", [1, 2, 3])
+    mgr, client = _leak_proxy(tmp_path, chat)
+    client = TestClient(client.app, base_url=PROXY, client=("127.0.0.1", 50000))     # the /scope routes: this machine's
+    before = set(mgr.requests)
+    with client:
+        r = client.post("/scope/api/steer", json={"model": "anything", "steer": "remove~soccer/1-2;positions=decode"})
+        assert r.json() == {"enabled": True, "model": "leak-ds4", "steer": "remove~soccer/1-2;positions=decode",
+                            "steers": {"leak-ds4": "remove~soccer/1-2;positions=decode"}}
+        r = client.post("/v1/chat/completions", json=MSG)
+        assert r.status_code == 200 and r.headers["x-scope-steer-accepted"] == "remove~soccer/1-2"
+        r = client.post("/v1/chat/completions", json=MSG, headers={"X-Scope-Steer": ""})
+        assert r.status_code == 200 and "x-scope-steer-accepted" not in r.headers
+    assert seen[0]["steer_decode_only"] is True and "trace" not in seen[0] and seen[1] is None
+    assert _until_released(mgr, before) == set()
 
 
 def test_the_proxy_steers_a_dose_without_layers_at_the_concepts_steer_layer(tmp_path):
@@ -1354,32 +1552,26 @@ def test_the_proxy_steers_a_dose_without_layers_at_the_concepts_steer_layer(tmp_
     models.profile_path("leak-ds4", "joyful").write_text(json.dumps(dict(concept="joyful", reader=dict(layer=2))))
     save_word("leak-ds4", "soccer", [1, 2, 3])
     write_norms("leak-ds4", [1, 2, 3], streams=[1.0] * HC)
-    t, mgr, client = _leak_proxy(tmp_path, chat)
+    mgr, client = _leak_proxy(tmp_path, chat)
     before = set(mgr.requests)
-    try:
-        with client:
-            for header, accepted in (("joyful@0.4", "joyful@0.4/2"), ("soccer@0.4", "soccer@0.4")):
-                r = client.post("/v1/chat/completions", json=MSG, headers={"X-Scope-Steer": header})
-                assert r.status_code == 200, r.text
-                assert r.headers["x-scope-steer-accepted"] == accepted
-        n_add = [struct.unpack_from("<IIII", s, 8)[1] for s in seen]
-        first = [struct.unpack_from("<I", s, 24)[0] for s in seen]
-        assert (n_add, first) == ([1, 3], [2, 1])
-        assert _until_released(mgr, before) == set()
-    finally:
-        mgr.tracers.pop(id(t), None)
+    with client:
+        for header, accepted in (("joyful@0.4", "joyful@0.4/2"), ("soccer@0.4", "soccer@0.4")):
+            r = client.post("/v1/chat/completions", json=MSG, headers={"X-Scope-Steer": header})
+            assert r.status_code == 200, r.text
+            assert r.headers["x-scope-steer-accepted"] == accepted
+    n_add = [struct.unpack_from("<IIII", s, 8)[1] for s in seen]
+    first = [struct.unpack_from("<I", s, 24)[0] for s in seen]
+    assert (n_add, first) == ([1, 3], [2, 1])
+    assert _until_released(mgr, before) == set()
 
 
 def test_the_proxy_refuses_chat_while_a_gpu_job_measures_the_model(tmp_path):
     """A learn job on ds4 holds the GPU lock and sends its requests to ds4-server directly: meanwhile the proxy
     refuses chat with the job's message, before ds4-server sees it; the model list and tokenizing pass."""
     from fastapi import FastAPI, Request
-    from fastapi.testclient import TestClient
     import httpx
 
     from metalscope import gpulock
-    from metalscope.hosted.proxy import Served, build_app
-    from metalscope.live import MANAGER
 
     config.save_settings(mode="off")
     seen = []
@@ -1395,92 +1587,71 @@ def test_the_proxy_refuses_chat_while_a_gpu_job_measures_the_model(tmp_path):
         return {"tokens": [1, 2]} if rest == "scope/tokenize" else {"choices": [{"message": {"content": "hi"}}]}
 
     t = tracer("lock-ds4")
-    MANAGER.tracers[id(t)] = t
     msg = {"model": "lock-ds4", "messages": [{"role": "user", "content": "hello"}]}
-    try:
-        app = build_app(Served("lock-ds4", tmp_path / "x.gguf", "http://ds4", t), transport=httpx.ASGITransport(app=fake))
-        # From this machine, as Pi asks (the /scope routes are loopback-only).
-        with TestClient(app, base_url="http://127.0.0.1:8009", client=("127.0.0.1", 50000)) as client:
-            lock = gpulock.GpuLock(gpulock.Holder("learning toasty", stage="selection sweep",
-                                                  eta=time.time() + 600)).acquire()
-            try:
-                for path in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
-                    r = client.post(path, json=msg)
-                    assert r.status_code == 409, path
-                    assert r.json()["error"]["message"] == ("Model 'lock-ds4' cannot answer now: learning toasty: selection "
-                                                            "sweep, about 10 min left; chat works again when it is done")
-                assert seen == []                                                  # ds4-server never saw them
-                assert client.get("/v1/models").json()["data"][0]["id"] == "lock-ds4"
-                assert client.post("/v1/scope/tokenize", json={"text": "hi"}).json() == {"tokens": [1, 2]}
-                # metalscope's own routes answer: Pi can follow and cancel the job.
-                for path in ("/scope/api/jobs/x-1/seen", "/scope/api/jobs/x-1/cancel"):
-                    assert client.post(path).status_code == 200, path
-                assert client.get("/scope/api/jobs").json()["gpu"]["what"] == "learning toasty"
-            finally:
-                lock.release()
-            assert client.post("/v1/chat/completions", json=msg).status_code == 200
-            assert seen == ["scope/tokenize", "chat/completions"]
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+    # From this machine, as top asks (the /scope routes are loopback-only).
+    with proxied(t, httpx.ASGITransport(app=fake), tmp_path, client=("127.0.0.1", 50000)) as client:
+        lock = gpulock.GpuLock(gpulock.Holder("learning toasty", stage="selection sweep",
+                                              eta=time.time() + 600)).acquire()
+        try:
+            for path in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
+                r = client.post(path, json=msg)
+                assert r.status_code == 409, path
+                assert r.json()["error"]["message"] == ("Model 'lock-ds4' cannot answer now: learning toasty: selection "
+                                                        "sweep, about 10 min left; chat works again when it is done")
+            assert seen == []                                                  # ds4-server never saw them
+            assert client.get("/v1/models").json()["data"][0]["id"] == "lock-ds4"
+            assert client.post("/v1/scope/tokenize", json={"text": "hi"}).json() == {"tokens": [1, 2]}
+            # metalscope's own routes answer: top can follow and cancel the job.
+            assert client.post("/scope/api/jobs/x-1/cancel").status_code == 200
+            assert "latest" in client.get("/scope/api/jobs").json()
+        finally:
+            lock.release()
+        assert client.post("/v1/chat/completions", json=msg).status_code == 200
+        assert seen == ["scope/tokenize", "chat/completions"]
 
 
 def test_the_proxy_does_not_refuse_chat_for_a_momentary_look_at_the_lock(tmp_path):
-    """Another process's look at the lock (Pi's job poll, oMLX's load guard) in progress does not refuse chat; a run
+    """Another process's look at the lock (top's job poll, oMLX's load guard) in progress does not refuse chat; a run
     holding it does."""
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
     import fcntl
     import os
     import httpx
 
     from metalscope import gpulock
-    from metalscope.hosted import proxy
-    from metalscope.live import MANAGER
 
     config.save_settings(mode="off")
     fake = FastAPI()
     fake.post("/v1/chat/completions")(lambda: {"choices": [{"message": {"content": "hi"}}]})
     t = tracer("look-ds4")
-    MANAGER.tracers[id(t)] = t
     msg = {"model": "look-ds4", "messages": [{"role": "user", "content": "hello"}]}
-    try:
-        app = proxy.build_app(proxy.Served("look-ds4", tmp_path / "x.gguf", "http://ds4", t),
-                              transport=httpx.ASGITransport(app=fake))
-        with TestClient(app, base_url=PROXY) as client:
-            gpulock.GpuLock(gpulock.Holder("learning old")).acquire().release()
-            fd = os.open(gpulock.lock_path(), os.O_RDONLY)
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)        # a look in progress, as gpulock.held takes it
-            try:
-                assert client.post("/v1/chat/completions", json=msg).status_code == 200
-            finally:
-                os.close(fd)
-            lock = gpulock.GpuLock(gpulock.Holder("learning toasty")).acquire()
-            try:
-                r = client.post("/v1/chat/completions", json=msg)
-            finally:
-                lock.release()
-            assert r.status_code == 409 and "learning toasty" in r.json()["error"]["message"]
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+    with proxied(t, httpx.ASGITransport(app=fake), tmp_path) as client:
+        gpulock.GpuLock(gpulock.Holder("learning old")).acquire().release()
+        fd = os.open(gpulock.lock_path(), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)        # a look in progress, as gpulock.held takes it
+        try:
+            assert client.post("/v1/chat/completions", json=msg).status_code == 200
+        finally:
+            os.close(fd)
+        lock = gpulock.GpuLock(gpulock.Holder("learning toasty")).acquire()
+        try:
+            r = client.post("/v1/chat/completions", json=msg)
+        finally:
+            lock.release()
+        assert r.status_code == 409 and "learning toasty" in r.json()["error"]["message"]
 
 
 def _leak_proxy(tmp_path, chat):
-    """The proxy in front of a stand-in ds4-server whose chat route is ``chat``; yields (client, MANAGER)."""
+    """The proxy (``proxied``) in front of a stand-in ds4-server whose chat route is ``chat``: (MANAGER, client)."""
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
     import httpx
 
-    from metalscope.hosted.proxy import Served, build_app
     from metalscope.live import MANAGER
 
     config.save_settings(mode="off")
     fake = FastAPI()
     fake.post("/v1/chat/completions")(chat)
-    t = tracer("leak-ds4")
-    MANAGER.tracers[id(t)] = t
-    served = Served("leak-ds4", tmp_path / "x.gguf", "http://ds4", t)
-    app = build_app(served, transport=httpx.ASGITransport(app=fake))
-    return t, MANAGER, TestClient(app, base_url=PROXY, raise_server_exceptions=False)
+    return MANAGER, proxied(tracer("leak-ds4"), httpx.ASGITransport(app=fake), tmp_path, raise_server_exceptions=False)
 
 
 def _until_released(mgr, before, timeout=15):
@@ -1501,16 +1672,13 @@ def test_a_ds4_request_whose_forward_raises_is_not_left_active(tmp_path, stream)
     async def chat():
         raise RuntimeError("ds4-server fell over")
 
-    t, mgr, client = _leak_proxy(tmp_path, chat)
+    mgr, client = _leak_proxy(tmp_path, chat)
     before = set(mgr.requests)
-    try:
-        with client:
-            r = client.post("/v1/chat/completions", json=dict(MSG, stream=stream), headers=TRACE)
-        assert r.status_code == 500
-        assert set(mgr.requests) - before == set()
-        assert not list((config.home() / "ds4" / "scope" / "runs").glob("*"))
-    finally:
-        mgr.tracers.pop(id(t), None)
+    with client:
+        r = client.post("/v1/chat/completions", json=dict(MSG, stream=stream), headers=TRACE)
+    assert r.status_code == 500
+    assert set(mgr.requests) - before == set()
+    assert not list((config.home() / "ds4" / "scope" / "runs").glob("*"))
 
 
 def test_a_ds4_request_whose_setup_raises_is_not_left_active(tmp_path, monkeypatch):
@@ -1522,14 +1690,11 @@ def test_a_ds4_request_whose_setup_raises_is_not_left_active(tmp_path, monkeypat
     def broken(*a, **k):
         raise OSError("runs dir")
     monkeypatch.setattr(proxy, "Run", broken)
-    t, mgr, client = _leak_proxy(tmp_path, chat)
+    mgr, client = _leak_proxy(tmp_path, chat)
     before = set(mgr.requests)
-    try:
-        with client:
-            assert client.post("/v1/chat/completions", json=MSG, headers=TRACE).status_code == 500
-        assert set(mgr.requests) - before == set()
-    finally:
-        mgr.tracers.pop(id(t), None)
+    with client:
+        assert client.post("/v1/chat/completions", json=MSG, headers=TRACE).status_code == 500
+    assert set(mgr.requests) - before == set()
 
 
 def test_a_ds4_request_whose_wrap_up_raises_is_not_left_active(tmp_path, monkeypatch):
@@ -1541,14 +1706,11 @@ def test_a_ds4_request_whose_wrap_up_raises_is_not_left_active(tmp_path, monkeyp
     def broken(self, served):
         raise RuntimeError("reader")
     monkeypatch.setattr(Run, "finish", broken)
-    t, mgr, client = _leak_proxy(tmp_path, chat)
+    mgr, client = _leak_proxy(tmp_path, chat)
     before = set(mgr.requests)
-    try:
-        with client:
-            assert client.post("/v1/chat/completions", json=MSG, headers=TRACE).status_code == 200
-        assert _until_released(mgr, before) == set()
-    finally:
-        mgr.tracers.pop(id(t), None)
+    with client:
+        assert client.post("/v1/chat/completions", json=MSG, headers=TRACE).status_code == 200
+    assert _until_released(mgr, before) == set()
 
 
 def test_a_clients_scope_options_never_reach_ds4_server(tmp_path):
@@ -1559,10 +1721,8 @@ def test_a_clients_scope_options_never_reach_ds4_server(tmp_path):
 
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
-    from fastapi.testclient import TestClient
     import httpx
 
-    from metalscope.hosted.proxy import Served, build_app
     from metalscope.live import MANAGER
 
     config.save_settings(mode="off")
@@ -1580,38 +1740,33 @@ def test_a_clients_scope_options_never_reach_ds4_server(tmp_path):
     for route in routes:
         fake.post(route)(answer)
     t = tracer("scope-ds4")
-    MANAGER.tracers[id(t)] = t
     evil = {"trace": str(tmp_path / "written"), "jlens": str(tmp_path / "read"), "steer": "/etc/hosts"}
     msg = {"model": "scope-ds4", "messages": [{"role": "user", "content": "hello"}], "scope": evil}
-    try:
-        app = build_app(Served("scope-ds4", tmp_path / "x.gguf", "http://ds4", t), transport=httpx.ASGITransport(app=fake))
-        with TestClient(app, base_url=PROXY) as client:
-            for path in routes:
-                assert client.post(path, json=msg).status_code == 200
-                assert "scope" not in json.loads(seen[-1])
-            # The key spelled with an escape, twice.
-            raw = b'{"model": "scope-ds4", "prompt": "x", "\\u0073cope": {"trace": "/tmp/a"}, "scope": {"trace": "/tmp/b"}}'
-            r = client.post("/v1/completions", content=raw, headers={"Content-Type": "application/json"})
-            assert r.status_code == 200 and "scope" not in json.loads(seen[-1]) and b"/tmp/" not in seen[-1]
-            # Traced: the proxy's own options, never the client's.
-            saved = MANAGER.saved
-            r = client.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on"})
-            assert r.status_code == 200
-            scope = json.loads(seen[-1])["scope"]
-            assert scope["trace"].startswith(str(config.home() / "ds4" / "scope" / "runs")) and "steer" not in scope
-            assert str(tmp_path) not in seen[-1].decode()
-            wait_saved(MANAGER, saved + 1)
-            # Not a JSON object: refused, nothing sent on.
-            n = len(seen)
-            for body in (b'scope={"trace": "/tmp/c"}', b'[{"scope": {}}]', b"\xff\xfe", b"",
-                         b'{"model": "m", "scope\\u0000": {"trace": "/tmp/pwn"}}',       # a C string: "scope"
-                         b'{"model": "m", "sco\\u0000pe": {"trace": "/tmp/pwn"}}'):
-                r = client.post("/v1/chat/completions", content=body, headers={"Content-Type": "application/json"})
-                assert r.status_code == 400 and "not a JSON object" in r.json()["error"]["message"]
-            assert len(seen) == n
-        assert not (tmp_path / "written").exists()
-    finally:
-        MANAGER.tracers.pop(id(t), None)
+    with proxied(t, httpx.ASGITransport(app=fake), tmp_path) as client:
+        for path in routes:
+            assert client.post(path, json=msg).status_code == 200
+            assert "scope" not in json.loads(seen[-1])
+        # The key spelled with an escape, twice.
+        raw = b'{"model": "scope-ds4", "prompt": "x", "\\u0073cope": {"trace": "/tmp/a"}, "scope": {"trace": "/tmp/b"}}'
+        r = client.post("/v1/completions", content=raw, headers={"Content-Type": "application/json"})
+        assert r.status_code == 200 and "scope" not in json.loads(seen[-1]) and b"/tmp/" not in seen[-1]
+        # Traced: the proxy's own options, never the client's.
+        saved = MANAGER.saved
+        r = client.post("/v1/chat/completions", json=msg, headers={"X-Scope-Trace": "on"})
+        assert r.status_code == 200
+        scope = json.loads(seen[-1])["scope"]
+        assert scope["trace"].startswith(str(config.home() / "ds4" / "scope" / "runs")) and "steer" not in scope
+        assert str(tmp_path) not in seen[-1].decode()
+        wait_saved(MANAGER, saved + 1)
+        # Not a JSON object: refused, nothing sent on.
+        n = len(seen)
+        for body in (b'scope={"trace": "/tmp/c"}', b'[{"scope": {}}]', b"\xff\xfe", b"",
+                     b'{"model": "m", "scope\\u0000": {"trace": "/tmp/pwn"}}',       # a C string: "scope"
+                     b'{"model": "m", "sco\\u0000pe": {"trace": "/tmp/pwn"}}'):
+            r = client.post("/v1/chat/completions", content=body, headers={"Content-Type": "application/json"})
+            assert r.status_code == 400 and "not a JSON object" in r.json()["error"]["message"]
+        assert len(seen) == n
+    assert not (tmp_path / "written").exists()
 
 
 def test_a_body_nested_too_deep_to_parse_is_not_a_json_object():
@@ -1628,10 +1783,9 @@ def test_the_proxy_refuses_web_pages_of_other_sites_and_bodies_not_sent_as_json(
 
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
-    from fastapi.testclient import TestClient
     import httpx
 
-    from metalscope.hosted.proxy import Served, build_app, is_json
+    from metalscope.hosted.proxy import is_json
     from metalscope.live import MANAGER
 
     config.save_settings(mode="on")           # every request traced: a page must not write into the history
@@ -1652,53 +1806,47 @@ def test_the_proxy_refuses_web_pages_of_other_sites_and_bodies_not_sent_as_json(
         return JSONResponse({"choices": [{"message": {"content": "hi"}}]})
 
     t = tracer("guard-ds4")
-    MANAGER.tracers[id(t)] = t
     msg = {"model": "guard-ds4", "messages": [{"role": "user", "content": "hello"}]}
     raw = json.dumps(msg).encode()
-    try:
-        app = build_app(Served("guard-ds4", tmp_path / "x.gguf", "http://ds4", t), transport=httpx.ASGITransport(app=fake))
-        with TestClient(app, base_url=PROXY) as client:
-            saved = MANAGER.saved
-            refused = [
-                ("GET", "/v1/models", dict(host="rebound.evil.example:8009")),                  # DNS rebinding
-                ("GET", "/scope/api/ds4", dict(host="rebound.evil.example:8009")),
-                ("POST", "/v1/chat/completions", dict(host="rebound.evil.example:8009")),
-                ("POST", "/v1/chat/completions", dict(origin="https://evil.example")),           # a page elsewhere
-                ("POST", "/v1/chat/completions", dict(origin="null")),                           # a sandboxed or file:// page
-                ("POST", "/v1/chat/completions", {"sec-fetch-site": "cross-site"}),
-                ("GET", "/v1/models", dict(origin="http://127.0.0.1.evil.example")),
-            ]
-            for method, path, headers in refused:
-                r = client.request(method, path, content=raw if method == "POST" else None,
-                                   headers={"content-type": "application/json", **headers})
-                assert r.status_code == 403, (path, headers)
-                assert r.json()["error"]["message"] == "metalscope answers only this machine's own clients, not another site's requests"
-            # A page's "simple" POST (no preflight), a form, curl -d without -H, and no body type at all.
-            for ctype in ("text/plain", "text/plain;charset=UTF-8", "application/x-www-form-urlencoded",
-                          "multipart/form-data; boundary=x", None):
-                r = client.post("/v1/chat/completions", content=raw, headers={"content-type": ctype} if ctype else {})
-                assert r.status_code == 415, ctype
-                assert "Content-Type: application/json" in r.json()["error"]["message"]
-            assert seen == [] and MANAGER.saved == saved and not MANAGER.requests
-            # The real clients. Pi (Node fetch through the OpenAI SDK): JSON, no Origin.
-            assert client.post("/v1/chat/completions", json=msg).status_code == 200
-            # curl -H "Content-Type: application/json", to localhost; the OpenAI Python client (its own headers).
-            assert client.post("http://localhost:8009/v1/chat/completions", content=raw,
-                               headers={"Content-Type": "application/json", "User-Agent": "curl/8.7.1"}).status_code == 200
-            assert client.post("/v1/chat/completions", content=raw,
-                               headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "OpenAI/Python 1.99.0",
-                                        "X-Stainless-Lang": "python"}).status_code == 200
-            assert client.get("http://[::1]:8009/v1/models").status_code == 200
-            # Same-origin fetches name this machine.
-            page = {"origin": PROXY, "sec-fetch-site": "same-origin"}
-            assert client.get("/scope/api/ds4", headers=page).status_code == 200
-            assert client.post("/v1/chat/completions", json=msg, headers=page).status_code == 200
-            # A GET carries no body to declare.
-            assert client.get("/v1/models").status_code == 200
-            wait_saved(MANAGER, saved + 4)            # the four chats, traced under mode on
-    finally:
-        MANAGER.tracers.pop(id(t), None)
-        config.save_settings(mode="off")
+    with proxied(t, httpx.ASGITransport(app=fake), tmp_path) as client:
+        saved = MANAGER.saved
+        refused = [
+            ("GET", "/v1/models", dict(host="rebound.evil.example:8009")),                  # DNS rebinding
+            ("GET", "/scope/api/ds4", dict(host="rebound.evil.example:8009")),
+            ("POST", "/v1/chat/completions", dict(host="rebound.evil.example:8009")),
+            ("POST", "/v1/chat/completions", dict(origin="https://evil.example")),           # a page elsewhere
+            ("POST", "/v1/chat/completions", dict(origin="null")),                           # a sandboxed or file:// page
+            ("POST", "/v1/chat/completions", {"sec-fetch-site": "cross-site"}),
+            ("GET", "/v1/models", dict(origin="http://127.0.0.1.evil.example")),
+        ]
+        for method, path, headers in refused:
+            r = client.request(method, path, content=raw if method == "POST" else None,
+                               headers={"content-type": "application/json", **headers})
+            assert r.status_code == 403, (path, headers)
+            assert r.json()["error"]["message"] == "metalscope answers only this machine's own clients, not another site's requests"
+        # A page's "simple" POST (no preflight), a form, curl -d without -H, and no body type at all.
+        for ctype in ("text/plain", "text/plain;charset=UTF-8", "application/x-www-form-urlencoded",
+                      "multipart/form-data; boundary=x", None):
+            r = client.post("/v1/chat/completions", content=raw, headers={"content-type": ctype} if ctype else {})
+            assert r.status_code == 415, ctype
+            assert "Content-Type: application/json" in r.json()["error"]["message"]
+        assert seen == [] and MANAGER.saved == saved and not MANAGER.requests
+        # The real clients. Pi (Node fetch through the OpenAI SDK): JSON, no Origin.
+        assert client.post("/v1/chat/completions", json=msg).status_code == 200
+        # curl -H "Content-Type: application/json", to localhost; the OpenAI Python client (its own headers).
+        assert client.post("http://localhost:8009/v1/chat/completions", content=raw,
+                           headers={"Content-Type": "application/json", "User-Agent": "curl/8.7.1"}).status_code == 200
+        assert client.post("/v1/chat/completions", content=raw,
+                           headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "OpenAI/Python 1.99.0",
+                                    "X-Stainless-Lang": "python"}).status_code == 200
+        assert client.get("http://[::1]:8009/v1/models").status_code == 200
+        # Same-origin fetches name this machine.
+        page = {"origin": PROXY, "sec-fetch-site": "same-origin"}
+        assert client.get("/scope/api/ds4", headers=page).status_code == 200
+        assert client.post("/v1/chat/completions", json=msg, headers=page).status_code == 200
+        # A GET carries no body to declare.
+        assert client.get("/v1/models").status_code == 200
+        wait_saved(MANAGER, saved + 4)            # the four chats, traced under mode on
     assert is_json("Application/JSON ; charset=utf-8") and not is_json("application/jsonx") and not is_json(None)
 
 
@@ -1726,20 +1874,17 @@ def test_a_request_whose_registration_fails_is_refused_if_steered_and_served_unt
     monkeypatch.setattr(steer, "parse_header", lambda v: v)
     monkeypatch.setattr(steer, "with_defaults", lambda spec, model: spec)
     monkeypatch.setattr(steer, "check_spec", lambda spec, model: None)
-    t, mgr, client = _leak_proxy(tmp_path, chat)
+    mgr, client = _leak_proxy(tmp_path, chat)
     before = set(mgr.requests)
-    try:
-        with client:
-            r = client.post("/v1/chat/completions", json=dict(MSG, scope={"trace": "/tmp/x"}), headers=TRACE)
-            assert r.status_code == 200 and seen and "scope" not in seen[-1]
-            n = len(seen)
-            r = client.post("/v1/chat/completions", json=MSG, headers={"X-Scope-Steer": "toasty@0.5"})
-            assert r.status_code == 503 and len(seen) == n
-            assert r.json() == {"error": {"message": "metalscope could not set up steering: no vector for toasty",
-                                          "type": "metalscope"}}
-        assert set(mgr.requests) - before == set()
-    finally:
-        mgr.tracers.pop(id(t), None)
+    with client:
+        r = client.post("/v1/chat/completions", json=dict(MSG, scope={"trace": "/tmp/x"}), headers=TRACE)
+        assert r.status_code == 200 and seen and "scope" not in seen[-1]
+        n = len(seen)
+        r = client.post("/v1/chat/completions", json=MSG, headers={"X-Scope-Steer": "toasty@0.5"})
+        assert r.status_code == 503 and len(seen) == n
+        assert r.json() == {"error": {"message": "metalscope could not set up steering: no vector for toasty",
+                                      "type": "metalscope"}}
+    assert set(mgr.requests) - before == set()
 
 
 def test_the_proxy_lists_no_model_while_ds4_server_does_not_answer(tmp_path):
@@ -1748,13 +1893,10 @@ def test_the_proxy_lists_no_model_while_ds4_server_does_not_answer(tmp_path):
     async def chat():
         return JSONResponse({})
 
-    t, mgr, client = _leak_proxy(tmp_path, chat)        # its stand-in has no /v1/models: a 404
-    try:
-        with client:
-            r = client.get("/v1/models")
-        assert r.status_code == 503 and "ds4-server is not answering for leak-ds4" in r.json()["error"]["message"]
-    finally:
-        mgr.tracers.pop(id(t), None)
+    mgr, client = _leak_proxy(tmp_path, chat)        # its stand-in has no /v1/models: a 404
+    with client:
+        r = client.get("/v1/models")
+    assert r.status_code == 503 and "ds4-server is not answering for leak-ds4" in r.json()["error"]["message"]
 
 
 def test_a_reader_error_ends_the_wait_and_the_trace_is_saved_as_partial(tmp_path, caplog):
@@ -1779,35 +1921,23 @@ def test_a_reader_error_ends_the_wait_and_the_trace_is_saved_as_partial(tmp_path
     wait_saved(mgr, 1)
     tr = Trace.load(read_index()[0]["path"])
     (why,) = tr.meta["partial"]
-    assert tr.tokens == [1, 2, 3] and why.startswith("reading ds4's capture failed: ")
+    assert tr.tokens == [1, 2, 3] and why.startswith("reading ds4's trace failed: ")
 
 
 def test_a_capture_with_no_end_record_is_saved_as_partial(tmp_path, monkeypatch):
     from metalscope.hosted import backend
     monkeypatch.setattr(backend, "END_WAIT_S", 0.2)
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    mgr.register("rid-n", "on", dict(conversation="cn", turn=1))
     path = tmp_path / "r.bin"
     w = ScopeWriter(path, [0])
     w.prompt([1, 2, 3])
     w.step(0, [1, 2, 3], out_top=9)                 # ds4-server stopped here: no END_
-    run = Run("rid-n", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, _ = file_capture(tracer(), path)
     assert tr.tokens == [1, 2, 3] and tr.meta["partial"] == ["ds4 wrote no end record"]
 
 
 def test_a_capture_ds4_stopped_partway_is_saved_as_partial_with_why(tmp_path):
     """ds4 stopped recording mid-request (the reply went on): its END_ says why after the finish, and the trace is
     saved partial with that reason, not as complete."""
-    config.save_settings(mode="on")
-    mgr, t = TraceManager(), tracer()
-    mgr.tracers[id(t)] = t
-    mgr.register("rid-s", "on", dict(conversation="cs", turn=1))
     path = tmp_path / "r.bin"
     w = ScopeWriter(path, [0])
     w.prompt([1, 2, 3])
@@ -1817,11 +1947,7 @@ def test_a_capture_ds4_stopped_partway_is_saved_as_partial_with_why(tmp_path):
     r.poll()
     assert r.end.finish == "done; trace stopped: forward wider than the staging"
     assert r.end.stopped == "forward wider than the staging"
-    run = Run("rid-s", t, path, manager=mgr)
-    run.pump()
-    run.finish(True)
-    wait_saved(mgr, 1)
-    tr = Trace.load(read_index()[0]["path"])
+    _, tr, _ = file_capture(tracer(), path)
     assert tr.meta["partial"] == ["ds4's trace stopped: forward wider than the staging"]
 
 
@@ -1861,28 +1987,24 @@ def test_a_request_file_whose_write_fails_is_removed(tmp_path, monkeypatch):
     async def chat():
         return JSONResponse({"choices": [{"message": {"content": "hi"}}]})
 
-    t, mgr, client = _leak_proxy(tmp_path, chat)
+    mgr, client = _leak_proxy(tmp_path, chat)
     before = set(mgr.requests)
-    try:
-        with client:
-            r = client.post("/v1/chat/completions", json=MSG, headers=dict(TRACE, **{"X-Scope-Steer": "remove~soccer/1-2"}))
-            assert r.status_code == 500
-        assert _until_released(mgr, before) == set()
-        assert not list((config.home() / "ds4" / "scope" / "runs").glob("*"))
-    finally:
-        mgr.tracers.pop(id(t), None)
+    with client:
+        r = client.post("/v1/chat/completions", json=MSG, headers=dict(TRACE, **{"X-Scope-Steer": "remove~soccer/1-2"}))
+        assert r.status_code == 500
+    assert _until_released(mgr, before) == set()
+    assert not list((config.home() / "ds4" / "scope" / "runs").glob("*"))
 
 
 def test_serve_stops_when_ds4_server_exits_and_records_its_pid(tmp_path, monkeypatch):
     """ds4-server crashes while the proxy serves: serve notices, stops the proxy and clears serving.json (status and
-    Pi stop listing the model; `metalscope ds4 MODEL` starts it again). While it ran, the record named its pid. Request
+    `status` stop listing the model; `metalscope ds4 MODEL` starts it again). While it ran, the record named its pid. Request
     files an earlier serve left are swept as it starts."""
     import json
     import os
 
     import uvicorn
 
-    from metalscope.ds4 import proxy
     from metalscope.hosted import proxy as hosted
     from metalscope.hosted.proxy import Served
 
@@ -1923,18 +2045,63 @@ def test_serve_stops_when_ds4_server_exits_and_records_its_pid(tmp_path, monkeyp
 
     t = tracer("watch-ds4")
     monkeypatch.setattr(hosted, "make_served", lambda host, gguf, name, up: Served("watch-ds4", gguf, up, t))
-    monkeypatch.setattr(proxy, "start_ds4", lambda *a: Proc())
+    monkeypatch.setattr(HOST, "start", lambda *a: Proc())
     monkeypatch.setattr(hosted, "wait_ready", lambda *a: None)
     monkeypatch.setattr(uvicorn, "Server", Server)
     from metalscope import backends
     monkeypatch.setattr(backends, "_serve_pids", lambda engine: [])    # not the machine's own serve
     monkeypatch.setattr(backends, "free_omlx", lambda log=print: None)
     with pytest.raises(SystemExit, match="ds4-server exited with 139 while serving watch-ds4"):
-        proxy.serve(tmp_path / "m.gguf", None, 9999, tmp_path, 9998, [])
+        hosted.serve(HOST, tmp_path / "m.gguf", None, 9999, tmp_path, 9998, [])
     assert seen["stopped"] and seen["record"]["server"] == 31337 and seen["record"]["pid"] == os.getpid()
     assert not (config.home() / "ds4" / "serving.json").exists()
     assert json.loads((config.home() / "ds4" / "models.json").read_text())["watch-ds4"]["args"] == []
     assert not old.exists() and fresh.exists()
+
+
+def test_serve_says_ds4_server_exited_under_uvicorns_own_signal_handling(tmp_path, monkeypatch):
+    """With uvicorn's real Server, the watch's stop is not taken for a SIGTERM serve was sent: uvicorn raises again
+    the signals its handle_exit saw once it has shut down, and serve turned SIGTERM into KeyboardInterrupt (the CLI's
+    exit 130, as if stopped by hand: the watch's log line was the only word of the crash). serve still ends by saying
+    the server exited, with its code."""
+    import uvicorn
+
+    from metalscope.hosted import proxy as hosted
+    from metalscope.hosted.proxy import Served
+
+    crashed = threading.Event()
+
+    class Proc:
+        pid = 31337
+
+        def wait(self, timeout=None):
+            crashed.wait()
+            return 139
+
+        def poll(self):
+            return 139
+
+    class Server(uvicorn.Server):
+        async def _serve(self, sockets=None):        # binds nothing: ds4-server falls over, then the watch stops it
+            crashed.set()
+            end = time.time() + 5
+            while not self.should_exit and time.time() < end:
+                await asyncio.sleep(0.01)
+
+    t = tracer("watch-real-ds4")
+    monkeypatch.setattr(hosted, "make_served", lambda host, gguf, name, up: Served("watch-real-ds4", gguf, up, t))
+    monkeypatch.setattr(HOST, "start", lambda *a: Proc())
+    monkeypatch.setattr(hosted, "wait_ready", lambda *a: None)
+    monkeypatch.setattr(uvicorn, "Server", Server)
+    from metalscope import backends
+    monkeypatch.setattr(backends, "_serve_pids", lambda engine: [])
+    monkeypatch.setattr(backends, "free_omlx", lambda log=print: None)
+    with pytest.raises(SystemExit, match="ds4-server exited with 139 while serving watch-real-ds4"):
+        try:
+            hosted.serve(HOST, tmp_path / "m.gguf", None, 9999, tmp_path, 9998, [])
+        except KeyboardInterrupt:
+            pytest.fail("serve ended as if stopped by a signal, not saying ds4-server exited")
+    assert not (config.home() / "ds4" / "serving.json").exists()
 
 
 def test_ds4_server_opens_scope_files_only_in_metalscopes_scope_dir(monkeypatch, tmp_path):
@@ -1944,12 +2111,10 @@ def test_ds4_server_opens_scope_files_only_in_metalscopes_scope_dir(monkeypatch,
     J-lens) is written there."""
     import subprocess
 
-    from metalscope.ds4 import proxy
-
     (tmp_path / "ds4-server").write_text("")
     seen = {}
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: seen.setdefault("cmd", cmd))
-    proxy.start_ds4(tmp_path, tmp_path / "m.gguf", 9998, ["--ctx", "4096", "--scope-dir", "/"], tmp_path / "log")
+    HOST.start(tmp_path, tmp_path / "m.gguf", 9998, ["--ctx", "4096", "--scope-dir", "/"], tmp_path / "log")
     d = config.home() / "ds4" / "scope"
     assert HOST.scope_dir() == d and d.is_dir()
     assert seen["cmd"][-2:] == ["--scope-dir", str(d.resolve())] and seen["cmd"].count("--ctx") == 1
@@ -1959,18 +2124,25 @@ def test_ds4_server_opens_scope_files_only_in_metalscopes_scope_dir(monkeypatch,
     assert HOST.scope_dir().stat().st_mode & 0o777 == 0o700
 
 
+def test_ds4_server_listens_on_this_machine_at_the_proxys_port_whatever_the_options_say(tmp_path):
+    """ds4-server has no key and keeps the last --host, --port and -m it is given: metalscope's come after the options
+    passed on, so another machine cannot reach it, the proxy finds it, and it serves the model the proxy names."""
+    cmd, _ = HOST.command(tmp_path, tmp_path / "m.gguf", 9998,
+                          ["--host", "0.0.0.0", "--port", "1", "-m", "other.gguf", "--ctx", "4096"])
+    last = {option: cmd[len(cmd) - cmd[::-1].index(option)] for option in ("--host", "--port", "-m", "--ctx")}
+    assert last == {"--host": "127.0.0.1", "--port": "9998", "-m": str(tmp_path / "m.gguf"), "--ctx": "4096"}
+
+
 def test_ds4_servers_log_past_the_limit_is_moved_aside_at_its_start(monkeypatch, tmp_path):
     """The log keeps at most LOG_LIMIT bytes from before a start, in one ``.1`` (an older one replaced); under the
     limit it is appended to as before; a missing one is made."""
     import subprocess
 
-    from metalscope.ds4 import proxy
-
     (tmp_path / "ds4-server").write_text("")
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: None)
     monkeypatch.setattr(config, "LOG_LIMIT", 2000)
     log, old = tmp_path / "ds4-server.log", tmp_path / "ds4-server.log.1"
-    start = lambda: proxy.start_ds4(tmp_path, tmp_path / "m.gguf", 9998, [], log)
+    start = lambda: HOST.start(tmp_path, tmp_path / "m.gguf", 9998, [], log)
     start()
     assert log.read_text().startswith("\n==== ") and not old.exists()
     start()
@@ -2019,7 +2191,11 @@ class EditTok(Tok):
 
 
 def test_chat_text_splits_reasoning_from_content_at_the_end_of_thinking():
-    from metalscope.edit import ChatText, thinking_open
+    from metalscope.edit import ChatText
+    from metalscope.think import think_state
+
+    def thinking_open(tail):     # as edit.py reads the prompt's last tokens
+        return think_state(tail) is True
 
     t = ChatText(thinking_open("<|im_start|>assistant\n<think>\n"))
     # a piece that could begin </think> is held back until the next one says
@@ -2031,6 +2207,11 @@ def test_chat_text_splits_reasoning_from_content_at_the_end_of_thinking():
     left = ChatText(True)
     assert left.feed("cut </thi") == [("reasoning_content", "cut ")]
     assert left.feed("", final=True) == [("reasoning_content", "</thi")]
+    # Mistral 5 Nano's marks (config.THINK_MARKS): a prompt ending [THINK] opens it, [/THINK] ends it, held the same
+    nano = ChatText(thinking_open("[/INST][THINK]"))
+    assert nano.feed("Hmm [/TH") == [("reasoning_content", "Hmm ")]
+    assert nano.feed("INK]Done") == [("content", "Done")]
+    assert ChatText(False).feed("[THINK]hm[/THINK]Hi", final=True) == [("reasoning_content", "hm"), ("content", "Hi")]
 
 
 def test_an_edit_header_parses_and_a_server_that_cannot_edit_refuses_it():
@@ -2075,7 +2256,6 @@ class EditRig:
         from fastapi.responses import JSONResponse, StreamingResponse
         import httpx
 
-        from metalscope.hosted.proxy import Served, build_app
         from metalscope.live import MANAGER
 
         config.save_settings(mode="off", steer=True)
@@ -2122,18 +2302,15 @@ class EditRig:
             return StreamingResponse(sse(), media_type="text/event-stream")
 
         self.tracer = HostedTracer(host, name, EditTok(), "qwen4", L, HC, E, K_EXP, N_EXP)
-        MANAGER.tracers[id(self.tracer)] = self.tracer
         self.loop = asyncio.new_event_loop()
         self.q = MANAGER.hub.subscribe(self.loop, "pi-e")
-        self.app = build_app(Served(name, tmp_path / "x.gguf", "http://ds4", self.tracer),
-                             transport=httpx.ASGITransport(app=fake))
+        self.client = proxied(self.tracer, httpx.ASGITransport(app=fake), tmp_path)
         self.head = {"X-Scope-Trace": "on", "X-Scope-Trace-Client": "pi-e"}
         self.msg = dict(MSG, model=name, stream=True, max_tokens=100, temperature=0.6,
                         stream_options={"include_usage": True})
 
     def __enter__(self):
-        from fastapi.testclient import TestClient
-        self.client = TestClient(self.app, base_url=PROXY).__enter__()
+        self.client.__enter__()
         return self
 
     def __exit__(self, *exc):
@@ -2141,7 +2318,6 @@ class EditRig:
             self.client.__exit__(*exc)
         finally:
             self.manager.hub.unsubscribe(self.q)
-            self.manager.tracers.pop(id(self.tracer), None)
             self.loop.close()
 
     def chat(self, edit=None, steer=None, **msg):
@@ -2153,13 +2329,7 @@ class EditRig:
         return Path(self.seen[n][1]["scope"]["trace"]).stem
 
     def starts(self):
-        self.loop.run_until_complete(asyncio.sleep(0.05))
-        out = []
-        while not self.q.empty():
-            ev = self.q.get_nowait()
-            if ev["type"] == "start":
-                out.append((ev["rid"], ev.get("edit")))
-        return out
+        return [(e["rid"], e.get("edit")) for e in drain(self.loop, self.q, self.manager) if e["type"] == "start"]
 
 
 def stream_of(r):
@@ -2330,7 +2500,8 @@ def test_the_edited_tokens_steer_is_marked_an_edits_own_with_or_without_a_steer_
 
         async def complete(self, body, level, spec, meta, base):
             self.specs.append(spec)
-            MANAGER.kept.put("edited", base[0], [], base, "x")           # the edited token ended the reply
+            self.meta = meta
+            MANAGER.kept.put("edited", base[0], [], base, "x", meta)     # the edited token ended the reply
             return Answered(), "edited", None, None
 
         async def budget(self):
@@ -2347,6 +2518,13 @@ def test_the_edited_tokens_steer_is_marked_an_edits_own_with_or_without_a_steer_
         r = asyncio.run(edit.answer(e, "/v1/chat/completions", dict(model="x", stream=True), {}, "on", on, eng))
         assert r.status_code == 200 and len(eng.specs) == 1
         assert (eng.specs[0].edit, eng.specs[0].positions, eng.specs[0].label) == (marked, "decode", label)
+    # The edit is filed in the edited reply's session, whatever messages its own request carried; its client its own.
+    MANAGER.kept.put("reply", [1, 2, 3], [11, 12, 13], model="x", meta=dict(conversation="c1", turn=3, client="pi"))
+    eng = Engine()
+    asyncio.run(edit.answer(e, "/v1/chat/completions", dict(model="x", stream=True),
+                            dict(conversation="other", turn=1, client="top"), "on", None, eng))
+    assert (eng.meta["conversation"], eng.meta["turn"], eng.meta["client"]) == ("c1", 3, "top")
+    assert MANAGER.kept.thread("edited") == dict(conversation="c1", turn=3) and MANAGER.kept.thread("none") == {}
 
 
 def test_chat_text_opens_the_thinking_where_the_text_begins_with_think():

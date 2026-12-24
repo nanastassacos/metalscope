@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { clean } from "../draw.ts";
-import { type FollowOpts, type Live, type TokenEvent, MAP_KEPT, MAX_LENS_TOP, MAX_ROUTED, OVERLAP_MS, SAVED_ASKED, STALL_MS, catchUp, fillAttn, follow, liveUrl, makeFollower, mapPlace, onEvent, shownReply, switchServer } from "../state.ts";
+import { THINK_CLOSE, THINK_OPEN, clean, replyCounts, thinkEnd } from "../draw.ts";
+import { type FollowOpts, type Live, type TokenEvent, MAP_KEPT, OVERLAP_MS, SAVED_ASKED, SESSION_ASKED, STALL_MS, catchUp, fillAttn, fillSession, follow, liveUrl, makeFollower, mapPlace, onEvent, packWrites, savedReply, sessionOf, shownReply, sseFrames, unpackLargest, wholeWrite, writing } from "../state.ts";
+
+import THINK from "./fixtures/think-marks.json" with { type: "json" };
 
 const tok = (i: number, text: string): TokenEvent => ({ i, id: i, text, p: 0.9, entropy: 0.1, alts: [], n_layers: null });
 
@@ -37,7 +39,7 @@ test("onEvent: an edit's replies continue the one edited: its tokens before the 
 	["A", " b", " c", " d", " e"].forEach((text, i) => onEvent(live, { type: "token", rid: "r", ...tok(i, text) }));
 	onEvent(live, { type: "end", rid: "r", n_tokens: 6, trace_id: "T0" });                // a stop token past the last
 	const r = live.reply!;
-	live.edit = { rid: "r", at: 2, steer: "remove~c/18-44", model: "m", word: "c", sent: true };
+	live.edit = { rid: "r", at: 2, steer: "remove~c/18-44", model: "m" };
 	// The edited token (its own token 0 is the reply's 2), then the rest from 3.
 	onEvent(live, { type: "start", rid: "a", edit: { of: "r", at: 2, steer: "remove~c/18-44" } });
 	assert.deepEqual(live.reply!.tokens, r.tokens.slice(0, 2));                             // the very tokens, unchanged
@@ -63,28 +65,62 @@ test("onEvent: an edit's replies continue the one edited: its tokens before the 
 	onEvent(live, { type: "token", rid: "c2", ...tok(0, " Y") });
 	assert.deepEqual(live.reply!.parts, [{ from: 0, rid: "r" }, { from: 2, rid: "a" }, { from: 3, rid: "b" }]);
 	onEvent(live, { type: "end", rid: "c2", n_tokens: 1, trace_id: "TC" });
-	// An edit of a reply this Pi does not hold: a reply of its own, nothing kept.
+	// An edit of a reply this Live does not hold: a reply of its own, nothing kept.
 	onEvent(live, { type: "start", rid: "c", edit: { of: "gone", at: 4 } });
 	onEvent(live, { type: "token", rid: "c", ...tok(0, "z") });
 	assert.deepEqual(live.reply!.tokens.map((t) => t.i), [0]);
 });
 
-test("onEvent: Pi's retry of an edit whose rest failed continues the edited reply again, though two replies came since", () => {
+test("onEvent: a retry of an edit whose rest failed continues the edited reply again, though two replies came since", () => {
 	const live = newLive();
 	onEvent(live, { type: "start", rid: "r" });
 	["A", " b", " c"].forEach((text, i) => onEvent(live, { type: "token", rid: "r", ...tok(i, text) }));
 	onEvent(live, { type: "end", rid: "r", n_tokens: 3, trace_id: "T0" });
-	live.edit = { rid: "r", at: 2, steer: "remove~c/18-44", model: "m", word: "c", sent: true };
+	live.edit = { rid: "r", at: 2, steer: "remove~c/18-44", model: "m" };
 	onEvent(live, { type: "start", rid: "a1", edit: { of: "r", at: 2 } });
 	onEvent(live, { type: "token", rid: "a1", ...tok(0, " C") });
 	onEvent(live, { type: "end", rid: "a1", n_tokens: 1, trace_id: "TA1" });
 	onEvent(live, { type: "start", rid: "b1", edit: { of: "a1", at: 3 } });
 	onEvent(live, { type: "token", rid: "b1", ...tok(0, " x") });
-	onEvent(live, { type: "end", rid: "b1", n_tokens: 1, trace_id: "TB1" });           // its stream failed; Pi retries
+	onEvent(live, { type: "end", rid: "b1", n_tokens: 1, trace_id: "TB1" });           // its stream failed; retried
 	onEvent(live, { type: "start", rid: "a2", edit: { of: "r", at: 2 } });
 	assert.deepEqual(live.reply!.tokens.map((t) => t.text), ["A", " b"]);
 	assert.deepEqual([live.reply!.edit?.rid, live.reply!.edit?.was], ["r", { id: 2, text: " c" }]);
 	assert.deepEqual(live.reply!.parts, [{ from: 0, rid: "r" }]);
+});
+
+test("Live.map and the dock's counts: Mistral 5 Nano's thinking ends at its [/THINK] as Qwen's at </think>", () => {
+	const live = newLive();
+	onEvent(live, { type: "start", rid: "n", model: "m" });
+	["[THINK]", " hm", " hm", "[/THINK]", "A"].forEach((text, i) => onEvent(live, { type: "token", rid: "n", ...tok(i, text) }));
+	onEvent(live, { type: "end", rid: "n", n_tokens: 5, trace_id: "Tn" });
+	assert.deepEqual([live.map![0].think, replyCounts(live.reply!.tokens).think], [3, 3]);
+});
+
+test("where the thinking ends: one rule with Python's (fixtures/think-marks.json, tests/test_think_marks.py): draw.ts thinkEnd; Live.map and the dock's counts from the prompt's state the first token's `think` carries, not known without it", () => {
+	assert.deepEqual([THINK_OPEN, THINK_CLOSE], [THINK.marks.map((m) => m[0]), THINK.marks.map((m) => m[1])]);
+	for (const c of THINK.cases) {
+		assert.equal(thinkEnd(c.tokens, c.opens), c.end, c.what);
+		assert.equal(thinkEnd(c.tokens), c.end_unknown, c.what);
+		for (const said of [true, false]) {
+			const live = newLive();
+			onEvent(live, { type: "start", rid: "g", model: "m" });
+			c.tokens.forEach((text, i) => onEvent(live, { type: "token", rid: "g", ...tok(i, text), ...(said && !i ? { think: c.opens } : {}) }));
+			onEvent(live, { type: "end", rid: "g", n_tokens: c.tokens.length, trace_id: "Tg" });
+			const want = said ? c.end : c.end_unknown, r = live.reply!;
+			assert.deepEqual([r.thinkOpen, live.map![0].think, replyCounts(r.tokens, r.thinkOpen).think], [said ? c.opens : undefined, want, want], c.what);
+		}
+	}
+	// several marks in one token read in order, as Python reads them: an opening and its end, the prompt closed
+	assert.equal(thinkEnd(["<think>b</think>", "Hi"], false), 0);
+	// an edit's reply keeps its base's state (its own prompt ends inside the base reply)
+	const live = newLive();
+	onEvent(live, { type: "start", rid: "a", model: "m" });
+	["Use", " </", "think", ">"].forEach((text, i) => onEvent(live, { type: "token", rid: "a", ...tok(i, text), ...(!i ? { think: false } : {}) }));
+	onEvent(live, { type: "end", rid: "a", n_tokens: 4, trace_id: "Ta" });
+	onEvent(live, { type: "start", rid: "b", model: "m", edit: { of: "a", at: 2 } });
+	onEvent(live, { type: "token", rid: "b", ...tok(0, "think"), think: true });
+	assert.equal(live.reply!.thinkOpen, false);
 });
 
 test("Live.map: each reply as it ends, a byte a token, in order; an edit's reply in the edited one's place, however often retried", () => {
@@ -96,11 +132,11 @@ test("Live.map: each reply as it ends, a byte a token, in order; an edit's reply
 	};
 	say("r", ["<think>", " hm", "</think>", "A", " b", " c"], 7);                       // a stop token past the last
 	assert.deepEqual([rids(), [...live.map![0].p], live.map![0].think, live.map![0].model], ["r", [60, 190, 190, 190, 190, 190], 2, "m"]);
-	say("s", [], 0);                                                                       // no tokens: nothing to draw
+	say("s", [], 0);                                                                      // no tokens: nothing to draw
 	onEvent(live, { type: "end", rid: "r", n_tokens: 6, trace_id: "Tr" });                  // a late copy of r's end: once
 	assert.equal(rids(), "r");
 	// Edited at token 4: drawn nowhere before a token of its own (r stays), then in r's place (mapPlace), and kept there.
-	live.edit = { rid: "r", at: 4, steer: "remove~b/18-44", model: "m", word: "b", sent: true };
+	live.edit = { rid: "r", at: 4, steer: "remove~b/18-44", model: "m" };
 	onEvent(live, { type: "start", rid: "a", model: "m", edit: { of: "r", at: 4 } });
 	assert.deepEqual(mapPlace(live.map!, live.reply), { at: -1, replace: false });
 	onEvent(live, { type: "token", rid: "a", ...tok(0, " B") });
@@ -108,7 +144,7 @@ test("Live.map: each reply as it ends, a byte a token, in order; an edit's reply
 	onEvent(live, { type: "end", rid: "a", n_tokens: 1, trace_id: "Ta" });
 	say("b", [" x"], 1, { of: "a", at: 5 });                                              // the rest of the edit
 	assert.equal(rids(), "b<r<a");
-	say("a2", [" B"], 1, { of: "r", at: 4 });                                             // Pi retried the edit: still one
+	say("a2", [" B"], 1, { of: "r", at: 4 });                                             // the edit retried: still one
 	assert.equal(rids(), "a2<r<a<b");
 	onEvent(live, { type: "end", rid: "b", n_tokens: 1, trace_id: "Tb" });                  // a late copy of an end replaced since
 	assert.equal(rids(), "a2<r<a<b");
@@ -119,8 +155,6 @@ test("Live.map: each reply as it ends, a byte a token, in order; an edit's reply
 	say("n", ["ok"]);
 	say("o", ["hi"], 1, undefined, "other");
 	assert.equal(rids(), "a2<r<a<b n o");
-	switchServer(live, "http://d:2", { running: false, restart() {} });                   // a model on the other server: kept
-	assert.equal(live.map?.length, 3);
 });
 
 test("Live.map: ds4's edit (the edited token's reply, then the rest's) kept once whichever end comes first", () => {
@@ -129,7 +163,7 @@ test("Live.map: ds4's edit (the edited token's reply, then the rest's) kept once
 		onEvent(live, { type: "start", rid: "r", model: "m" });
 		["A", " b", " c", " d", " e"].forEach((text, i) => onEvent(live, { type: "token", rid: "r", ...tok(i, text) }));
 		onEvent(live, { type: "end", rid: "r", n_tokens: 5, trace_id: "Tr" });
-		live.edit = { rid: "r", at: 4, steer: "remove~e/18-44", model: "m", word: "e", sent: true };
+		live.edit = { rid: "r", at: 4, steer: "remove~e/18-44", model: "m" };
 		onEvent(live, { type: "start", rid: "a", model: "m", edit: { of: "r", at: 4 } });
 		onEvent(live, { type: "token", rid: "a", ...tok(0, " E") });
 		onEvent(live, { type: "start", rid: "b", model: "m", edit: { of: "a", at: 5 } });   // the rest starts before a's end
@@ -207,23 +241,45 @@ test("makeFollower: one follower at a time; restart aborts the running one, stop
 	assert.equal(f.running, false);
 });
 
-test("switchServer: moves the stream and drops the old server's reply and steer labels; same server: nothing", () => {
-	const live = newLive();
-	let restarts = 0, renders = 0;
-	live.requestRender = () => void renders++;
-	const follower = { running: true, restart: () => void restarts++ };
-	live.reply = { rid: "r", tokens: [], done: false, prefill: 0, traceId: "t-old" };
-	live.prev = { rid: "q", tokens: [], done: true, prefill: 0 };
-	live.sentSteer = "angry@0.3";
-	live.requestSteer = "angry@0.3";
-	assert.equal(switchServer(live, "http://o:1", follower), false);
-	assert.equal(live.reply?.traceId, "t-old");
-	assert.equal(restarts, 0);
-	assert.equal(switchServer(live, "http://d:2", follower), true);
-	assert.deepEqual([live.base, live.reply, live.prev, live.sentSteer, live.requestSteer, restarts, renders],
-		["http://d:2", undefined, undefined, undefined, undefined, 1, 1]);
-	assert.equal(switchServer(live, "http://o:1", { running: false, restart: () => void restarts++ }), true);   // not following yet
-	assert.equal(restarts, 1);
+test("sseFrames: the frames one chunk gives, whatever the chunks (blank lines split across two, runs of newlines, a chunk of one)", () => {
+	const text = "\n\ndata: a\n\n\n: ping\n\ndata: bé\ndata: c\n\n\n\ndata: d\n\nrest";
+	const want = sseFrames()(text);
+	assert.deepEqual(want, ["", "data: a", "\n: ping", "data: bé\ndata: c", "", "data: d"]);
+	for (let size = 1; size <= 6; size++) for (let first = 0; first < size; first++) {
+		const frames = sseFrames(), got: string[] = [];
+		for (let a = 0, b = first || size; a < text.length; a = b, b += size) got.push(...frames(text.slice(a, b)));
+		assert.deepEqual(got, want, `chunks of ${size} after ${first}`);
+	}
+});
+
+test("follow: one large event in small chunks (each blank line split across two of them) parsed as the same events as one chunk", async () => {
+	const evs = [{ type: "start", rid: "r", model: "m" },
+		{ type: "prompt", rid: "r", n: 40000, tokens: Array.from({ length: 40000 }, (_, j) => [` é${j}`, 1]) },
+		{ type: "token", rid: "r", i: 0, id: 0, text: " A", p: 0.9, entropy: 0, alts: [] }];
+	const bytes = new TextEncoder().encode(`: connected\n\n${evs.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")}`);
+	const run = async (cuts: number[]) => {
+		const live = newLive(), abort = new AbortController(), saved = globalThis.fetch, seen: unknown[] = [];
+		const at = [0, ...cuts.filter((c) => c > 0 && c < bytes.length), bytes.length];
+		let k = 0;
+		const reader = { read: async () => {
+			if (k < at.length - 1) return { value: bytes.subarray(at[k], at[++k]), done: false };
+			abort.abort();
+			return { value: undefined, done: true };
+		} };
+		globalThis.fetch = (async () => ({ ok: true, status: 200, body: { getReader: () => reader } })) as any;
+		try {
+			await follow(live, abort.signal, { seen: (ev) => seen.push(ev) });
+		} finally {
+			globalThis.fetch = saved;
+		}
+		return { seen, chunks: at.length - 1 };
+	};
+	const one = await run([]);
+	const seps = bytes.reduce<number[]>((a, b, x) => (b === 10 && bytes[x + 1] === 10 ? [...a, x + 1] : a), []);
+	const small = await run([...new Set([...seps, ...Array.from({ length: Math.ceil(bytes.length / 4093) }, (_, x) => x * 4093)])].sort((a, b) => a - b));
+	assert.ok(bytes.length > 400_000 && small.chunks > 100 && seps.length === 4, `${bytes.length} bytes in ${small.chunks} chunks`);
+	assert.deepEqual(one.seen, evs);
+	assert.deepEqual(small.seen, evs);
 });
 
 test("follow: an aborted follower leaves live alone", async () => {
@@ -335,7 +391,7 @@ test("clean: what Python strips as whitespace a space, every other control chara
 	assert.ok(!("raw" in live.reply!.tokens[1]) && !("lens" in live.reply!.tokens[1]), "nothing added where nothing changed");
 });
 
-test("liveUrl: expert routing only while asked for", () => {
+test("liveUrl: each ask only while on; no client, every client's", () => {
 	const live = newLive();
 	assert.equal(liveUrl(live), "http://o:1/scope/api/live?client=pi-x");
 	live.experts = true;
@@ -343,18 +399,20 @@ test("liveUrl: expert routing only while asked for", () => {
 	live.experts = false;
 	live.lens = true;
 	assert.equal(liveUrl(live), "http://o:1/scope/api/live?client=pi-x&lens=true");
+	assert.equal(liveUrl({ base: "http://o:1", clientId: "" }), "http://o:1/scope/api/live");
+	assert.equal(liveUrl({ base: "http://o:1", clientId: "", experts: true, lens: true, writes: true, attn: true }),
+		"http://o:1/scope/api/live?experts=true&lens=true&writes=true&attn=true");
 });
 
-test("onEvent: the lens top 3s are kept on the newest MAX_LENS_TOP tokens only", () => {
+test("onEvent: the lens top 3s are kept on every token, however long the reply", () => {
 	const live = newLive();
 	onEvent(live, { type: "start", rid: "r" });
 	const lens10 = { l: [4], k: 3, i: [1, 2, 3], w: ["a", "b", "c"], c: [0, 1, 2], p: [10, 20, 30] };
-	for (let i = 0; i < MAX_LENS_TOP + 1; i++) onEvent(live, { type: "token", rid: "r", i, id: 2, text: "x", p: 1, entropy: 0, alts: [], lens10 });
+	for (let i = 0; i < 2049; i++) onEvent(live, { type: "token", rid: "r", i, id: 2, text: "x", p: 1, entropy: 0, alts: [], lens10 });
 	const toks = live.reply!.tokens;
-	assert.equal(toks[0].top, undefined);
-	assert.deepEqual([...toks[1].top!.id], [1, 2, 3]);
-	assert.equal(toks[1].top!.wp[0], 20);                                        // the written token (2) was second
-	assert.equal(toks.filter((t) => t.top).length, MAX_LENS_TOP);
+	assert.deepEqual([...toks[0].top!.id], [1, 2, 3]);
+	assert.equal(toks[0].top!.wp[0], 20);                                        // the written token (2) was second
+	assert.equal(toks.filter((t) => t.top).length, 2049);
 });
 
 test("onEvent: a reply that streamed with routing asked for and none came marks its model as without experts", () => {
@@ -569,6 +627,52 @@ test("onEvent: a repeated start of the reply being followed keeps the previous r
 	assert.deepEqual([live.prev?.rid, live.reply?.rid, live.reply?.tokens.length], ["A", "B", 1]);
 });
 
+test("onEvent: a request that arrives while another reads its prompt leaves that one's start as it came (model, steer, session)", () => {
+	const live = newLive();
+	const start = (rid: string, conversation: string) => ({ type: "start", rid, client: "h", model: "m", conversation, turn: 1, steer: "calm@0.4/24" });
+	onEvent(live, start("A", "c1"));
+	onEvent(live, { type: "prefill", rid: "A", client: "h", read: 512 });
+	onEvent(live, start("B", "c2"));                                            // registered on arrival, queued behind A
+	onEvent(live, { type: "prefill", rid: "A", client: "h", read: 1024 });
+	onEvent(live, { type: "token", rid: "A", client: "h", ...tok(0, "a") });
+	onEvent(live, { type: "end", rid: "A", client: "h", n_tokens: 1, trace_id: "tA" });
+	onEvent(live, { type: "prefill", rid: "B", client: "h", read: 256 });
+	onEvent(live, { type: "token", rid: "B", client: "h", ...tok(0, "b") });
+	onEvent(live, { type: "end", rid: "B", client: "h", n_tokens: 1, trace_id: "tB" });
+	const of = (r?: import("../state.ts").Reply) => [r?.rid, r?.model, r?.steer, r?.conversation, r?.turn, r?.prefill];
+	assert.deepEqual(of(live.prev), ["A", "m", "calm@0.4 L24", "c1", 1, 1024]);
+	assert.deepEqual(of(live.reply), ["B", "m", "calm@0.4 L24", "c2", 1, 256]);
+	assert.deepEqual(live.map!.map((m) => [m.rid, m.conversation]), [["A", "c1"], ["B", "c2"]]);
+});
+
+test("onEvent: two requests queued behind one reading its prompt each keep their start; a set-aside reply goes at its end", () => {
+	const live = newLive();
+	const start = (rid: string, conversation: string) => ({ type: "start", rid, client: "h", model: "m", conversation, turn: 1, steer: "calm@0.4/24" });
+	const of = (r?: import("../state.ts").Reply) => [r?.rid, r?.model, r?.steer, r?.conversation, r?.prefill];
+	onEvent(live, start("A", "c1"));
+	onEvent(live, { type: "prefill", rid: "A", client: "h", read: 512 });
+	onEvent(live, start("B", "c2"));                                            // both registered on arrival, queued behind A
+	onEvent(live, start("C", "c3"));
+	onEvent(live, start("D", "c4"));
+	onEvent(live, { type: "end", rid: "D", client: "h", n_tokens: 0 });         // D fails before a token, while set aside
+	assert.deepEqual([...live.aside!.keys()], ["A", "B", "C"]);
+	onEvent(live, { type: "prefill", rid: "A", client: "h", read: 1024 });
+	onEvent(live, { type: "token", rid: "A", client: "h", ...tok(0, "a") });
+	assert.deepEqual(of(live.reply), ["A", "m", "calm@0.4 L24", "c1", 1024]);
+	onEvent(live, { type: "end", rid: "A", client: "h", n_tokens: 1, trace_id: "tA" });
+	onEvent(live, { type: "prefill", rid: "B", client: "h", read: 256 });
+	onEvent(live, { type: "token", rid: "B", client: "h", ...tok(0, "b") });
+	assert.deepEqual(of(live.reply), ["B", "m", "calm@0.4 L24", "c2", 256]);
+	onEvent(live, { type: "end", rid: "B", client: "h", n_tokens: 1, trace_id: "tB" });
+	onEvent(live, { type: "prefill", rid: "C", client: "h", read: 128 });
+	onEvent(live, { type: "token", rid: "C", client: "h", ...tok(0, "c") });
+	onEvent(live, { type: "end", rid: "C", client: "h", n_tokens: 1, trace_id: "tC" });
+	assert.deepEqual(of(live.prev), ["B", "m", "calm@0.4 L24", "c2", 256]);
+	assert.deepEqual(of(live.reply), ["C", "m", "calm@0.4 L24", "c3", 128]);
+	assert.deepEqual(live.map!.map((m) => [m.rid, m.conversation]), [["A", "c1"], ["B", "c2"], ["C", "c3"]]);
+	assert.equal(live.aside!.size, 0);
+});
+
 test("packRouting: routing with an id or weight out of range is dropped, the token kept", () => {
 	const live = newLive();
 	onEvent(live, { type: "start", rid: "r" });
@@ -585,7 +689,20 @@ test("packRouting: routing with an id or weight out of range is dropped, the tok
 	assert.equal(live.reply!.maxExpert, 3);
 });
 
-test("onEvent: routing kept as typed arrays on the newest MAX_ROUTED tokens; the other stream's copies dropped", () => {
+test("packRouting: a token's expert_layers (each MoE layer's model layer) go onto its reply, not the token; one that does not fit is left out", () => {
+	const live = newLive();
+	onEvent(live, { type: "start", rid: "r" });
+	const tok = (i: number, expert_layers: any) => onEvent(live, { type: "token", rid: "r", i, id: i, text: "x", p: 1, entropy: 0, alts: [], experts: [1, 2, 3, 4], expert_w: [200, 55, 200, 55], expert_k: 2, expert_layers });
+	tok(0, undefined);
+	assert.equal(live.reply!.moeLayers, undefined, "an older server: none (labels by MoE index)");
+	for (const [i, bad] of [[3], [5, 5], [5, 3], [-1, 3], [1.5, 3], ["1", 3]].entries()) tok(i + 1, bad);
+	assert.equal(live.reply!.moeLayers, undefined, "two layers, ascending whole numbers, or none");
+	tok(7, [3, 7]);
+	assert.deepEqual(live.reply!.moeLayers, [3, 7], "dense layers between: the model's own numbers");
+	assert.ok(live.reply!.tokens.every((t: any) => t.expert_layers === undefined && t.experts), "kept once, on the reply; the routing kept");
+});
+
+test("onEvent: routing kept as typed arrays on every token, however long the reply; the other stream's copies dropped", () => {
 	const live = newLive();
 	onEvent(live, { type: "start", rid: "a", model: "Flash" });
 	onEvent(live, { type: "start", rid: "a", model: "Flash" });                     // the same start twice: one reply
@@ -601,10 +718,9 @@ test("onEvent: routing kept as typed arrays on the newest MAX_ROUTED tokens; the
 	assert.equal(live.reply!.tokens.length, 1);
 	token(1, { experts: [1, 2, 3], expert_w: [1, 2], expert_k: 2 });               // malformed routing: dropped, token kept
 	assert.equal(live.reply!.tokens[1].experts, undefined);
-	for (let i = 2; i < MAX_ROUTED + 2; i++) token(i, { experts: [1, 2], expert_w: [128, 127], expert_k: 2 });
-	assert.equal(live.reply!.tokens[0].experts, undefined);                        // past the bound: let go
-	assert.ok(live.reply!.tokens[2].experts);
-	assert.equal(live.reply!.tokens.filter((t) => t.experts).length, MAX_ROUTED);
+	for (let i = 2; i < 4098; i++) token(i, { experts: [1, 2], expert_w: [128, 127], expert_k: 2 });
+	assert.deepEqual([...live.reply!.tokens[0].experts!], [3, 700, 5, 6]);         // the oldest kept
+	assert.equal(live.reply!.tokens.filter((t) => t.experts).length, 4097);
 });
 
 test("onEvent: a late copy of a token past the stop does not grow a reply that ended", () => {
@@ -761,4 +877,142 @@ test("fillAttn: a reply shown without its prompt takes it and its tokens' attent
 	assert.deepEqual(r.prompt!.text, ["<|im_start|>", " Hi"]);
 	assert.deepEqual(r.attnLayers, [3]);
 	assert.ok(r.tokens.every((t) => t.attn?.src[0] === 1));
+});
+
+test("sessions: a reply's start gives it and MAP's copy its session and turn; sessionOf keeps its session's; a pinned reply is the one shown", () => {
+	const live = newLive();
+	const run = (rid: string, client: string, conversation: string, turn: number) => {
+		onEvent(live, { type: "start", rid, client, conversation, turn, model: "m" });
+		onEvent(live, { type: "token", rid, client, ...tok(0, "w") });
+		onEvent(live, { type: "end", rid, client, n_tokens: 1, trace_id: "t-" + rid });
+	};
+	run("a", "pi-1", "c1", 1);
+	run("b", "pi-2", "c1", 1);
+	run("c", "pi-1", "c1", 2);
+	assert.deepEqual([live.reply!.conversation, live.reply!.turn], ["c1", 2]);
+	assert.deepEqual(live.map!.map((m) => [m.client, m.conversation, m.turn]), [["pi-1", "c1", 1], ["pi-2", "c1", 1], ["pi-1", "c1", 2]]);
+	assert.deepEqual(sessionOf(live.map, live.reply!).map((m) => m.rid), ["a", "c"]);
+	const saved = savedReply(live, [{ type: "start", rid: "old", client: "pi-9", conversation: "c9", turn: 3 }, { type: "token", rid: "old", ...tok(0, "x") }, { type: "end", rid: "old", n_tokens: 1, trace_id: "t-old" }]);
+	assert.deepEqual([saved!.rid, saved!.done, saved!.traceId, saved!.conversation], ["old", true, "t-old", "c9"]);
+	assert.equal(savedReply(live, [{ type: "start", rid: "x" }]), undefined);      // no ended reply in them
+	live.pinned = saved;
+	assert.equal(shownReply(live)!.rid, "old");
+	onEvent(live, { type: "start", rid: "d", client: "pi-1", conversation: "c1", turn: 2 });   // the stream runs on beneath it
+	assert.equal(shownReply(live)!.rid, "old");
+	live.pinned = undefined;
+	assert.equal(shownReply(live)!.rid, "c");
+});
+
+test("fillSession: a session's saved replies MAP lacks, into MAP alone, newest first, in their order; stopped when asked", async () => {
+	const live = newLive();
+	const saved = (rid: string) => [{ type: "start", rid, client: "pi-1", conversation: "c", turn: 1 }, { type: "token", rid, ...tok(0, "w") }, { type: "end", rid, n_tokens: 1, trace_id: "t-" + rid }];
+	for (const ev of saved("R2")) onEvent(live, ev);
+	const shown = live.reply!, asked: string[] = [];
+	const get = async (path: string) => {
+		asked.push(path);
+		return path.startsWith("/api/replies") ? { replies: ["R0", "R1", "R2", "R3"].map((rid) => ({ id: "t-" + rid, rid })) } : { events: saved(path.split("/")[3].slice(2)) };
+	};
+	await fillSession(live, get, { ...shown, rid: "R3" });
+	assert.deepEqual(asked, [`/api/replies?last=${SESSION_ASKED}&conversation=c&client=pi-1`, "/api/traces/t-R1/events", "/api/traces/t-R0/events"]);
+	assert.deepEqual(live.map!.map((m) => m.rid), ["R0", "R1", "R2"]);
+	assert.deepEqual(live.ended, ["R2"]);                                          // not the stream's: never ended there
+	live.map = [];
+	asked.length = 0;
+	await fillSession(live, get, { ...shown, rid: "R3" }, () => asked.length < 2);
+	assert.deepEqual(live.map, []);                                                // stopped while its first was asked for
+	await fillSession(live, get, { ...shown, conversation: undefined });           // no session: nothing asked
+	assert.equal(asked.length, 2);
+	await fillSession(live, async () => { throw new Error("down"); }, shown);
+});
+
+test("writing: a reply started and neither ended nor cut off, followed (or the one before it) or held; an ended reply's late copy is not", () => {
+	const live = newLive();
+	assert.ok(!writing(live));
+	onEvent(live, { type: "start", rid: "a", model: "m" });
+	onEvent(live, { type: "token", rid: "a", ...tok(0, "x") });
+	assert.ok(writing(live));
+	onEvent(live, { type: "start", rid: "b", model: "m", client: "pi-2" });   // another client's, while a runs
+	onEvent(live, { type: "token", rid: "b", ...tok(0, "y") });
+	onEvent(live, { type: "end", rid: "b", n_tokens: 1 });
+	assert.ok(writing(live), "the one before still runs");
+	onEvent(live, { type: "end", rid: "a", n_tokens: 1 });
+	assert.ok(!writing(live));
+	live.held = [];
+	onEvent(live, { type: "token", rid: "a", ...tok(1, "late") });
+	assert.ok(!writing(live), "an ended reply's copy");
+	onEvent(live, { type: "start", rid: "c" });
+	assert.ok(writing(live), "held");
+	onEvent(live, { type: "cut" });
+	assert.ok(!writing(live), "its stream went away");
+	onEvent(live, { type: "start", rid: "d" });
+	onEvent(live, { type: "end", rid: "d" });
+	assert.ok(!writing(live));
+	live.held = undefined;
+	onEvent(live, { type: "start", rid: "e" });
+	onEvent(live, { type: "token", rid: "e", ...tok(0, "z") });
+	onEvent(live, { type: "cut" });   // follow, its stream gone
+	assert.ok(!writing(live) && live.reply!.done && live.reply!.unfinished);
+});
+
+test("catchUp with wait: no saved reply asked while one is being written; it streams meanwhile; after its end the saved ones go to MAP before it, once each", async () => {
+	const live: Live = { base: "", clientId: "", level: "on", connected: true, held: [] };
+	const saved = (rid: string) => [{ type: "start", rid, model: "m" }, { type: "token", rid, ...tok(0, "was") }, { type: "end", rid, n_tokens: 1, trace_id: "t-" + rid }];
+	const asked: string[] = [];
+	let listed!: () => void;
+	const listing = new Promise<void>((r) => (listed = r));
+	const get = async (path: string) => {
+		asked.push(path);
+		if (!path.startsWith("/api/replies")) return { events: saved(path.split("/")[3].slice(2)) };
+		if (asked.length === 1) await listing;
+		return { replies: [{ id: "t-a", rid: "a" }, { id: "t-b", rid: "b" }] };   // the new one not listed yet (saved after its end)
+	};
+	const running = catchUp(live, get, { wait: 1 });
+	// While the list is asked for, the stream brings a reply's start and first token: held, then taken (it is written).
+	onEvent(live, { type: "start", rid: "new", model: "m" });
+	onEvent(live, { type: "token", rid: "new", ...tok(0, "now") });
+	listed();
+	await new Promise((r) => setTimeout(r, 5));
+	assert.deepEqual(asked, [`/api/replies?last=${SAVED_ASKED}`]);
+	assert.equal(live.held, undefined);
+	assert.equal(shownReply(live)!.rid, "new");
+	onEvent(live, { type: "token", rid: "new", ...tok(1, " here") });   // drawn as it comes
+	assert.deepEqual(live.reply!.tokens.map((t) => t.text), ["now", " here"]);
+	await new Promise((r) => setTimeout(r, 5));
+	assert.equal(asked.length, 1);
+	onEvent(live, { type: "end", rid: "new", n_tokens: 2, trace_id: "t-new" });
+	await running;
+	// Asked after its end, bare (MAP alone), newest first.
+	assert.deepEqual(asked.slice(1), [`/api/replies?last=${SAVED_ASKED}`, "/api/traces/t-b/events", "/api/traces/t-a/events"]);
+	assert.deepEqual(live.map!.map((m) => m.rid), ["a", "b", "new"]);
+	assert.equal(shownReply(live)!.rid, "new");
+	assert.deepEqual(live.reply!.tokens.map((t) => [t.i, t.text]), [[0, "now"], [1, " here"]]);
+	assert.deepEqual([live.reply!.done, live.reply!.traceId, live.prev], [true, "t-new", undefined]);
+	onEvent(live, { type: "token", rid: "b", ...tok(5, "late") });   // a saved one's stream copy: dropped
+	assert.equal(shownReply(live)!.rid, "new");
+	assert.equal(live.held, undefined);
+});
+
+test("catchUp with wait: a reply whose stream goes away while it waits is cut off, and the catch-up runs on", async () => {
+	const live: Live = { base: "", clientId: "", level: "on", connected: true, held: [] };
+	onEvent(live, { type: "start", rid: "x", model: "m" });
+	onEvent(live, { type: "token", rid: "x", ...tok(0, "w") });
+	const asked: string[] = [];
+	const running = catchUp(live, async (path) => (asked.push(path), path.startsWith("/api/replies") ? { replies: [] } : {}), { wait: 1 });
+	await new Promise((r) => setTimeout(r, 5));
+	assert.deepEqual(asked, []);
+	onEvent(live, { type: "cut" });   // follow: its stream gone
+	await running;
+	assert.deepEqual(asked, [`/api/replies?last=${SAVED_ASKED}`]);
+	assert.ok(live.reply!.done && live.reply!.unfinished);
+});
+
+test("packWrites: a layer's whole raw contribution is one formula, the root of its streams' squares' sum (largest's brightness and the layers' spikes)", () => {
+	const r: any = {};
+	packWrites(r, { writes: [3, 4], write_k: 2 });
+	const t: any = { writes: [0, 5], write_k: 2 };
+	packWrites(r, t);
+	// whole 5 against its usual's whole ‖(3, 4)‖ = 5: 0.1 + 0.9 · 5 / 5 / 2 (a sum would give 5 / 7)
+	assert.deepEqual(unpackLargest(t.largest[0]), [1, Math.round(0.55 * 31) / 31]);
+	assert.equal(wholeWrite([3, 4, 0, 5], 0, 2), 5);
+	assert.deepEqual([...r.wholeUsual.mean], [5]);
 });

@@ -1,8 +1,10 @@
 """The expert tally: per checkpoint, how often each expert takes each token, counted from the traced chats, and the
-scores the dock's expert pages rank by.
+scores top's expert pages rank by.
 
-One rule counts everything: a token counts for an expert when the expert is among that token's K_TOP strongest
-routing weights (of the 10 it mixes). Per checkpoint (the served copies of one pool: their expert ids agree), at
+One rule counts everything (``strongest``): a token counts for an expert when the expert is among that token's K_TOP
+largest shares of its routed mix (store.expert_shares, of the 10 it mixes; ties in the router's order) and above 0: a
+token with fewer than K_TOP shares above 0 counts for those. top's reply count (expert.ts) is the same rule on the same
+bytes. Per checkpoint (the served copies of one pool: their expert ids agree), at
 ``models/<checkpoint>/experts-tally.npz`` under the data home, per MoE layer (its place among the MoE layers, as the
 live stream orders them):
 
@@ -12,12 +14,16 @@ live stream orders them):
     seen          the prompt-prefix hashes counted (sorted): a prompt's prefix already counted is not counted again
     ids           the trace ids counted: nothing is counted twice, by the live update or a rebuild
     E, N          experts a layer; token positions counted
+    us, uh, un    router weight (``usage``) over the reply tokens of the traces counted: per layer and expert the
+                  summed weights (each token's divided by their sum, so a layer's add up to the tokens routed there,
+                  what an expert's share is over: top's lights.ts Usage) and the tokens that chose it; the tokens summed
 
 Each saved chat grows it (``Updater``: after the save, from a thread of its own, while no request runs): its reply
 and the prompt tokens not already counted (the longest prefix of its tokens that an earlier counted trace had, and
 the rows its engine did not read, ``read_from``). Automated runs, steered replies (steering changes the routing) and
-models without routing are left out. A file lock orders the writers (oMLX and the ds4 proxy are separate processes);
-the file is replaced atomically, so a reader sees the old one or the new one. A failure logs once and skips.
+models without routing are left out. A file lock orders the writers (oMLX and the hosted engines' proxies are
+separate processes); the file is replaced atomically, so a reader sees the old one or the new one. A failure logs
+once and skips.
 
 The tally is derived from the user's chats (token counts carry names and project words): it lives only in the data
 home, never in the repo, a package or a concept pack; ``metalscope experts tally --clear`` deletes it, and the
@@ -27,9 +33,15 @@ No token text is stored: the routes decode ids with the model's own tokenizer.
 Scores: an expert's token mix P~(t|e) = (c + a P(t)) / (n_e + a),
 shrunk toward the background P(t) by ``a = floor_of(N)`` pseudo-tokens; its score the KL divergence from the
 background; experts under the same floor are not ranked. ``all``: the background is the layer's own mix. ``session``
-(one Pi client's traces): the background is each expert's own usual mix in the stored tally (the session's counts
-taken out of it), so a session's experts rank by what is unusual for them; with no stored tally, the session's own
-layer mix. Tokens rank by smoothed lift (c + 2) / (n_e P + 2).
+(one conversation's replies: its client and conversation id): the background is each
+expert's own usual mix in the stored tally (the session's counts taken out of it), so a session's experts rank by
+what is unusual for them; with no stored tally, the session's own layer mix. Tokens rank by smoothed lift
+(c + 2) / (n_e P + 2).
+
+A session's router weight (``usage``, top's ROUTING SPREAD AND USAGE): per MoE layer and expert, each reply token's
+weights divided by their sum, summed over its saved replies, each reply read once, steered ones included. Over all
+chats, the stored tally's (us .. un): the replies of the traces it counts, so steered replies and automated runs are
+left out there.
 """
 
 from __future__ import annotations
@@ -50,15 +62,15 @@ from typing import Callable, Optional
 import numpy as np
 
 from . import config, models
-from .store import is_automated, read_index, write_npz
+from .store import expert_shares, is_automated, read_index, write_npz
 
 log = logging.getLogger("metalscope")
 
-K_TOP = 3                 # a token counts for its K_TOP strongest experts
+K_TOP = 3                 # a token counts for its K_TOP strongest experts (strongest)
 SHIFT = 20                # token ids below 2**20 (a key is expert << SHIFT | token)
 FILE = "experts-tally.npz"
 CLEARED = "experts-tally.cleared"   # {"time": t}: catch_up leaves out the traces from before the last --clear
-VERSION = 1
+VERSION = 2               # 2: strongest keeps a row's experts above 0 among its K_TOP (1: all K_TOP or none)
 LIFT_PRIOR = 2.0          # the smoothed lift's pseudo-count, on observed and expected alike
 MIN_COUNT = {"all": 3, "session": 2}   # a token listed for an expert: at least this many of it
 COMPACT_ROWS = 300_000    # an Acc compacts past this many rows uncompacted (48 bytes a row: 14 MB)
@@ -75,8 +87,20 @@ def counted(entry: dict) -> bool:
     return bool(entry.get("experts")) and not entry.get("steer") and not is_automated(entry.get("client"))
 
 
+def strongest(ids: np.ndarray, shares: np.ndarray, k: int = K_TOP) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's k strongest experts ([n, min(k, its experts)] ids): its shares (store.expert_shares) largest first,
+    ties in the router's order, -1 where a share is 0 (none lost: fewer than k above 0 count for those); and whether
+    the row counts ([n] bool): one of them above 0. Top's lights.ts strongest."""
+    top = np.argsort(-shares.astype(np.int16), axis=1, kind="stable")[:, :k]
+    on = np.take_along_axis(shares, top, 1) > 0
+    return np.where(on, np.take_along_axis(ids, top, 1), -1), on.any(1)
+
+
 def floor_of(n: float, E: int, k: int = K_TOP) -> float:
-    """The shrinkage and the evidence floor for ``n`` tokens: a quarter of an expert's mean load (k n / E), at least 10."""
+    """The shrinkage and the evidence floor for ``n`` tokens: a quarter of an expert's mean load (k n / E), at least 10.
+    It counts K_TOP experts a token though a row whose shares round to 0 past its first one or two keeps fewer
+    (strongest): the floor is then a little high (a little more shrinkage and evidence asked; the counts themselves
+    exact), left so."""
     return max(k * n / max(E, 1) / 4, 10.0)
 
 
@@ -139,10 +163,19 @@ class Acc:
         self._kd: list[tuple] = []
         self._qd: list[tuple] = []
         self._pending = 0
+        self.use = Usage()
 
     @property
     def L(self) -> int:
         return len(self.rows)
+
+    def add_chat(self, path: Path, trace_id: str) -> bool:
+        """``add_trace``, and its reply's router weight into ``use`` (``reply_usage``: the arrays read twice)."""
+        got = reply_usage(path)
+        if got is None or not self.add_trace(path, trace_id):
+            return False
+        self.use.add(*got)
+        return True
 
     def _grow(self, L: int):
         while len(self.rows) < L:
@@ -173,20 +206,18 @@ class Acc:
                 pos = np.arange(max(start, off, 0), n)
                 rec = pos - off
                 ids = ids[rec].astype(np.int64)
-                w = (np.nan_to_num(z[f"router_probs/{l}"][rec].astype(np.float32)) if f"router_probs/{l}" in z.files
-                     else np.ones(ids.shape, np.float32))
-                w = np.where(ids < 0, -1.0, w)
-                top = np.argsort(-w, axis=1, kind="stable")[:, :K_TOP]
-                sel = np.take_along_axis(ids, top, 1)
-                ok = (np.take_along_axis(w, top, 1) >= 0).all(1) & (tok[pos] < (1 << SHIFT))
+                w = z[f"router_probs/{l}"][rec] if f"router_probs/{l}" in z.files else np.ones(ids.shape, np.float32)
+                sel, ok = strongest(ids, expert_shares(ids, w))
+                ok &= tok[pos] < (1 << SHIFT)
                 sel, tk = sel[ok], tok[pos][ok]
                 if len(sel):
                     E = max(E, int(sel.max()) + 1)
-                self._k[li].append((sel << SHIFT | tk[:, None]).ravel().astype(np.uint64))
+                on = sel >= 0                                 # strongest's -1: a share of 0, not counted
+                self._k[li].append((sel << SHIFT | tk[:, None])[on].astype(np.uint64))
                 s = np.sort(sel, 1)
                 pairs = [(s[:, a], s[:, b]) for a in range(s.shape[1]) for b in range(a + 1, s.shape[1])]
-                self._q[li].append(np.concatenate([a << 32 | b for a, b in pairs]).astype(np.uint64) if pairs
-                                   else np.zeros(0, np.uint64))
+                self._q[li].append(np.concatenate([(a << 32 | b)[a >= 0] for a, b in pairs]).astype(np.uint64)
+                                   if pairs else np.zeros(0, np.uint64))
                 self.rows[li] += int(ok.sum())
                 self._pending += len(sel)
                 if self._pending > COMPACT_ROWS:              # a layer at a time: a long trace's keys never all at once
@@ -248,6 +279,11 @@ class Stored:
     def cofire(self, li: int) -> tuple:
         return np.cumsum(self._z[f"q{li}"], dtype=np.uint64), self._z[f"d{li}"].astype(np.int64)
 
+    @functools.cached_property
+    def use(self) -> "Usage":
+        """The router weight over the counted replies."""
+        return Usage(self._z["us"].astype(np.float64), self._z["uh"].astype(np.int64), int(self._z["un"]))
+
 
 def _diff(k: np.ndarray) -> np.ndarray:
     return np.diff(k, prepend=np.uint64(0)).astype(np.uint64) if len(k) else k.astype(np.uint64)
@@ -261,6 +297,10 @@ def _save(path: Path, acc: Acc, old: Optional[Stored]) -> None:
     rows[:acc.L] += acc.rows
     if old:
         rows[:old.L] += old.rows
+    use = Usage()
+    for x in (old, acc):                                     # the old first: a rebuild sums in the live updates' order
+        if x is not None:
+            use.add(x.use.sum, x.use.hits, x.use.n)
 
     def parts():
         yield "version", np.array(VERSION)
@@ -269,6 +309,9 @@ def _save(path: Path, acc: Acc, old: Optional[Stored]) -> None:
         yield "rows", rows
         yield "ids", np.array(sorted(set(acc.ids) | (old.ids if old else set())), dtype=str)
         yield "seen", _diff(np.union1d(acc.seen, old.seen) if old else acc.seen)
+        yield "us", use.sum
+        yield "uh", use.hits
+        yield "un", np.array(use.n)
         for li in range(L):
             k = acc.layer(li) if li < acc.L else _EMPTY
             if old and li < old.L:
@@ -305,7 +348,7 @@ def add(entry: dict) -> bool:
         acc = Acc()
         if old is not None:
             acc.seen = old.seen
-        if not acc.add_trace(Path(entry["path"]), entry["id"]) or (old is not None and acc.L != old.L):
+        if not acc.add_chat(Path(entry["path"]), entry["id"]) or (old is not None and acc.L != old.L):
             return False
         _save(path, acc, old)
     return True
@@ -321,7 +364,7 @@ def rebuild(model: str) -> dict:
         acc = Acc()
         for e in entries:
             try:
-                acc.add_trace(Path(e["path"]), e["id"])
+                acc.add_chat(Path(e["path"]), e["id"])
             except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
                 log.warning("metalscope: %s not counted: %s", e["id"], exc)
         if acc.ids:
@@ -608,11 +651,11 @@ def _joined(accs: list) -> Acc:
 
 @dataclass
 class Session:
-    """One Pi client's replies of a checkpoint, each counted once: the ones the stored tally holds merged in one Acc
-    (``held``, their ids ``held_ids``: what the reference takes out of the tally), the newest others a reply each
-    (``fresh``, trace id -> its counts), older others merged (``apart``, ids ``apart_ids``: never taken out), and every
-    trace id read (``read``, those that did not read included). Kept a reply each, the counts grew with every reply of
-    a long session; merged, they grow with the (expert, token) pairs it meets."""
+    """One session's replies of a checkpoint (``mine``), each counted once: the ones the stored tally holds merged in
+    one Acc (``held``, their ids ``held_ids``: what the reference takes out of the tally), the newest others a reply
+    each (``fresh``, trace id -> its counts), older others merged (``apart``, ids ``apart_ids``: never taken out), and
+    every trace id read (``read``, those that did not read included). Kept a reply each, the counts grew with every
+    reply of a long session; merged, they grow with the (expert, token) pairs it meets."""
     held: Optional[Acc] = None
     fresh: dict = field(default_factory=dict)
     read: set = field(default_factory=set)
@@ -626,7 +669,7 @@ class Session:
 
 
 def _reference(held: Optional[Acc], li: int, st: Stored) -> tuple:
-    """The stored tally's layer ``li`` with the session's replies it holds (``held``) taken out: keys, counts, tokens."""
+    """The stored tally's layer ``li`` without the session's replies it holds (``held``): keys, counts, tokens."""
     x = held if held is not None and li < held.L else None
     rk, rc = _merge(st.layer(li), x.layer(li) if x else _EMPTY, -1)
     return rk, rc, max(int(st.rows[li]) - (x.rows[li] if x else 0), 1)
@@ -691,14 +734,20 @@ def stored(model: str) -> Optional[Stored]:
     return _keep(_STORED, (str(path), s.st_ino, s.st_mtime_ns, s.st_size), lambda: _stored_or_none(path), 2)
 
 
-def session(model: str, client: str, st: Optional[Stored] = None) -> Session:
-    """One Pi client's saved traces of the model's checkpoint (``counted`` ones), each reply counted in memory once,
-    new ones added on each call; those the stored tally ``st`` holds merged into ``held``, all but the newest
+def mine(e: dict, client: Optional[str], conversation: Optional[str]) -> bool:
+    """A saved trace of the session: of ``client`` and ``conversation``."""
+    return e.get("client") == client and e.get("conversation") == conversation
+
+
+def session(model: str, client: Optional[str], st: Optional[Stored] = None,
+            conversation: Optional[str] = None) -> Session:
+    """One session's saved traces of the model's checkpoint (``counted`` ones, ``mine``), each reply counted in memory
+    once, new ones added on each call; those the stored tally ``st`` holds merged into ``held``, all but the newest
     SESSION_FRESH of the others into ``apart``. A copy to score: a merge makes a new Acc, never changes one a copy
     has. When the tally no longer holds a reply in ``held`` (a clear, a rebuild, a pruned trace) or now holds one in
     ``apart`` (the catch-up counted it), the session is counted again, so the tally's replies are always the ones
     taken out."""
-    key = (str(config.home()), models.checkpoint_of(model), client)
+    key = (str(config.home()), models.checkpoint_of(model), client, conversation)
     have = st.ids if st is not None else set()
     of = models.checkpoint_lookup()
     with _SESSION_LOCK:                                                   # one request adds a trace at a time
@@ -708,7 +757,7 @@ def session(model: str, client: str, st: Optional[Stored] = None) -> Session:
             with _CACHE_LOCK:
                 _SESSIONS[key] = s
         for e in reversed(read_index()):
-            if e.get("client") != client or not counted(e) or e["id"] in s.read or of(e.get("model")) != key[1]:
+            if not mine(e, client, conversation) or not counted(e) or e["id"] in s.read or of(e.get("model")) != key[1]:
                 continue
             s.read.add(e["id"])                                           # not asked again, read or not
             acc = Acc()
@@ -727,25 +776,111 @@ def session(model: str, client: str, st: Optional[Stored] = None) -> Session:
         return Session(s.held, dict(s.fresh), set(s.read), s.apart, set(s.held_ids), set(s.apart_ids))
 
 
-def layer_view(model: str, li: int, client: Optional[str] = None) -> Optional[Layer]:
-    """Layer ``li`` scored: ``all`` (the stored tally) without ``client``, else that client's session. None when
-    there is nothing to score (no tally, an empty session)."""
+def layer_view(model: str, li: int, client: Optional[str] = None,
+               conversation: Optional[str] = None) -> Optional[Layer]:
+    """Layer ``li`` scored: ``all`` (the stored tally) without ``conversation``, else that session (``mine``: of
+    ``client`` and ``conversation``). None when there is nothing to score (no tally, an empty session)."""
     if li < 0:
         raise ValueError("layer must be 0 or more")
     catch_up(model)
     st = stored(model)
-    if client:
-        s = session(model, client, st)
+    if conversation:
+        s = session(model, client, st, conversation)
         L = max([a.L for a in s.parts], default=0)
         if not L:
             return None
         if li >= L:
             raise ValueError(f"layer must be 0 to {L - 1}")
-        key = ("session", str(config.home()), models.checkpoint_of(model), client, li, len(s.read), tuple(s.fresh),
-               len(s.held_ids), st.path if st else None, len(st.ids) if st else 0, st.N if st else 0)
+        key = ("session", str(config.home()), models.checkpoint_of(model), client, conversation, li, len(s.read),
+               tuple(s.fresh), len(s.held_ids), st.path if st else None, len(st.ids) if st else 0, st.N if st else 0)
         return _keep(_SCORED, key, lambda: score_session(s, li, st), 4)
     if st is None:
         return None
     if li >= st.L:
         raise ValueError(f"layer must be 0 to {st.L - 1}")
     return _keep(_SCORED, ("all", str(st.path), st.N, len(st.ids), li), lambda: score_all(st, li), 4)
+
+
+# -- a session's router weight ----------------------------------------------------------------------------------------
+
+
+@dataclass
+class Usage:
+    """A session's router weight (``usage``): per MoE layer and expert, the weights summed (``sum``) and the tokens
+    that chose it (``hits``), over ``n`` reply tokens of the traces ``ids``; ``read``: every trace id read, those
+    without routing included."""
+    sum: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)))
+    hits: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), np.int64))
+    n: int = 0
+    ids: list = field(default_factory=list)
+    read: set = field(default_factory=set)
+
+    def add(self, s: np.ndarray, h: np.ndarray, n: int, trace_id: Optional[str] = None) -> None:
+        L, E = max(self.sum.shape[0], s.shape[0]), max(self.sum.shape[1], s.shape[1])
+        if (L, E) != self.sum.shape:
+            self.sum, self.hits = (np.pad(x, ((0, L - x.shape[0]), (0, E - x.shape[1]))) for x in (self.sum, self.hits))
+        self.sum[:s.shape[0], :s.shape[1]] += s
+        self.hits[:h.shape[0], :h.shape[1]] += h
+        self.n += n
+        if trace_id is not None:
+            self.ids.append(trace_id)
+
+
+def reply_usage(path: Path) -> Optional[tuple]:
+    """One saved trace's reply tokens' router weight, as top sums a live reply's (lights.ts Usage): per MoE layer, each
+    token's shares (store.expert_shares) divided by their sum, summed per expert, and each expert's hits (a share above
+    0); and the reply tokens with routing at some layer. None without routing."""
+    meta = json.loads((path / "meta.json").read_text())
+    P, n = int(meta["prompt_len"]), len(meta["tokens"])
+    rows, routed = [], np.zeros(n, bool)
+    with np.load(path / "arrays.npz") as z:
+        for l in sorted(int(k.split("/")[1]) for k in z.files if k.startswith("router_ids/")):
+            ids = z[f"router_ids/{l}"]
+            off = n - ids.shape[0]                                    # records are right-aligned to the tokens
+            rec = np.arange(max(P, off, 0), n) - off
+            ids = ids[rec].astype(np.int64)
+            w = z[f"router_probs/{l}"][rec] if f"router_probs/{l}" in z.files else np.ones(ids.shape, np.float32)
+            w = expert_shares(ids, w).astype(np.float64)
+            tot = w.sum(1, keepdims=True)
+            routed[rec + off] |= tot[:, 0] > 0
+            rows.append((ids, np.divide(w, tot, out=np.zeros_like(w), where=tot > 0)))
+    if not rows:
+        return None
+    E = max([int(meta.get("num_experts") or 0)] + [int(ids.max()) + 1 for ids, _ in rows if ids.size])
+    s, h = np.zeros((len(rows), E)), np.zeros((len(rows), E), np.int64)
+    for li, (ids, share) in enumerate(rows):
+        on = share > 0
+        s[li] = np.bincount(ids[on], weights=share[on], minlength=E)
+        h[li] = np.bincount(ids[on], minlength=E)
+    return s, h, int(routed.sum())
+
+
+_USAGES: "OrderedDict[tuple, Usage]" = OrderedDict()
+
+
+def usage(model: str, conversation: str, client: Optional[str] = None) -> Usage:
+    """The session's (``mine``: ``client`` and ``conversation``) router weight over its saved replies of the model's
+    checkpoint that routed, steered ones included (they are the session's), automated runs left out: each trace read
+    once and kept summed, new ones added on each call; counted afresh when one counted is gone (pruned). A copy."""
+    key = (str(config.home()), models.checkpoint_of(model), client, conversation)
+    of = models.checkpoint_lookup()
+    entries = [e for e in read_index() if mine(e, client, conversation) and e.get("experts")
+               and not is_automated(e.get("client")) and of(e.get("model")) == key[1]]
+    with _SESSION_LOCK:
+        u = _keep(_USAGES, key, Usage, 4)
+        if set(u.ids) - {e["id"] for e in entries}:
+            u = Usage()
+            with _CACHE_LOCK:
+                _USAGES[key] = u
+        for e in reversed(entries):                                       # oldest first
+            if e["id"] in u.read:
+                continue
+            u.read.add(e["id"])                                           # not asked again, read or not
+            try:
+                got = reply_usage(Path(e["path"]))
+            except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
+                log.warning("metalscope: %s not in the session's usage: %s", e["id"], exc)
+                continue
+            if got is not None:
+                u.add(*got, e["id"])
+        return Usage(u.sum.copy(), u.hits.copy(), u.n, list(u.ids), set(u.read))

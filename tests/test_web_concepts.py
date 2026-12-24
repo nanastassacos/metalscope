@@ -1,4 +1,4 @@
-"""The concepts and steering routes behind Pi's /steer and /scope."""
+"""The concepts and steering routes behind top's steer screen and `:` commands."""
 
 import dataclasses
 import json
@@ -36,10 +36,11 @@ def test_concepts_route_lists_profiles_and_steer_state(client):
     assert r["concepts"][0]["name"] == "toy" and r["concepts"][0]["reader"]["layer"] == 1
     assert r["concepts"][0]["calibration"] is None
     assert r["concepts"][0]["steer"] is None                           # not calibrated: no default dose
-    # The served model's chat calibration is passed through for Pi, only while the profile is the one it was made
+    # The served model's chat calibration is passed through for top, only while the profile is the one it was made
     # from; another served copy's never is.
     prof = models.profile_path("tiny", "toy")
-    cal = dict(version=4, concept="toy", layer=1, default_dose=0.3, good=16, turns=18, profile_mtime=prof.stat().st_mtime)
+    cal = dict(version=4, concept="toy", layer=1, default_dose=0.3, good=16, turns=18, norms=None,
+               profile_mtime=prof.stat().st_mtime)
     models.link("tiny-ds4", "tiny")
     other = models.calibration_path("tiny-ds4", "toy")
     other.parent.mkdir(parents=True)
@@ -51,27 +52,11 @@ def test_concepts_route_lists_profiles_and_steer_state(client):
     item = c.get("/scope/api/concepts").json()["concepts"][0]
     assert item["calibration"] == cal
     assert (item["steer"]["strength"], item["steer"]["basis"]) == (0.3, "chat")
-    mine.write_text(json.dumps(dict(cal, version=3)))                  # an older calibration: ignored
-    item = c.get("/scope/api/concepts").json()["concepts"][0]
-    assert item["calibration"] is None and item["steer"] is None
-    mine.write_text(json.dumps(cal))
     os.utime(prof, (1, 1))                                             # re-profiled: the vector may have moved
     assert c.get("/scope/api/concepts").json()["concepts"][0]["calibration"] is None
     for bad in ("not json", "[1, 2]"):
         mine.write_text(bad)
         assert c.get("/scope/api/concepts").json()["concepts"][0]["calibration"] is None
-    # The replies route reads the served model's own conversations: one message plain and steered at the default.
-    mine.write_text(json.dumps(dict(cal, profile_mtime=prof.stat().st_mtime)))
-    row = lambda dose, answer: json.dumps(dict(arc="casual", dose=dose, turn=1, attempt=1, failed=None, user="Hey!", tool=False,
-                                               answer=answer, text=f"t</think>{answer}"))
-    models.replies_path("tiny", "toy").write_text("\n".join([row(0.0, "plain"), row(0.3, "steered")]))
-    models.grades_path("tiny", "toy").write_text(json.dumps(dict(rounds=[dict(grades=[
-        dict(arc="casual", dose=0.3, turn=1, kind="turn", style=2, coherence=3, broken=False)])])))
-    sample = c.get("/scope/api/concepts/toy/replies").json()["sample"]
-    assert (sample["steered"], sample["plain"], sample["prompt"], sample["good"], sample["style"]) == ("steered", "plain", "Hey!", True, 2)
-    models.replies_path("tiny", "toy").unlink()
-    models.replies_path("tiny-ds4", "toy").write_text("\n".join([row(0.0, "plain"), row(0.3, "steered")]))
-    assert c.get("/scope/api/concepts/toy/replies").json()["sample"] is None          # another copy's replies: not these
     # Steering on and off from the API.
     assert c.post("/scope/api/steer", json=dict(enabled=True)).json() == dict(steer_enabled=True)
     assert config.load_settings()["steer"] is True
@@ -141,8 +126,9 @@ def test_words_route_loads_no_lens_of_its_own_and_one_for_calls_at_once(client, 
     assert len(loads) == 1
 
 
-def test_words_route_gives_the_workspace_band_and_the_words_cut_to_a_token(client):
-    """A removal's layers (jlens.workspace_band) and whether a word is one token: the dock's LENS edit needs both."""
+def test_words_route_gives_the_workspace_band_and_refuses_a_word_of_more_than_one_token(client):
+    """A removal's layers (jlens.workspace_band), the word edit needs them; a word of more than one token, a 400
+    naming it (vectors.from_lens), nothing saved."""
     import mlx.core as mx
     from types import SimpleNamespace
     from metalscope import jlens
@@ -158,7 +144,9 @@ def test_words_route_gives_the_workspace_band_and_the_words_cut_to_a_token(clien
     mx.eval(list(tracer.lens.lens.jacobians.values()))                                  # no lazy arrays across threads
     r = c.post("/scope/api/steer/words", json=dict(model="tiny", name="soccer", words=["soccer"])).json()
     assert r["band"] == [1, 1] and r["cut"] == [] and "suggested_layer" not in r
-    assert c.post("/scope/api/steer/words", json=dict(model="tiny", name="pineapple", words=["pineapple"])).json()["cut"] == ["pineapple"]
+    r = c.post("/scope/api/steer/words", json=dict(model="tiny", name="fruit", words=["soccer", "pineapple", "brocolli"]))
+    assert r.status_code == 400 and r.json()["detail"] == "pineapple, brocolli: more than one token; a word vector takes one-token words"
+    assert vectors.find_vector("tiny", "fruit") is None
     assert jlens.workspace_band(48) == (18, 44)                                         # Flash Next: the tested band
     # ids: the tokens themselves (the dock's eyepiece), each its word; no first piece after a space, so never cut.
     post = lambda **kw: c.post("/scope/api/steer/words", json=dict(model="tiny", name="pineapple", **kw))
@@ -223,7 +211,7 @@ def test_mount_puts_the_routes_ahead_of_a_catch_all(tmp_path, monkeypatch):
         return {"catch_all": path}
 
     web.mount(app, omlx_backend.BACKEND)
-    app.dependency_overrides[middleware._local_only] = lambda: None
+    app.dependency_overrides[middleware.local_only] = lambda: None
     c = TestClient(app)
     assert "catch_all" not in c.get("/scope/api/concepts").json()
     assert c.get("/elsewhere").json() == {"catch_all": "elsewhere"}
@@ -236,12 +224,12 @@ def test_concept_calibrate_route_says_400_for_bad_input_and_409_when_it_cannot_s
         r = c.post("/scope/api/concept/calibrate", json=body)
         assert r.status_code == status, (body, r.text)
         assert why in r.json()["detail"], (body, r.text)
-    assert c.get("/scope/api/jobs").json()["jobs"] == []
+    assert c.get("/scope/api/jobs").json() == dict(latest=None)
 
 
 def test_a_concept_with_malformed_files_is_an_error_on_its_item_not_a_500(client):
     """A pulled pack's profile.json or calibration.json is not checked field by field: one bad field must not take
-    Pi's whole concept list or Steer page down."""
+    top's whole concept list or steer screen down."""
     c, home = client
     fake_profile(home)
     MANAGER.attach(tiny_llama(), "tiny", Tok())
@@ -252,7 +240,7 @@ def test_a_concept_with_malformed_files_is_an_error_on_its_item_not_a_500(client
     cal = models.calibration_path("tiny", "reader")
     cal.parent.mkdir(parents=True, exist_ok=True)
     cal.write_text(json.dumps(dict(version=4, concept="reader", layer=1, default_dose="x", good="many", turns=18,
-                                   strengths=[1, "a"], plain=3, profile_mtime=models.profile_path("tiny", "reader").stat().st_mtime)))
+                                   strengths=[1, "a"], plain=3, norms=None, profile_mtime=models.profile_path("tiny", "reader").stat().st_mtime)))
     lib = home / "concepts" / "junk"                    # a definition that is not one
     lib.mkdir(parents=True)
     (lib / "concept.json").write_text("[1]")
@@ -285,9 +273,8 @@ def test_names_that_become_paths_or_arguments_are_checked(client, monkeypatch):
                   c.post("/scope/api/concept/calibrate", json=dict(name="x", model=bad))):
             assert r.status_code == 400 and "bad model name" in r.json()["detail"], (bad, r.request.url, r.text)
     for bad in (".hidden", "-x", "%2E%2E"):
-        for path in (f"/scope/api/concepts/{bad}/replies", f"/scope/api/steering/{bad}/chats"):
-            r = c.get(path, params=dict(model="tiny"))
-            assert r.status_code == 400 and "bad concept name" in r.json()["detail"], (path, r.text)
+        r = c.get(f"/scope/api/steering/{bad}/chats", params=dict(model="tiny"))
+        assert r.status_code == 400 and "bad concept name" in r.json()["detail"], (bad, r.text)
     assert not (home.parent / "checkpoint.json").exists() and not (home / "checkpoint.json").exists()
     assert c.get("/scope/api/concepts", params=dict(model="org/Qwen3.5-35B-A3B-4bit")).status_code == 200   # a path's last part
     listed = scope_client(web.Backend("omlx", frozenset({"load_copy"}), lambda: {"m": {}}))   # the lens fit, as the other jobs
@@ -296,8 +283,7 @@ def test_names_that_become_paths_or_arguments_are_checked(client, monkeypatch):
         assert r.status_code == 409 and "other is not being served" in r.json()["detail"]
 
 
-def test_jobs_route_lists_every_kind_and_marks_one_seen(client):
-    """/scope/api/jobs (was /scope/api/concept/jobs): the newest job in full, the last ten briefly, the GPU holder."""
+def test_jobs_route_gives_the_newest_job_in_full_and_cancels_one(client):
     from metalscope.learn import state
     c, home = client
     for i, (kind, extra) in enumerate([("learn", dict(result=dict(steerable=False, reason="can't be steered: x"))),
@@ -307,11 +293,8 @@ def test_jobs_route_lists_every_kind_and_marks_one_seen(client):
         (d / "state.json").write_text(json.dumps(dict(job=f"j-{i}", kind=kind, name=f"n{i}", phase="done", outcome="done",
                                                       started=100 + i, pid=1, **extra)))
     r = c.get("/scope/api/jobs").json()
-    assert r["latest"]["job"] == "j-1" and r["latest"]["kind"] == "calibrate" and r["gpu"] is None
-    assert [(j["kind"], j["steerable"]) for j in r["jobs"]] == [("learn", False), ("calibrate", None)]
-    assert not any("decision" in j for j in r["jobs"])
-    assert r["jobs"][1]["calibration"] == dict(default_dose=0.3, good=15, turns=18)
-    assert c.post("/scope/api/jobs/j-0/seen").json() == dict(seen=True) and state.read_state("j-0")["seen"]
+    assert list(r) == ["latest"] and r["latest"]["job"] == "j-1" and r["latest"]["kind"] == "calibrate"
+    assert r["latest"]["result"]["calibration"]["default_dose"] == 0.3
     assert c.post("/scope/api/jobs/j-1/cancel").json() == dict(cancelled=False)        # done: nothing to stop
     assert c.post("/scope/api/jobs/bad%20id/cancel").status_code == 400
     assert c.get("/scope/api/concept/jobs").status_code in (404, 405)                    # a clean rename: no old route
@@ -346,9 +329,8 @@ def test_status_says_what_the_omlx_backend_can_do_and_each_models_thinking(clien
                           "remote": dict(reasoning=False, thinking_format=None, tested=False, edit=False)}
     # Patched for the edit: a loaded model takes it unless oMLX parses its replies with a parser the edit does not
     # seed (the predicate its refusal uses,
-    # patches._refuses_edit); one not loaded has no parser decided yet, so no `edit` (Pi asks again once a reply starts).
+    # patches._refuses_edit); one not loaded has no parser decided yet, so no `edit` (top asks again once a reply starts).
     monkeypatch.setattr(omlx_patches, "APPLIED", {"patch_engine_core", "patch_scheduler"})
-    monkeypatch.setattr(omlx_patches, "_DETOKENIZERS", True)
     st = c.get("/scope/api/status").json()
     assert "edit_at" in st["caps"]
     assert {m: (x["tested"], x.get("edit")) for m, x in st["chat"].items()} == {
@@ -374,7 +356,7 @@ def test_concept_learn_picks_its_engine_by_capability(client, monkeypatch):
     import metalscope.learn.plan as learn_plan
     with monkeypatch.context() as mp:              # no plan where none can run (its checks read the texts)
         mp.setattr(learn_plan, "learn_plan", lambda *a, **k: pytest.fail("a plan built"))
-        # Pi's confirm never shown
+        # top's confirm never shown
         plan = bare.get("/scope/api/concept/learn", params=dict(name="fluffy", model="m")).json()
     assert plan == dict(name="fluffy", taken=r.json()["detail"])
     # No traced replies of m yet: refused in the plan, before anything is unloaded, saying what to do.
@@ -383,7 +365,7 @@ def test_concept_learn_picks_its_engine_by_capability(client, monkeypatch):
     assert "chat a few unsteered messages with m first" in plan["taken"]
     from tests.hosted_helpers import write_norms
     write_norms("m", [0, 1])
-    # What /concept learn NAME would do, for Pi's confirm: a shipped concept's texts, copied for the model.
+    # What concept learn NAME would do, for top's confirm: a shipped concept's texts, copied for the model.
     plan = c.get("/scope/api/concept/learn", params=dict(name="fluffy", model="m")).json()
     assert plan == dict(name="fluffy", model="m", source="shipped", taken=None,          # the texts themselves stay out
                         texts="texts: hand-written by Claude Fable 5.1 (2026-10-05)", notes=[], corpus=None, engine=None,
@@ -408,7 +390,7 @@ def test_concept_learn_picks_its_engine_by_capability(client, monkeypatch):
 
 
 def test_concept_job_routes_refuse_a_model_this_server_does_not_serve(client, monkeypatch):
-    """Pi's /concept learn and calibrate name the model: one this server doesn't list is a 409 saying how to start it
+    """top's concept learn and calibrate name the model: one this server doesn't list is a 409 saying how to start it
     (a server that can't list its models lets the name through, as the tests above show)."""
     from types import SimpleNamespace
     from metalscope.learn import spawn
@@ -461,9 +443,9 @@ def test_the_delete_route_moves_one_checkpoints_folder_to_the_trash(client, monk
     (models.concept_dir("tiny", "toy") / "pos.txt").write_text("a")         # its texts: they go with it
     MANAGER.attach(tiny_llama(), "tiny", Tok())
     assert len(c.get("/scope/api/concepts").json()["concepts"]) == 1
-    monkeypatch.setattr(state, "busy_with", lambda name: f"a job is running: calibrating {name} (/scope jobs)")
+    monkeypatch.setattr(state, "busy_with", lambda name: f"a job is running: calibrating {name} (metalscope jobs)")
     r = c.post("/scope/api/concept/delete", json=dict(name="toy", model="tiny"))
-    assert r.status_code == 409 and r.json()["detail"] == "a job is running: calibrating toy (/scope jobs)"
+    assert r.status_code == 409 and r.json()["detail"] == "a job is running: calibrating toy (metalscope jobs)"
     monkeypatch.setattr(state, "busy_with", lambda name: None)
     assert c.post("/scope/api/concept/delete", json=dict(name="../x", model="tiny")).status_code == 400
     # Names that are not one folder: refused, nothing moved (not the concept's texts, not every concept).
@@ -522,16 +504,10 @@ def test_the_concepts_route_lists_the_library_not_learned_on_the_model(client):
     assert "theirs" not in {x["name"] for x in c.get("/scope/api/concepts").json()["library"]}
 
 
-def test_steering_route_lists_a_profile_graded_before_the_ladder_grades_went(client):
-    """A profile whose dose ladder was graded (generation.grades) and split (split) lists as any other: its name, title
-    and description, no ladder; a broken one with its error, not a 500."""
+def test_steering_route_lists_a_profile_and_a_broken_one_with_its_error(client):
     c, home = client
-    _, prof = fake_profile(home)
+    fake_profile(home)
     p = models.profile_path("tiny", "toy")
-    prof["generation"]["grades"] = dict(grader=dict(model="judge", engine="external", thinking=False), rubric=1, made="t",
-                                        seconds=1.0, items=[dict(item=0, strength=0.5, style=3, coherence=2, note="soft")])
-    prof["split"] = dict(layer=1, strength=0.5, readable_share=0.4)
-    p.write_text(json.dumps(prof))
     r = c.get("/scope/api/steering", params=dict(model="tiny")).json()
     assert r["checkpoint"] == "tiny" and "checkpoints" not in r
     (toy,) = r["concepts"]
@@ -561,7 +537,7 @@ def _calibrated(served, name, prof_path, dose=0.4, good=14):
     strength = dict(dose=dose, good=good, turns=18, attempts=19, failed=dict(tool=1, thinking=0, short=0), coherence=3.0, graded=18)
     plain = dict(strength, dose=0.0, good=0, attempts=18, failed=dict(tool=0, thinking=0, short=0))
     (d / "calibration.json").write_text(json.dumps(dict(version=4, concept=name, layer=1, default_dose=dose, good=good,
-                                                        turns=18, plain=plain, strengths=[strength],
+                                                        turns=18, plain=plain, strengths=[strength], norms=None,
                                                         profile_mtime=prof_path.stat().st_mtime)))
 
 
@@ -625,7 +601,7 @@ def test_a_lens_size_set_where_another_setting_is_invalid_answers_400(client):
 
 
 def test_lens_layers_route_answers_409_without_a_loaded_model(client):
-    """409, not 404: Pi reads a 404 as a server without the route (not restarted since) and shows nothing."""
+    """409, not 404: top reads a 404 as a server without the route (not restarted since) and shows nothing."""
     c, home = client
     for r in (c.get("/scope/api/lens/layers", params=dict(model="tiny")), c.post("/scope/api/lens/layers", json=dict(model="tiny", step=1))):
         assert r.status_code == 409 and "not loaded" in r.json()["detail"]
@@ -637,7 +613,7 @@ def test_lens_layers_route_answers_409_without_a_loaded_model(client):
 
 
 def test_lens_layers_on_a_model_the_hooks_cannot_read_answer_409_with_why(client):
-    """A model no adapter reads (Inkling 2 on an oMLX before 0.8.3; here one without decoder layers): the lens layers'
+    """A model no adapter reads (here one without decoder layers): the lens layers'
     GET and POST answer 409 with why the hooks cannot be installed, as the words route does, not a 500, and the POST
     saves nothing; before an install was tried (the mode is off) and after one failed (the kept install error)."""
     import mlx.nn as nn
@@ -694,7 +670,7 @@ def test_the_link_offer_route_and_the_link_it_makes(client, engine, monkeypatch)
     offer =c.get("/scope/api/model/link", params=dict(model="Build")).json()
     assert offer == dict(model="Build", checkpoint="Build", linked=False, own=False, shape=dict(n_layers=48, width=10240),
                          candidates=[dict(name="Flash", concepts=2, lenses=1)])
-    # Loaded with its hooks installed: it reads the shared lens from its next forward, as /jlens use does.
+    # Loaded with its hooks installed: it reads the shared lens from its next forward, as jlens use does.
     relensed = []
     tracer = SimpleNamespace(name="Build", installed=True, refresh_lens=lambda: relensed.append(models.checkpoint_of("Build"))
                              or SimpleNamespace(name="flash-lens"))
@@ -723,7 +699,7 @@ def test_the_link_route_refuses_with_links_own_message_or_a_non_candidate(client
     assert r.status_code == 409 and r.json()["detail"] == "V4 is 43 layers x 4 x 4096, Flash is 48 layers x 4 x 2560: not the same model"
     models.link("Copy", "Flash")
     r = post("Copy")
-    assert r.status_code == 409 and r.json()["detail"] == "Copy is a served name of Flash, not a checkpoint"
+    assert r.status_code == 409 and r.json()["detail"] == "Copy is a served model of Flash, not a checkpoint"
     _holding("Mine", concepts=["own"])
     r = post("Flash", model="Mine")
     assert r.status_code == 409 and r.json()["detail"].startswith("Mine has data of its own in ")
@@ -743,7 +719,7 @@ def test_the_link_route_answers_200_once_linked_whatever_the_lens_does_and_500_s
     c, home = client
     _holding("Flash", concepts=["calm"], lenses=["flash-lens"])
     post = lambda model: c.post("/scope/api/model/link", json=dict(model=model, checkpoint="Flash"))
-    later = "J-lens loads at the next model load"                       # Pi says "linked to ..." on the line above
+    later = "J-lens loads at the next model load"                       # top says "linked to ..." on the line above
     # The lens re-read raises: linked all the same, no lens, a note saying why.
     models.check_shape("A", FLASH)
     MANAGER.tracers["a"] = SimpleNamespace(name="A", installed=True,
@@ -757,7 +733,7 @@ def test_the_link_route_answers_200_once_linked_whatever_the_lens_does_and_500_s
     MANAGER.tracers["b"] = SimpleNamespace(name="B", installed=True, refresh_lens=lambda: None)
     r = post("B")
     assert r.status_code == 200 and r.json()["lens"] is None
-    assert r.json()["note"] == later + " (the server log says why)"       # whole on two lines of Pi's narrowest column (link.test.ts)
+    assert r.json()["note"] == later + " (the server log says why)"       # whole on two lines of top's narrowest column
     # Not loaded: nothing to re-read; it reads the lens when it loads.
     models.check_shape("C", FLASH)
     assert post("C").json() == dict(model="C", checkpoint="Flash", concepts=1, lenses=1, lens="flash-lens", note=None)
@@ -789,9 +765,9 @@ def test_a_jobs_state_of_the_wrong_shape_leaves_the_other_jobs_listed(client):
     from metalscope.learn import state
     c, home = client
     for job, st in (("j-0", [1]), ("j-1", dict(job="j-1", started=101)), ("j-2", dict(kind="learn", started=102)),
-                    ("j-3", dict(job="j-3", kind="learn", phase="done", outcome="done", started=103))):
+                    ("j-3", dict(job="j-3", kind="learn", phase="done", outcome="done", started=100))):
         state.job_dir(job).mkdir(parents=True)
         (state.job_dir(job) / "state.json").write_text(json.dumps(st))
     assert state.read_state("j-0") is None
     r = c.get("/scope/api/jobs")
-    assert r.status_code == 200 and [j["job"] for j in r.json()["jobs"]] == ["j-3"] and r.json()["latest"]["job"] == "j-3"
+    assert r.status_code == 200 and r.json()["latest"]["job"] == "j-3"

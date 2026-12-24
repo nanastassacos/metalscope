@@ -5,11 +5,12 @@ import { DOCK_MIN_ROWS, MAP_CELL_LINES, MINI_WIDTH, RIGHT_W, layoutKeys, MAP_LIN
 import { gridShape, reshapeGrid } from "../lights.ts";
 import { Dock, SETTLE_MOST } from "../dock.ts";
 import { type Live, onEvent } from "../state.ts";
+import { EXPLAIN, RECIPE } from "../draw.ts";
 
 // The board at every size and layout: each frame exactly the dock's lines, each line exactly its columns, for models of
 // other depths and grid shapes. And nothing moves as a reply grows.
 
-const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+const plain = (s: string) => s.replace(/\x1b\[[0-9;:]*m/g, "");
 const text = (lines: string[]) => lines.map((l) => plain(l).replace(/^  /, "").trimEnd());
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const piTheme = { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) => s, bold: (s: string) => s };
@@ -19,7 +20,7 @@ const piTheme = { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) 
 function framed(out: string[], rows: number, width: number, at: string): string[] {
 	assert.equal(out.length, rows, `${at}: ${out.length} lines`);
 	for (const l of out) assert.equal(visibleWidth(l), width, `${at}: ${plain(l)}`);
-	const failed = text(out).find((l) => l.includes("the dock: "));
+	const failed = text(out).find((l) => /(?<![\w-])top: (?!its )/.test(l));
 	assert.equal(failed, undefined, `${at}: ${failed}`);
 	return out;
 }
@@ -53,7 +54,7 @@ function dockFor(m: Model, rows: number, n: number, done = true) {
 	for (let i = 0; i < n; i++) onEvent(live, tok(m, i));
 	if (done) onEvent(live, { type: "end", rid: "r", n_tokens: n, trace_id: "T" });
 	const grid = { cols: 32, rows: m.E / 32, pos: Array.from({ length: m.E }, (_, e) => e), num_experts: m.E, n_layers: m.layers };
-	const host: any = { live, captions: false, close() {}, unfocus() {},
+	const host: any = { live, captions: false,
 		fetchJson: async (url: string) => (url.includes("/experts/grid") ? grid : null), steerModel: () => m.name,
 		steering: async () => STEER(m.name), steerChats: async () => CHATS, steer: async () => [] };
 	const d = new Dock({ terminal: { rows }, requestRender() {} }, piTheme, host);
@@ -107,7 +108,7 @@ test("the size check fails on a frame with a panel that threw, or whose lines co
 		framed(d.render(width), rows, width, "as it is");
 		const was = (d as any)[method].bind(d);
 		(d as any)[method] = (p: Panel, ...a: any[]) => { if (method === "lensPanel" || p === "TOKENS" || p === "LENS") throw new Error("boom"); return was(p, ...a); };
-		assert.throws(() => framed(d.render(width), rows, width, method), /the dock: boom/, method);
+		assert.throws(() => framed(d.render(width), rows, width, method), /top: boom/, method);
 	}
 });
 
@@ -133,7 +134,7 @@ test("one-panel sizes: each panel in focus, a token held or following, engram in
 			for (const sel of [30, -1]) for (const g of [false, true]) {
 				d.sel = sel;
 				if (g !== !!host.lookupOn) {
-					d.stepIn(30);
+					d.sel = 30;
 					d.handleInput("g");
 					await tick();
 					d.sel = sel;
@@ -166,8 +167,8 @@ test("one-panel sizes: each panel in focus, a token held or following, engram in
 		for (const [width, h, say] of [[43, rows, "44x23"], [60, 22, ""], [44, 22, ""], [44, 12, ""]] as const) {
 			(d as any).tui.terminal.rows = h;
 			const out = framed(d.render(width), h, width, `${width}x${h}`);
-			if (say) assert.equal(text(out)[0], `dock too small: needs ${say}`, `${width}x${h}`);
-			else assert.match(text(out).join("\n"), /^[▸ ] layer \d+ of \d+$/m, `${width}x${h}: the mini dock`);
+			if (say) assert.equal(text(out)[0], `board too small: needs ${say}`, `${width}x${h}`);
+			else assert.match(text(out).join("\n"), /^[▸ ] MoE \d+ of \d+$/m, `${width}x${h}: the mini dock`);
 			(d as any).tui.terminal.rows = rows;
 		}
 		assert.ok(live.reply);
@@ -290,8 +291,8 @@ test("board sizes: the height goes to content; EXPERTS more layers, SETTLING mor
 			const s = board.findIndex((l) => l.startsWith("SETTLING")), settling = board.slice(s + 1).findIndex((l) => !/^L\d+ /.test(l));
 			host.panel = "EXPERTS";
 			d.full = true;
-			const head = text(d.render(104)).find((l) => /^layers? \d+(-\d+)? of /.test(l))!;
-			const [, a, b] = /^layers? (\d+)(?:-(\d+))? of/.exec(head)!;
+			const head = text(d.render(104)).find((l) => /^MoE \d+(-\d+)? of /.test(l))!;
+			const [, a, b] = /^MoE (\d+)(?:-(\d+))? of/.exec(head)!;
 			return { experts, settling, window: Number(b ?? a) - Number(a) + 1 };
 		});
 	};
@@ -390,12 +391,12 @@ test("mini sizes: the token's line, EXPERTS' title, as many whole grids as fit, 
 			(d as any).tui.terminal.rows = rows;
 			const what = `${m.name} ${rows} lines`, lines = text(framed(d.render(MINI_WIDTH), rows, MINI_WIDTH, what));
 			assert.match(lines[0], /^#49 " w49" /, `${what}: the token's line`);
-			const key = lines.indexOf(rows < DOCK_MIN_ROWS ? "ctrl+\\ steps in · [ ]" : "ctrl+\\ steps in, then m · [ ]");   // no m where the full dock does not fit
+			const key = lines.indexOf(rows < DOCK_MIN_ROWS ? "[ ] more" : "m full · [ ] more");   // no m where the full dock does not fit
 			assert.ok(key > 0, what);
 			const blanks = lines.slice(1, key).flatMap((l, i) => (l === "" ? [i + 1] : []));
 			assert.ok(blanks.every((i) => /^(MAP|SETTLING|RESIDUAL STREAM)( |$)/.test(lines[i + 1])), `${what}: a blank line only over a part\n${lines.join("\n")}`);
 			assert.ok(lines.slice(key + 1).every((l) => l === "") && rows - 1 - key < block, `${what}: under the key line, less than a grid`);
-			const grids = lines.filter((l) => /^[▸ ] layer \d+ of \d+$/.test(l)).length, end = lines.findIndex((l) => /^(MAP|SETTLING)( |$)/.test(l));
+			const grids = lines.filter((l) => /^[▸ ] MoE \d+ of \d+$/.test(l)).length, end = lines.findIndex((l) => /^(MAP|SETTLING)( |$)/.test(l));
 			assert.match(lines[1], /^EXPERTS {2}\d+ layers? · /, `${what}: EXPERTS' title`);
 			const under = end < 0 ? key : end - +(lines[end - 1] === "");
 			assert.equal(under - 2, grids * block, `${what}: whole grids, the maps under them`);
@@ -421,21 +422,19 @@ test("mini dock: the maps the right column's width, with routing or without", as
 });
 
 test("mini dock: the lights always the glow (the history view); stepped to an older token, the glow as it stood there", async () => {
-	const grids = (d: Dock) => { const raw = d.render(MINI_WIDTH), lines = text(raw), end = lines.findIndex((l) => /^(MAP|SETTLING)( |$)/.test(l)); return raw.slice(1, end).map((l) => l.replace(/^(\x1b\[[0-9;]*m)* {2}/, "$1")); };   // the margin's first column
+	const grids = (d: Dock) => { const raw = d.render(MINI_WIDTH), lines = text(raw), end = lines.findIndex((l) => /^(MAP|SETTLING)( |$)/.test(l)); return raw.slice(1, end).map((l) => l.replace(/^(\x1b\[[0-9;:]*m)* {2}/, "$1")); };   // the margin's first column
 	for (const done of [true, false]) {
 		const { d, host } = dockFor(SHORT_LENS, 60, 50, done);
 		host.mini = true;
 		d.render(MINI_WIDTH);
 		await tick();
-		const unfocused = grids(d);
-		d.stepIn(-1);
-		assert.deepEqual(grids(d), unfocused, `${done ? "done" : "streaming"}: stepped in, following`);
+		const following = grids(d);
 		d.handleInput("\x1b[D");
 		assert.equal(d.sel, 48);
-		assert.notDeepEqual(grids(d), unfocused, "paused: the glow at #48");
+		assert.notDeepEqual(grids(d), following, "paused: the glow at #48");
 		d.handleInput("f");
 		assert.equal(d.sel, -1);
-		assert.deepEqual(grids(d), unfocused, "f: the newest glow again");
+		assert.deepEqual(grids(d), following, "f: the newest glow again");
 	}
 	// Paused on #20: the lights as a reply 21 tokens in, still streaming, showed them then.
 	const { d, host } = dockFor(SHORT_LENS, 60, 50), then = dockFor(SHORT_LENS, 60, 21, false);
@@ -443,7 +442,7 @@ test("mini dock: the lights always the glow (the history view); stepped to an ol
 	d.render(MINI_WIDTH);
 	then.d.render(MINI_WIDTH);
 	await tick();
-	d.stepIn(20);
+	d.sel = 20;
 	assert.match(text(d.render(MINI_WIDTH))[0], /^#20 " w20" /, "the token line: the cursor's token");
 	assert.deepEqual(grids(d), grids(then.d));
 	d.handleInput("\x1b[C");
@@ -451,14 +450,13 @@ test("mini dock: the lights always the glow (the history view); stepped to an ol
 	assert.deepEqual(grids(d), grids(then.d), "forward and back: the same");
 });
 
-test("mini dock: a followed reply ends, the lights, the token line and the key line as at its last token, stepped in or not (as the board)", async () => {
-	for (const [how, sel] of [["not stepped in", undefined], ["stepped in", -1], ["paused on the newest token", 49]] as const) {
+test("mini dock: a followed reply ends, the lights, the token line and the key line as at its last token, following or paused (as the board)", async () => {
+	for (const [how, sel] of [["following", undefined], ["paused on the newest token", 49]] as const) {
 		const { d, host, live } = dockFor(SHORT_LENS, 60, 50, false);
 		host.mini = true;
 		d.render(MINI_WIDTH);
 		await tick();
-		if (sel === -1) d.stepIn(-1);
-		else if (sel !== undefined) d.sel = sel;
+		if (sel !== undefined) d.sel = sel;
 		const before = d.render(MINI_WIDTH);
 		assert.ok(before.some((l) => l.includes("▀")));
 		onEvent(live, { type: "end", rid: "r", n_tokens: 50, trace_id: "T" });
@@ -467,7 +465,7 @@ test("mini dock: a followed reply ends, the lights, the token line and the key l
 	}
 });
 
-test("the board's EXPERTS, every view: the glow while following, streaming or done, stepped in or not; paused on a token (the newest too), its own experts", async () => {
+test("the board's EXPERTS, every view: the glow while following, streaming or done; paused on a token (the newest too), its own experts", async () => {
 	const views: [string, number, Record<string, any>, boolean][] = [["the column", 104, {}, false],
 		["full size", 104, { panel: "EXPERTS" }, true], ["the one-panel board", 60, { panel: "EXPERTS" }, false]];
 	for (const done of [true, false]) for (const [what, w, extra, full] of views) {
@@ -477,11 +475,9 @@ test("the board's EXPERTS, every view: the glow while following, streaming or do
 		d.render(w);
 		await tick();
 		// The lights alone: right of the last column rule (the left column's SETTLING marks the token in focus).
-		const grids = () => d.render(w).filter((l) => l.includes("▀")).map((l) => l.replace(/^(\x1b\[[0-9;]*m)* {2}/, "$1")).map((l) => l.slice(Math.max(0, l.lastIndexOf("│"))));   // the margin's first column
+		const grids = () => d.render(w).filter((l) => l.includes("▀")).map((l) => l.replace(/^(\x1b\[[0-9;:]*m)* {2}/, "$1")).map((l) => l.slice(Math.max(0, l.lastIndexOf("│"))));   // the margin's first column
 		const following = grids();
 		assert.ok(following.length > 0, what);
-		d.stepIn(-1);
-		assert.deepEqual(grids(), following, `${what}, ${done ? "done" : "streaming"}: stepped in, as before stepping in`);
 		d.sel = 49;                                                                  // paused on the newest: its own experts
 		assert.notDeepEqual(grids(), following, `${what}, ${done ? "done" : "streaming"}: paused on the newest, its own experts`);
 		d.handleInput("\x1b[D");
@@ -492,10 +488,9 @@ test("the board's EXPERTS, every view: the glow while following, streaming or do
 	}
 });
 
-test("focus changes no geometry: the board and the mini dock, stepped in or not, at several sizes", async () => {
-	// Where the boxes, the column rules and the titles are: the same unfocused and stepped in (ctrl+\: the newest,
-	// followed), or paused on a token. The words and the marks may change, never where things are. (The pages are laid
-	// out for what stepping in shows: not pinned here.)
+test("focus changes no geometry: the board and the mini dock, following or paused, at several sizes", async () => {
+	// Where the boxes, the column rules and the titles are: the same following the newest and paused on a token. The
+	// words and the marks may change, never where things are.
 	const TITLE = /^(REPLY|MAP|LENS|TOKENS|EXPERTS|SETTLING|L\d+)\b/;
 	const skel = (line: string) => {
 		// Rules: a whole line of them, a column's (beside " │ "), a box's edges; any other ─ is content.
@@ -516,17 +511,17 @@ test("focus changes no geometry: the board and the mini dock, stepped in or not,
 		cases.push(["board, ? left on", w, h, { captions: true }]);
 	}
 	for (const h of [12, 30, 51, 90]) cases.push(["mini", MINI_WIDTH, h, { mini: true }]);
-	for (const m of [...MODELS, SHORT_LENS]) for (const [what, w, h, extra] of cases) for (const at of ["an unsure token", "newest"]) {
+	for (const m of [...MODELS, SHORT_LENS]) for (const [what, w, h, extra] of cases) {
 		const a = dockFor(m, h, 50), b = dockFor(m, h, 50);
 		for (const x of [a, b]) {
 			Object.assign(x.host, extra);
 			x.d.render(w);
 		}
 		await tick();
-		const unfocused = text(a.d.render(w)).map(skel);
+		const following = text(a.d.render(w)).map(skel);
 		b.d.render(w);
-		b.d.stepIn(at === "newest" ? -1 : first(b.live));
-		assert.deepEqual(text(b.d.render(w)).map(skel), unfocused, `${m.name} ${what} ${w}x${h}, stepped in, on ${at === "newest" ? "the newest" : at}`);
+		b.d.sel = first(b.live);
+		assert.deepEqual(text(b.d.render(w)).map(skel), following, `${m.name} ${what} ${w}x${h}, paused on an unsure token`);
 	}
 });
 
@@ -547,8 +542,7 @@ test("focus changes no geometry on the one-panel board: each panel, following or
 			const what = `${m.name} ${w}x${h} ${p}${steer ? " steered" : ""}`;
 			const first = text(d.render(w)), own = rules(first);
 			want ??= geo(first);
-			assert.deepEqual(geo(first), want, `${what}, unfocused`);
-			d.stepIn(-1);
+			assert.deepEqual(geo(first), want, `${what}, first drawn`);
 			assert.deepEqual(geo(text(d.render(w))), want, `${what}, following`);
 			assert.deepEqual(rules(text(d.render(w))), own, `${what}, following: its rules`);
 			d.handleInput("\x1b[D");
@@ -566,7 +560,7 @@ test("one-panel keys at 44 columns: every part kept is drawn, each panel and sta
 		host.panel = p;
 		d.render(44);
 		await tick();
-		d.stepIn(30);
+		d.sel = 30;
 		if (held) d.handleInput("\x1b[D");
 		const keys = keyArea(text(d.render(44))), what = `${p}${held ? " held" : ""}${steer ? " steered" : ""}: ${keys.join(" / ")}`;
 		assert.equal(keys.length, 2, what);
@@ -576,12 +570,12 @@ test("one-panel keys at 44 columns: every part kept is drawn, each panel and sta
 		for (const k of [...(held ? ["f live"] : []), ...(p === "LENS" ? ["←/→ token", "↑/↓ layer", ...(steer ? ["x off"] : [])] : [])])
 			assert.ok(parts.includes(k), `${k} in ${what}`);
 	}
-	// ? at 23 rows: the explanation, then the layout's keys whole ("? keys" seen); a word edited: its keys, last.
+	// ? at 23 rows: the explanation, then the layout's keys whole ("? explain" seen); a word edited: its keys, last.
 	const { d, host } = dockFor(MODELS[0], 23, 50);
 	host.panel = "LENS";
 	d.render(44);
 	await tick();
-	d.stepIn(30);
+	d.sel = 30;
 	host.captions = true;
 	let lines = text(d.render(44));
 	assert.deepEqual(lines.slice(-2), ["", layoutKeys()], "on the key lines' two: no numbers (the tab row's)");
@@ -603,7 +597,7 @@ test("one-panel board across the threshold: a full-size panel kept for the board
 	const term = (d as any).tui.terminal;
 	d.render(104);
 	await tick();
-	d.stepIn(30);
+	d.sel = 30;
 	d.handleInput("1");                                                                 // TOKENS full size on the board
 	assert.equal(d.full, true);
 	term.rows = 30;
@@ -627,7 +621,7 @@ test("one-panel board across the threshold: a full-size panel kept for the board
 	d.handleInput("4");
 	// The one-panel strip's three lines: the token on the middle one.
 	term.rows = 30;
-	d.stepIn(30);
+	d.sel = 30;
 	const lines = text(d.render(60)), at = lines.indexOf("REPLY");
 	const strip = lines.slice(at + 1, at + 4);
 	assert.ok(strip[1].includes("w30"), strip.join("\n"));
@@ -649,4 +643,30 @@ test("board sizes: a LENS word edited, at 100 and 130 columns: the field inside 
 			assert.equal(lines.at(-1), "⌫ remove · type or ↑/↓ a word · tab next · enter apply, redo from here · esc cancel");
 		}
 	}
+});
+
+test("? under engram inspection: the board its sentence then the recipe; MAP full size the recipe alone; LENS on the large board SETTLING's recipe under its sentence", async () => {
+	const { d, host } = dockFor(MODELS[1], 60, 50);
+	const ids = Array.from({ length: 49 }, (_, i) => 100 + i), lp = ids.map((_, i) => (i % 3 ? -1 : -3));
+	host.caps = () => ["lookup"];
+	host.lookup = async () => ({ trace: "T", ngram: 3, ids, lp_on: ids.map(() => -1), lp_off: lp, top_ids_on: ids.map((id) => [id, 7]), top_lp_on: ids.map(() => [-1, -2]),
+		top_ids_off: ids.map((id) => [7, id]), top_lp_off: lp.map((x) => [-0.5, x]), vocab: { 7: " seven" } });
+	d.render(223);
+	await tick();
+	host.panel = "LENS";
+	host.captions = true;
+	let lines = text(d.render(223));
+	assert.ok(lines.includes(EXPLAIN.BOARD_LENS) && RECIPE.SETTLING.split("\n").every((l) => lines.includes(l)), "the large board's LENS: SETTLING's recipe");
+	host.captions = false;
+	d.sel = 30;
+	d.handleInput("g");
+	await tick();
+	host.panel = "MAP";
+	host.captions = true;
+	lines = text(d.render(223));
+	assert.match(RECIPE.ENGRAM, /reply.s own %/, "the with column is the engram reading's, not TOKENS'");
+	assert.ok(lines.includes(EXPLAIN.ENGRAM) && RECIPE.ENGRAM.split("\n").every((l) => lines.includes(l)), "the board: the sentence, then the recipe");
+	d.full = true;
+	lines = text(d.render(223));
+	assert.ok(!lines.includes(EXPLAIN.ENGRAM) && RECIPE.ENGRAM.split("\n").every((l) => lines.includes(l)), "MAP full size: the recipe alone");
 });

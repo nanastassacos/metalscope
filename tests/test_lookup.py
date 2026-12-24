@@ -15,6 +15,7 @@ import pytest
 from metalscope import config, gpulock, lookup
 from metalscope.lookup import Kind
 from metalscope.engines import NextLp
+from metalscope import live
 from metalscope.live import MANAGER
 from metalscope.omlx import backend as omlx_backend
 from metalscope.store import Trace, append_index
@@ -23,8 +24,8 @@ from tests.helpers import scope_client
 PROMPT, REPLY = [5, 6, 7, 8], [9, 10, 11]
 
 
-class Tracer:
-    installed, adapter_name = True, "fake"
+class Tracer(live.Tracer):
+    adapter_name = "fake"
     tokenizer = SimpleNamespace(decode=lambda ids: "".join(f"<{i}>" for i in ids))
 
     def __init__(self, name="flash", lookup=True):
@@ -177,6 +178,16 @@ def test_the_table_ranks_the_helped_tokens_after_the_three_before_them():
     assert lines[0].startswith("3 tokens: lookup +") and lines[0].endswith("helped 2")
     assert "85% on   9% off  ' the empire' -> ' did'" in lines[1] and "' empire did not' -> ' survive'" in lines[2]
     assert len(lines) == 3                                          # the unhelped token is not listed
+
+
+def test_the_tokens_helped_are_tops_count_too():
+    """A token the lookup helped is one rule for the table and top's engram inspection (lookup.ts lookupView): both
+    read ``frontends/top/test/fixtures/lookup-helped.json``, a gain of exactly HELPED included."""
+    from pathlib import Path
+    import metalscope
+    fx = json.loads((Path(metalscope.__file__).parent / "frontends" / "top" / "test" / "fixtures"
+                     / "lookup-helped.json").read_text())
+    assert lookup.table(fx["answer"], fx["token_text"])[0].endswith(f"helped {fx['helped']}")
 
 
 def test_omlx_measures_on_its_engines_executor_under_a_lease(monkeypatch):
@@ -523,7 +534,7 @@ def test_a_stop_for_an_ask_still_waiting_for_the_one_before_reaches_it(served):
 
 
 def test_the_same_ask_again_while_it_runs_waits_for_its_answer(served):
-    """Pi asks again past its client's 300 s limit: the second POST of the ask waits for the run under way and gets
+    """A client asks again past its 300 s limit: the second POST of the ask waits for the run under way and gets
     its answer, measured once; called off, both are 409."""
     c, _, calls = served
     path = saved()
@@ -597,10 +608,10 @@ def test_an_ask_is_known_by_its_trace_too_and_from_its_start(served, monkeypatch
     reading, go_on = threading.Event(), threading.Event()
     cached = lookup.cached
 
-    def slow_cache(entry):
+    def slow_cache(entry, session=False):
         reading.set()
         go_on.wait(5)
-        return cached(entry)
+        return cached(entry, session)
     monkeypatch.setattr(lookup, "cached", slow_cache)
     late = in_thread(c, got, "late", trace="t1", ask="y")
     assert reading.wait(5)
@@ -817,3 +828,93 @@ def test_an_ask_that_is_not_text_is_answered_400(served):
         r = c.post("/scope/api/lookup", json=body)
         assert r.status_code == 400 and r.json()["detail"] == "ask: text", body
     assert calls == []
+
+
+def turn(tid, toks, prompt_len, client="pi-1", conversation="c1", time=1.0, **meta):
+    """A saved reply of a conversation: its fed tokens ``toks``, the first ``prompt_len`` its prompt."""
+    path = config.home() / "traces" / tid
+    Trace({}, toks, [f"<{i}>" for i in toks], prompt_len,
+          dict(model="flash", client=client, conversation=conversation, **meta)).save(path)
+    append_index(dict(id=tid, path=str(path), model="flash", time=time, client=client, conversation=conversation,
+                      prompt_tokens=prompt_len))
+    return path
+
+
+def test_a_session_ask_scores_the_whole_conversation_and_places_its_earlier_replies(served):
+    """``session``: both passes from token 1; the reply's own fields as a reply's ask gives them, ``whole`` every
+    token's from 1, ``replies`` the conversation's earlier replies whose fed tokens begin this one's (a retry that went
+    another way, another conversation's or client's, one lacking its first tokens, a later one: left out); kept apart,
+    beside the reply's own answer, which a plain ask (top's) still measures and keeps as ever."""
+    c, _, calls = served
+    first, second = [1, 2, 3, 20, 21], [1, 2, 3, 20, 21, 22, 4, 5, 30, 31]       # prompts 3 and 8
+    turn("a", first, 3, time=1.0)
+    turn("b", second, 8, time=2.0)
+    turn("retry", [1, 2, 3, 20, 25], 3, time=1.5)                               # its reply went another way
+    turn("other", first, 3, conversation="c2")
+    turn("elsewhere", first, 3, client="pi-2")
+    turn("cut", first, 3, tokens_cut=2)
+    turn("later", second + [32, 6, 40, 41, 42, 50], 15, time=4.0)
+    path = turn("t1", second + [32, 6, 40, 41], 12, time=3.0)
+    r = c.post("/scope/api/lookup", json=dict(trace="t1", session=True))
+    assert r.status_code == 200, r.text
+    got = r.json()
+    assert [(on, start) for _n, _ids, start, on in calls] == [(True, 1), (False, 1)]
+    assert got["ids"] == [40, 41] and got["prompt_tokens"] == 12 and got["top_ids_on"] == [[40, 3], [41, 3]]
+    assert got["lp_on"] == [-0.1] * 2 and got["lp_off"] == pytest.approx([-0.1 - 0.05 * 11, -0.1 - 0.05 * 12])
+    assert set(got["vocab"]) == {"3", "4", "40", "41"}                                # the reply's rows' only
+    w = got["whole"]
+    assert w["from"] == 1 and len(w["lp_on"]) == len(w["lp_off"]) == 13 and w["lp_off"][11:] == got["lp_off"]
+    assert got["replies"] == [dict(trace="a", start=3, n=2, read_from=0), dict(trace="b", start=8, n=2, read_from=0)]
+    assert json.loads((path / lookup.SESSION_FILE).read_text()) == got and not (path / lookup.FILE).exists()
+    assert c.post("/scope/api/lookup", json=dict(trace="t1", session=True)).json() == got and len(calls) == 2
+    plain = c.post("/scope/api/lookup", json=dict(trace="t1", client="pi-1", ask="a1")).json()
+    assert [start for *_x, start, _on in calls[2:]] == [12, 12] and "whole" not in plain and "replies" not in plain
+    assert json.loads((path / lookup.FILE).read_text()) == plain and lookup.cached(dict(path=str(path)), True) == got
+    # The reply's own fields: the same tokens, the same top choices (the fake's lp_off counts rows from the first read).
+    same = ("version", "trace", "model", "prompt_tokens", "ids", "ngram", "lp_on", "top_ids_on", "top_lp_on",
+            "top_ids_off", "top_lp_off", "vocab")
+    assert {k: got[k] for k in same} == {k: plain[k] for k in same} and set(got) - set(plain) == {"whole", "replies"}
+
+
+def test_a_session_ask_leaves_out_an_earlier_reply_its_template_rendered_again(served):
+    """An earlier reply whose prompt begins this one's but whose own tokens the template rendered again (lookup.placed
+    ``exact: False``: a token added after its first): not in the session's ``replies`` (``whole`` is not read at its
+    tokens), the exact ones as ever."""
+    c, _, calls = served
+    wrote = list(range(40, 61))
+    turn("a", [1, 2, 3, 20, 21], 3, time=1.0)
+    turn("re", [1, 2, 3, 20, 21, 22, 4, 5] + wrote, 8, time=2.0)
+    ids = [1, 2, 3, 20, 21, 22, 4, 5, wrote[0], 9] + wrote[1:] + [6, 70, 71]
+    turn("t1", ids, 32, time=3.0)
+    assert [x.get("exact", True) for x in lookup.placed(dict(id="t1", client="pi-1", conversation="c1"), ids)] == \
+        [True, False]
+    r = c.post("/scope/api/lookup", json=dict(trace="t1", session=True))
+    assert r.status_code == 200, r.text
+    assert r.json()["replies"] == [dict(trace="a", start=3, n=2, read_from=0)] and len(calls) == 2
+
+
+def test_replies_past_a_reused_prompt_prefix_are_measured_and_placed_as_any(served):
+    """A prompt prefix served from the engine's cache (meta.read_from: its rows hold no records, its tokens are all
+    kept): the reply is measured and the earlier replies are placed as for any trace."""
+    c, _, calls = served
+    first, second = [1, 2, 3, 20, 21], [1, 2, 3, 20, 21, 22, 4, 5, 30, 31]
+    turn("a", first, 3, time=1.0)
+    turn("b", second, 8, time=2.0, read_from=5)
+    turn("t1", second + [32, 6, 40, 41], 12, time=3.0, read_from=10)
+    r = c.post("/scope/api/lookup", json=dict(trace="t1", session=True))
+    assert r.status_code == 200, r.text
+    assert r.json()["replies"] == [dict(trace="a", start=3, n=2, read_from=0), dict(trace="b", start=8, n=2, read_from=5)]
+    assert len(calls) == 2
+
+
+def test_a_session_ask_where_rows_go_one_at_a_time_is_refused_as_too_long(served, monkeypatch):
+    """V4.1 on ds4 feeds every scored row alone: from the conversation's first, the session's expected time (5,000
+    rows at 0.07 s, twice) passes INSPECT_MAX_S and is refused as any such ask is, nothing read; the reply alone is
+    read as ever."""
+    c, tracer, calls = served
+    monkeypatch.setattr(lookup, "PACES", {})
+    turn("t1", list(range(1, 5001)), 4990)
+    tracer.lookup_kind = V41
+    r = c.post("/scope/api/lookup", json=dict(trace="t1", session=True))
+    assert r.status_code == 409 and r.json()["detail"].startswith("too long to inspect on this model: about")
+    assert calls == [] and c.post("/scope/api/lookup", json=dict(trace="t1")).status_code == 200

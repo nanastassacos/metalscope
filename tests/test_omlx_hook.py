@@ -1,6 +1,6 @@
-"""The oMLX startup hook: its .pth line loads metalscope only inside oMLX.app and never raises; boot stands down on
-an untested oMLX; install and uninstall keep oMLX's packages out of the shared user site and clean up after
-themselves. All in temp dirs: nothing here touches ~/.local or /Applications."""
+"""The oMLX startup hook: its sitecustomize.py loads metalscope only inside oMLX.app and never raises; boot stands down
+on an untested oMLX; install and uninstall write nothing in the shared user site and clean up after themselves, an
+earlier metalscope's .pth there too. All in temp dirs: nothing here touches ~/.local or /Applications."""
 
 import json
 import subprocess
@@ -13,93 +13,41 @@ from metalscope import cli
 from metalscope.omlx import install
 
 INSIDE = "/Applications/oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3"
-INSIDE_PREFIX = "/Applications/oMLX.app/Contents/Resources/Python/cpython-3.11"
 
 
-@pytest.fixture
-def interp(monkeypatch):
-    """The running interpreter as the .pth line sees it: sys.executable, sys.prefix and sys.path, restored after."""
-    monkeypatch.setattr(sys, "path", list(sys.path))
-
-    def be(executable="/usr/local/bin/python3.11", prefix="/usr/local"):
-        monkeypatch.setattr(sys, "executable", executable)
-        monkeypatch.setattr(sys, "prefix", prefix)
-    return be
-
-
-def fake_boot(tmp_path, monkeypatch, name, body="LOADED = True\n"):
-    d = tmp_path / "hook"
-    d.mkdir(exist_ok=True)
-    (d / f"{name}.py").write_text(body)
-    monkeypatch.delitem(sys.modules, name, raising=False)
-    return d
-
-
-def test_the_line_is_one_import_line(tmp_path):
-    line = install.pth_line([tmp_path / "a", tmp_path / "b"])
-    assert line.startswith("import ") and "\n" not in line          # site runs it as a .pth import line
-
-
-@pytest.mark.parametrize("executable,prefix", [(INSIDE, "/x"), ("/usr/bin/python3", INSIDE_PREFIX)])
-def test_inside_omlx_app_it_adds_the_paths_and_imports(tmp_path, monkeypatch, interp, executable, prefix):
-    d = fake_boot(tmp_path, monkeypatch, "fakeboot_in")
-    pkgs = tmp_path / "packages"
-    interp(executable, prefix)
-    exec(install.pth_line([d, pkgs], module="fakeboot_in"), {})
-    assert sys.modules["fakeboot_in"].LOADED
-    assert sys.path[-2:] == [str(d), str(pkgs)]
-
-
-def test_any_other_python_gets_no_path_and_no_import(tmp_path, monkeypatch, interp):
-    d = fake_boot(tmp_path, monkeypatch, "fakeboot_out")
-    interp()
-    before = list(sys.path)
-    exec(install.pth_line([d], module="fakeboot_out"), {})
-    assert "fakeboot_out" not in sys.modules and sys.path == before
-
-
-def test_a_missing_or_broken_metalscope_is_silent(tmp_path, monkeypatch, interp, capsys):
-    d = fake_boot(tmp_path, monkeypatch, "fakeboot_broken", body="raise RuntimeError('boom')\n")
-    interp(INSIDE, INSIDE_PREFIX)
-    before = list(sys.path)
-    exec(install.pth_line([tmp_path / "gone"], module="fakeboot_nowhere"), {})   # metalscope removed
-    exec(install.pth_line([d], module="fakeboot_broken"), {})                    # its import raises
-    assert sys.path == before                                                    # the paths taken back out
-    assert "fakeboot_broken" not in sys.modules
-    assert capsys.readouterr() == ("", "")
-
-
-def test_a_bundle_with_another_name_is_recognised_by_its_path(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    text = install.pth_text(tmp_path / "oMLX beta.app")
-    assert f"{tmp_path}/oMLX beta.app/Contents/" in text and install.APP_MARK in text
-    assert install.pth_text(Path("/Applications/oMLX.app")).count("/Contents/") == 1
-
-
-def run_site(tmp_path, executable, hook_lines):
-    """Python's own site processing of the .pth (no site-packages, so the only metalscope is the one given)."""
-    site_dir = tmp_path / "site"
-    site_dir.mkdir(exist_ok=True)
-    (site_dir / install.PTH_NAME).write_text(hook_lines)
-    code = ("import sys, site; sys.executable = sys.argv[1]; site.addsitedir(sys.argv[2]); "
-            "print('metalscope.omlx.boot' in sys.modules, sys.argv[3] in sys.path)")
-    return subprocess.run([sys.executable, "-I", "-S", "-c", code, executable, str(site_dir), str(tmp_path / "hook")],
-                          capture_output=True, text=True, cwd=tmp_path)
-
-
-def test_python_site_runs_the_line_only_inside_omlx_app(tmp_path):
+def run_hook(tmp_path, executable, text, prefix="/x"):
+    """Python's own start (PYTHONNOUSERSITE, as oMLX's) with the hook's directory on PYTHONPATH, the interpreter saying
+    it is ``executable``, under ``prefix``: whether boot was imported."""
     hook = tmp_path / "hook"
-    (hook / "metalscope" / "omlx").mkdir(parents=True)
-    for f in ("metalscope/__init__.py", "metalscope/omlx/__init__.py", "metalscope/omlx/boot.py"):
-        (hook / f).write_text("")
-    text = f"{install.PTH_HEADER}\n{install.pth_line([hook, hook / 'packages'])}\n"
-    r = run_site(tmp_path, INSIDE, text)
-    assert (r.stdout.split(), r.stderr) == (["True", "True"], "")
-    r = run_site(tmp_path, "/usr/local/bin/python3.11", text)
-    assert (r.stdout.split(), r.stderr) == (["False", "False"], "")
-    (hook / "metalscope" / "omlx" / "boot.py").unlink()                          # metalscope gone: still silent
-    r = run_site(tmp_path, INSIDE, text)
-    assert (r.stdout.split(), r.stderr) == (["False", "False"], "")
+    (hook / install.SITE_NAME).write_text(
+        f"import sys\nsys.executable, sys.prefix = {executable!r}, {prefix!r}\n{text}")
+    return subprocess.run([sys.executable, "-c", "import sys; print('metalscope.omlx.boot' in sys.modules, "
+                           "sys.modules['sitecustomize'].__file__)"], capture_output=True, text=True, cwd=tmp_path,
+                          env=dict(PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(hook)))
+
+
+@pytest.mark.parametrize("boot", ["", "raise RuntimeError('boom')\n", None], ids=["works", "raises", "metalscope-gone"])
+def test_the_hook_loads_only_inside_omlx_app_and_never_raises(tmp_path, monkeypatch, boot):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    pkg = tmp_path / "hook/metalscope/omlx"
+    pkg.mkdir(parents=True)
+    for f, text in (("../__init__.py", ""), ("__init__.py", ""), ("boot.py", boot or "")):
+        (pkg / f).write_text(text)
+    app = tmp_path / "o'home/oMLX beta.app"                      # one not named oMLX.app: its own path too
+    for text, inside in ((install.site_text(install.DEFAULT_APP), INSIDE), (install.site_text(app), INSIDE),
+                         (install.site_text(app), f"{app}/Contents/Resources/Python/cpython-3.11/bin/python3")):
+        if boot is None:                                         # the package gone: the name the hook imports is nowhere
+            text = text.replace(install.BOOT_MODULE, "metalscope_gone.boot")
+        r = run_hook(tmp_path, inside, text)
+        assert (r.stdout.split()[0], r.stderr) == (str(boot == ""), "")
+        assert r.stdout.split()[1].endswith(install.SITE_NAME)
+        r = run_hook(tmp_path, "/usr/local/bin/python3.11", text)
+        assert (r.stdout.split()[0], r.stderr) == ("False", "")
+        # An interpreter run by another path is oMLX's by its prefix; one under another prefix is not.
+        for prefix, there in ((inside.split("/cpython-3.11")[0], True), ("/usr/local", False)):
+            r = run_hook(tmp_path, "/usr/local/bin/python3.11", text, prefix)
+            assert (r.stdout.split()[0], r.stderr) == (str(there and boot == ""), "")
+    assert str(app) not in install.site_text(install.DEFAULT_APP)
 
 
 # install and uninstall in a temp home
@@ -119,46 +67,52 @@ def machine(tmp_path, monkeypatch):
     return dict(app=app, site=site)
 
 
-def test_install_keeps_packages_out_of_the_user_site_and_uninstall_takes_only_ours(machine):
+def an_earlier_install(site, made=()):
+    """What a metalscope for oMLX before 0.8.6 left: its .pth in the user site, and its manifest naming it."""
+    site.mkdir(parents=True, exist_ok=True)
+    (site / install.PTH_NAME).write_text(f"{install.HOOK_HEADER}\nimport sys; exec('...{install.BOOT_IMPORT}...')\n")
+    install._link_package(install.hook_dir())
+    (install.hook_dir() / install.MANIFEST).write_text(json.dumps(
+        dict(pth=str(site / install.PTH_NAME), made=[str(d) for d in made], python=sys.executable)))
+
+
+def test_install_writes_only_its_own_folder_and_uninstall_takes_only_ours(machine):
     app, site = machine["app"], machine["site"]
-    (site / "requests").mkdir(parents=True)                                          # the user's own: stays
-    (site / install.PTH_NAME).write_text(f"{install.hook_dir()}\n{install.PTH_IMPORT}\n")   # not this metalscope's
-    assert not install.hook_state(app)["current"]
-
+    assert install.hook_state() | dict(path=None) == dict(path=None, exists=False, loads=None, current=False)
     lines = []
-    install.install(app, log=lines.append)
-    assert install.hook_state(app) | dict(pth=None) == dict(pth=None, exists=True, loads=install.PACKAGE, current=True)
-    assert sorted(p.name for p in site.iterdir()) == [install.PTH_NAME, "requests"]
-    manifest = json.loads((install.hook_dir() / install.MANIFEST).read_text())
-    assert manifest == dict(pth=str(site / install.PTH_NAME), made=[], python=sys.executable)
-    install.install(app, log=lines.append)                                           # again: same result
-    assert install.hook_state(app)["current"]
-
+    for _ in range(2):                                                               # again: the same result
+        install.install(app, log=lines.append)
+        assert install.hook_state() == dict(path=install.hook_dir() / install.SITE_NAME, exists=True,
+                                            loads=install.PACKAGE, current=True)
+    assert not site.exists() and install.hook_env() == {"PYTHONPATH": str(install.hook_dir())}
+    assert json.loads((install.hook_dir() / install.MANIFEST).read_text()) == dict(made=[], python=sys.executable)
+    assert sorted(p.name for p in install.hook_dir().iterdir()) == [install.MANIFEST, "metalscope", install.SITE_NAME]
+    (install.hook_dir() / install.SITE_NAME).write_text("import something\n")        # not metalscope's
+    assert install.hook_state()["exists"] and not install.hook_state()["current"]
+    (install.hook_dir() / "__pycache__").mkdir()                                     # a Python that wrote bytecode there
+    assert (install.package_link() / "metalscope").is_symlink()                      # a GPU job ran through its link
     assert install.uninstall(app, log=lines.append)
-    assert sorted(p.name for p in site.iterdir()) == ["requests"]
-    assert not install.hook_dir().exists()
+    assert not install.hook_dir().parent.exists()                                    # the hook and the links: gone
+    with pytest.raises(SystemExit):                                                  # nothing left, no oMLX.app: said
+        install.uninstall(app.with_name("gone.app"), log=lines.append)
     assert not install.uninstall(app, log=lines.append)                              # nothing left to remove
 
 
-def test_uninstall_finds_the_hook_from_the_manifest_when_omlx_app_is_gone(machine):
-    app, site = machine["app"], machine["site"]
-    install.install(app, log=lambda s: None)
-    install.bundled_python(app).unlink()
-    assert install.uninstall(app, log=lambda s: None)
-    assert not (site / install.PTH_NAME).exists() and not install.hook_dir().exists()
-
-
-def test_uninstall_removes_the_directories_install_made_and_the_job_links(machine):
+@pytest.mark.parametrize("app_there", [True, False])
+@pytest.mark.parametrize("again", [True, False], ids=["installed-again", "not-installed-again"])
+def test_an_earlier_installs_pth_and_the_directories_it_made_are_removed(machine, app_there, again):
     app, site = machine["app"], machine["site"]
     local = site.parents[2]
-    assert not local.exists()                                    # no ~/.local yet: install makes the user site
-    install.install(app, log=lambda s: None)
-    install.install(app, log=lambda s: None)                     # a second install remembers what the first made
-    assert (install.package_link() / "metalscope").is_symlink()  # a GPU job ran through its link
-    (site.parent / "mine.txt").write_text("")                    # the user's, beside site-packages
+    an_earlier_install(site, made=(local, *(local / d for d in ("lib", "lib/python3.11", "lib/python3.11/site-packages"))))
+    if again:
+        install.install(app, log=lambda s: None)
+        assert not (site / install.PTH_NAME).exists() and site.exists()
+    (site.parent / "mine.txt").write_text("")                    # the user's, beside site-packages: stays
+    if not app_there:
+        install.bundled_python(app).unlink()
     assert install.uninstall(app, log=lambda s: None)
     assert not site.exists() and sorted(p.name for p in site.parent.iterdir()) == ["mine.txt"]
-    assert not (local / "share/metalscope").exists()             # the hook and the links: gone
+    assert not (local / "share/metalscope").exists()
 
 
 def test_the_bundled_python_is_whichever_the_app_ships(tmp_path, monkeypatch):
@@ -216,3 +170,19 @@ def test_boot_patches_a_tested_omlx_and_a_failed_patch_leaves_the_module_importe
     r = boot_process(tmp_path, version, **env)
     assert "metalscope.omlx.patches" in r.stdout.split("|")[0] and r.stdout.split()[-3:] == ["MARK", "=", "1"]
     assert "patching omlx.scheduler failed" in r.stderr and "untested" not in r.stderr   # the stand-in has no Scheduler
+
+
+def test_doctor_says_when_omlxs_qsa_kernel_is_not_the_one_qsa_rows_copied(tmp_path):
+    """install.qsa_nax_drift: the pinned kernel source matches (None), a changed one is said, no kernel file is
+    nothing to say (qsa_rows is then not used)."""
+    kernel = tmp_path / install.QSA_NAX
+    assert install.qsa_nax_drift(tmp_path) is None
+    kernel.parent.mkdir(parents=True)
+    kernel.write_text('_ATTN_SOURCE = r"""kernel void f() {}"""\n')
+    assert "changed since" in install.qsa_nax_drift(tmp_path)
+    kernel.write_text("X = 1\n")
+    assert "no _ATTN_SOURCE" in install.qsa_nax_drift(tmp_path)
+    kernel.write_text('_HEADER = "x"\n_ATTN_SOURCE = _HEADER + r"""kernel void f() {}"""\n')
+    assert "no longer one literal" in install.qsa_nax_drift(tmp_path)
+    if (install.DEFAULT_APP / install.QSA_NAX).exists() and install.omlx_version(install.DEFAULT_APP) in install.TESTED_OMLX:
+        assert install.qsa_nax_drift(install.DEFAULT_APP) is None        # the copy's source oMLX

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from ..client import UNTRACED
-from .grade import MAX_TOKENS, thinking_fields, thinks_anyway
+from .grade import MAX_TOKENS, json_values, thinking_fields, thinks_anyway
 
 N_PAIRS, ASK_PAIRS, ASK_ITEMS = 16, 20, 60
 
@@ -86,19 +86,19 @@ Reply with JSON only: {{"items": [{{"prompt": "...", "options": ["...", "..."], 
 class Writer:
     """Chat requests to the served ``model`` through ``server`` (a client.Client)."""
 
-    def __init__(self, server, model: str, log: Callable[[str], None] = print, timeout: float = 1800):
-        self.server, self.model, self.log, self.timeout = server, model, log, timeout
+    def __init__(self, server, model: str, log: Callable[[str], None] = print):
+        self.server, self.model, self.log = server, model, log
         self.calls: list[dict] = []
 
     def chat(self, prompt: str, max_tokens: int = 4000, temperature: float = 0.7) -> str:
         """Thinking off; a model that thinks anyway (grade.thinks_anyway) gets the thinking budget: Inkling 2 spent
         all 4,000 tokens thinking over the pairs, and wrote them in 11,000."""
-        if thinks_anyway(self.model):
+        if thinks_anyway(self.model, self.server):
             max_tokens = max(max_tokens, MAX_TOKENS[True])
         body = {"model": self.model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
-                "temperature": temperature, **thinking_fields(self.model, False)}
+                "temperature": temperature, **thinking_fields(self.model, False, self.server)}
         t = time.time()
-        d = self.server.post("/v1/chat/completions", body, timeout=self.timeout, headers=UNTRACED)
+        d = self.server.post("/v1/chat/completions", body, timeout=1800, headers=UNTRACED)
         text = d["choices"][0]["message"].get("content") or ""
         self.calls.append(dict(prompt=prompt, reply=text, seconds=round(time.time() - t, 1)))
         return text
@@ -124,10 +124,9 @@ def _strings(v) -> list[str]:
 def parse_json(text: str, key: str, prompt: str = "") -> dict:
     """The first JSON object in a reply that holds ``key`` and is not ``prompt``'s reply format echoed (every string in
     it "..." or one of the format's own example strings), the reply's values searched outermost first
-    (``grade._json_values``: code fences, chatter and stray brackets around it cost nothing). ValueError without one
+    (``grade.json_values``: code fences, chatter and stray brackets around it cost nothing). ValueError without one
     (a bare list of items, a reply cut off before its object closed), and ``ask_json`` asks again."""
-    from .grade import _json_values
-    examples = {"...", *(s for v in _json_values(prompt) for s in _strings(v))}
+    examples = {"...", *(s for v in json_values(prompt) for s in _strings(v))}
 
     def found(v):
         strings = _strings(v)
@@ -135,7 +134,7 @@ def parse_json(text: str, key: str, prompt: str = "") -> dict:
             return v
         inner = v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()
         return next((f for f in map(found, inner) if f is not None), None)
-    got = next((f for f in map(found, _json_values(text)) if f is not None), None)
+    got = next((f for f in map(found, json_values(text)) if f is not None), None)
     if got is None:
         raise ValueError(f"no JSON object with {key!r} in the reply")
     return got
@@ -197,7 +196,7 @@ def write(writer: Writer, name: str, desc: str, on_stage: Optional[Callable[[str
     the writer, the date, the request and every instruction it was sent, in
     order, without its replies) and ``log`` (counts and every request with its
     reply). Raises RuntimeError when too few pairs or items survive."""
-    stage = on_stage or (lambda s: None)
+    stage = on_stage or (lambda _: None)
     t0 = time.time()
     stage("writing the spec")
     spec = writer.ask_json(SPEC.format(name=name, desc=desc), key="title", temperature=0.3)

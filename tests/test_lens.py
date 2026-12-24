@@ -1,4 +1,4 @@
-"""The served model's lens in Pi (/jlens): its status from the files; and the GPU window every job that loads its own
+"""The served model's lens (jlens status): its status from the files; and the GPU window every job that loads its own
 copy goes through (lock, unload, memory, a child on its own copy, release, reload), on a stand-in job."""
 import json
 import signal
@@ -196,17 +196,6 @@ def test_a_failed_or_cancelled_gpu_job_still_releases_the_lock_and_reloads(windo
     fake_child(monkeypatch, LINES, seen=seen)
     st = WindowJob("/ckpt", "m", loader="mlx_lm", need_gb=7, admin=admin, job="win-m-idle").run()
     assert st["outcome"] == "done" and admin.calls == [] and st["served_was_loaded"] is False
-
-
-def test_an_old_lens_baseline_job_still_reads(window):
-    """A lens-baseline job's state (a kind no longer made) still lists and reads."""
-    home, _, _ = window
-    d = state.job_dir("lens-baseline-m-1")
-    d.mkdir(parents=True)
-    (d / "state.json").write_text(json.dumps(dict(kind="lens-baseline", job="lens-baseline-m-1", name="m", outcome="done",
-                                                  result=dict(words=["harm"], layers=[11], n_tokens=778, path="/x"))))
-    st = state.read_state("lens-baseline-m-1")
-    assert st["kind"] == "lens-baseline" and state.outcome_text(st) and state.doing(st) == "lens-baseline m"
 
 
 def test_the_learn_job_keeps_its_child_and_steps():

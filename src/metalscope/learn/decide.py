@@ -29,6 +29,8 @@ from typing import Optional
 
 import numpy as np
 
+from ..vectors import unit
+
 AGAINST = (0.03, 0.5)        # unsteered P(target): against or torn, room to rise
 FAVOUR = (0.5, 0.95)         # already leaning to the target: kept as a check
 MAX_AGAINST, MAX_FAVOUR = 16, 4
@@ -56,7 +58,7 @@ def select_items(probs: list[Optional[float]], seed: int = 0) -> dict:
     ``favour`` (a few items already leaning to the target), ``testable``
     (at least MIN_AGAINST against items) and ``fallback``: when the push is
     not testable, the items to pick a layer and dose on anyway (every item
-    that is neither certain nor impossible), so ``/steer`` still gets a
+    that is neither certain nor impossible), so ``steer`` still gets a
     default. No such item (``fallback`` empty): nothing to measure the push
     on, and learn stops after the items (``untestable``)."""
     rng = random.Random(seed)
@@ -125,7 +127,6 @@ def push_result(test: dict, kinds: list[str], dose: float) -> dict:
                    chosen=float(cc[k][a].mean()), control_chosen=float(rc[k][a].mean()),
                    base_chosen=float(bc[a].mean()))
         row["effect"] = row["concept"] - row["control"]
-        row["flips_over_control"] = row["chosen"] - row["control_chosen"]
         return row
 
     curve = [at(v) for v in s]
@@ -135,7 +136,6 @@ def push_result(test: dict, kinds: list[str], dose: float) -> dict:
 
 def overlap(new_dir: np.ndarray, existing: dict[str, np.ndarray]) -> dict:
     """``new_dir`` against every existing direction at the same layer: the five nearest by |cosine|."""
-    unit = lambda v: np.asarray(v, float) / max(float(np.linalg.norm(v)), 1e-12)
     n = unit(new_dir)
     cos = {k: float(n @ unit(v)) for k, v in existing.items()}
     top = sorted(cos.items(), key=lambda kv: -abs(kv[1]))[:5]

@@ -5,9 +5,9 @@ The file is a header, then records appended as the request runs: the prompt
 (PRMT), one per forward pass (STEP: per layer each row's routing, its streams' norms and what the layer changed in
 each stream, then the head's reads), a rewind (RWND), text the server inserted into the reply (SUFX), the residual
 sums (RSUM), each prompt token's log-probability and each row's top 10 (NXLP and NXTK, scope ``next_lp``) and the
-reply at the end (END_).
-``ScopeReader`` reads whatever has been written so far and keeps its place, so the proxy can follow a request live. PRMT is the whole prompt; the first STEP starts past 0 when the
-request reused the rows the engine's session held. Any other tag is skipped by its length.
+reply at the end (END_). ``ScopeReader`` reads whatever has been written so far and keeps its place, so the proxy can
+follow a request live. PRMT is the whole prompt; the first STEP starts past 0 when the request reused the rows the
+engine's session held. Any other tag is skipped by its length.
 """
 
 from __future__ import annotations
@@ -21,13 +21,14 @@ import numpy as np
 
 MAGIC = b"DS4SCOPE"
 VERSION = 6
-# The header's family: one id per family, across engines (ds4 writes 1 and 2; llama-server 3 and 4, the GGUF's
-# architecture).
-FAMILIES = {1: "qwen4", 2: "deepseek41", 3: "qwen35", 4: "qwen35moe"}
+# The header's family: one id per family, across engines (ds4 writes 1 and 2; llama-server 1, 3, 4, 5 and 6, the
+# GGUF's architecture).
+FAMILIES = {1: "qwen4", 2: "deepseek41", 3: "qwen35", 4: "qwen35moe", 5: "nemochonk", 6: "muse_glimmer"}
 DONE = "done"     # END_'s finish on a normal stop (a stop token, a stop word, max_tokens), on every engine
 MAX_REMOVE = 8   # directions a removal projects out at one layer (the patch's DS4_SCOPE_MAX_REMOVE)
-OUT, LENS, RESID, JLENS, AT_IDS, ATTN = 1, 2, 4, 16, 64, 128   # STEP flags
+OUT, LENS, RESID, JLENS, AT_IDS, ATTN, HEADS, MASS = 1, 2, 4, 16, 64, 128, 256, 512   # STEP flags
 STOPPED = "; trace stopped: "   # END_'s finish, then why, when the engine stopped recording partway (the reply went on)
+END_WAIT_S = 30.0     # how long END_ may take to appear once the server has answered (it is written just after)
 
 
 @dataclass
@@ -47,7 +48,10 @@ class Header:
 class Attention:
     """The attention of a STEP's last ``NR`` head rows (scope ``attn``; every kept row of an MTP verify), per row:
     each attention layer's softmax averaged over its heads, its heaviest sources (positions; -1 past the row's
-    cells) and the heads' mean entropy; and the same for the layers' mean row."""
+    cells) and the heads' mean entropy; and the same for the layers' mean row. Every entropy is of the keys' weights
+    renormalised to 1 (a sink left out). With scope ``attn_heads`` (flags & 256) each head's weight at those sources,
+    at the layers ``hw_layers``. Where the heads have sinks (flags & 512) each layer row's weight on all its keys
+    (``mass``): the sinks' is the rest; with the heads also each head's own (``hmass``)."""
     layers: list[int]
     src: np.ndarray       # [NR, na, A] int32, heaviest first
     w: np.ndarray         # [NR, na, A] float32
@@ -55,6 +59,10 @@ class Attention:
     src_all: np.ndarray   # [NR, C] int32: the layers' mean row
     w_all: np.ndarray     # [NR, C] float32
     ent_all: np.ndarray   # [NR] float32: that row's entropy, nats
+    hw: Optional[np.ndarray] = None    # [NR, nh, H, A] float16: each head's weight at src (0 past it)
+    hw_layers: list = field(default_factory=list)
+    mass: Optional[np.ndarray] = None  # [NR, na] float32: each layer row's weight on its keys (flags & 512)
+    hmass: Optional[np.ndarray] = None  # [NR, nh, H] float16: each head's (flags & 512 with 256)
 
     @property
     def NR(self) -> int:
@@ -199,7 +207,7 @@ class ScopeReader:
     def _step(self, b: memoryview) -> Step:
         h = self.header
         pos0, T, flags, R = struct.unpack_from("<IIII", b)
-        if flags & ~(OUT | LENS | RESID | JLENS | AT_IDS | ATTN):
+        if flags & ~(OUT | LENS | RESID | JLENS | AT_IDS | ATTN | HEADS | MASS) or flags & (HEADS | MASS) and not flags & ATTN:
             raise ValueError(f"{self.engine} STEP record at {pos0} has flags {flags:#x} this metalscope does not read")
         at = 16
         L, k, hc, K, nl = h.n_layer, h.k, h.n_hc, h.topk, len(h.lens)
@@ -231,6 +239,24 @@ class ScopeReader:
             rows = [(take("<i4", na, A), take("<f4", na, A), take("<f4", na), take("<i4", C), take("<f4", C),
                      take("<f4", 1)[0]) for _ in range(NR)]
             attn = Attention(layers, *(np.stack(x) for x in zip(*rows)))
+        if flags & HEADS:       # each head's weight at the attention's sources (flags & ATTN with it)
+            H, nh = struct.unpack_from("<II", b, at)
+            at += 8
+            attn.hw_layers = take("<u4", nh).tolist()
+            if attn.hw_layers != attn.layers:       # the reader pairs them by position
+                raise ValueError(f"{self.engine} STEP record at {pos0}: its heads' layers {attn.hw_layers} are not its "
+                                 f"attention's {attn.layers}")
+            attn.hw = np.frombuffer(b, "<f2", attn.NR * nh * H * A, at).reshape(attn.NR, nh, H, A).copy()
+            at += 2 * attn.hw.size
+        if flags & MASS:        # each layer row's weight on its keys, where the heads have sinks (after flag 256's part),
+            mass, hm = [], []   # then with the heads each head's: per row
+            for _ in range(attn.NR):
+                mass.append(take("<f4", len(attn.layers)))
+                if flags & HEADS:
+                    hm.append(np.frombuffer(b, "<f2", nh * H, at).reshape(nh, H).copy())
+                    at += 2 * nh * H
+            attn.mass = np.stack(mass)
+            attn.hmass = np.stack(hm) if hm else None
         if at != len(b):
             raise ValueError(f"{self.engine} STEP record at {pos0} is {len(b)} bytes, its flags {flags:#x} account for {at}")
         return Step(pos0, tokens, experts, weights, stream, writes, R if flags & (OUT | LENS | RESID | JLENS | ATTN) else 0,

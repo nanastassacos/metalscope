@@ -5,9 +5,9 @@ norms, what each layer changed in each stream, lenses and top 10, and add steeri
 hosted/ package reads those records into the same traces and live stream as the oMLX integration. Here only what is
 ds4's:
 
-    host.py     ds4 as a hosted.Host: its families, routes, limits and its server's answers
-    proxy.py    `metalscope ds4 serve`: ds4-server started behind the shared proxy
-    build.py    `metalscope ds4 install`: ds4 at the commit metalscope.patch applies to, patched and built
+    host.py     ds4 as a hosted.Host: its families, routes, limits, how ds4-server is started behind the shared proxy
+                (`metalscope ds4 serve`) and its server's answers
+    build.py    `metalscope ds4 install`'s facts (hosted.build.Build): the commit metalscope.patch applies to, make
 
 ds4-server is started with ``HOST.scope_dir()`` as ``--scope-dir`` and opens no scope file outside it.
 """

@@ -20,9 +20,13 @@ import sys
 import threading
 import time
 
-from .. import config, web
+from fastapi import HTTPException
+
+from .. import config, gpulock, web
+from ..learn import state
 from ..live import MANAGER, new_request_id
 from ..middleware import REQUEST_CTX, TraceContextMiddleware, patch_uvicorn_shutdown
+from ..mtp import mtp_decode
 
 log = logging.getLogger("metalscope")
 
@@ -31,8 +35,8 @@ _current = threading.local()
 
 APPLIED: set[str] = set()      # patch functions that took (/scope/api/status "patches")
 FAILED: set[str] = set()       # patch functions tried at a model's attach that raised (patch_state "missing")
-# Without both, a tracked request could reuse or store KV, or run forwards with no rows selected: nothing is tracked.
-_CORE = {"patch_scheduler", "patch_prefix_cache"}
+# Without it a tracked request's forwards run with no rows selected: nothing is tracked.
+_CORE = {"patch_scheduler"}
 _FLAG = "_metalscope_patched_"
 _logged: dict = {}             # _due: when each name last logged
 
@@ -117,16 +121,16 @@ def patch_state() -> dict:
 
 def _mtp_patches(model) -> None:
     """patches_mtp, when ``model`` decodes with MTP (mtp.mtp_decode); raises when one the traces need did not take."""
-    from ..mtp import mtp_decode
     from . import patches_mtp
     if not mtp_decode(model):
         return
     optional = {"patch_mtp_verify": "a Qwen3.5-family model's MTP verify windows go without lens rows or residual "
                                     "norms, and unsteered",       # Qwen3.5 family only: the rest is still traced
+                "patch_mtp_rows": "with several requests at once, the forwards oMLX runs for one alone go unrecorded",
                 "patch_mtp_readout": "lens reads in MTP verify windows run on oMLX's verify kernels (slow)",
                 "patch_mtp_tax": "a traced request's MTP park sets the loop tax later requests' MTP must beat"}
-    for fn in ("patch_mtp_next", "patch_mtp_verify", "patch_mtp_priming", "patch_mtp_reconcile", "patch_mtp_readout",
-               "patch_mtp_tax"):
+    for fn in ("patch_mtp_next", "patch_mtp_rows", "patch_mtp_verify", "patch_mtp_reconcile",
+               "patch_mtp_readout", "patch_mtp_tax"):
         try:
             getattr(patches_mtp, fn)()
         except Exception:
@@ -195,14 +199,12 @@ def patch_batched_engine(module) -> None:
 # --------------------------------------------------------------- engine core and edits
 
 NO_EDIT = "oMLX cannot edit this model's replies yet"
-_DETOKENIZERS = False          # set by patch_scheduler: oMLX's scheduler keeps a detokenizer per request (_continued)
 
 
 def edit_caps() -> frozenset:
     """``{"edit_at"}`` once an edit can run, else empty. It needs patch_engine_core and patch_scheduler (the engine
-    gets token ids, replies are kept) and a detokenizer per request to start the new text in (omlx/edit.py)."""
-    return frozenset({"edit_at"}) if _DETOKENIZERS and {"patch_engine_core", "patch_scheduler"} <= APPLIED \
-        else frozenset()
+    gets token ids, replies are kept)."""
+    return frozenset({"edit_at"}) if {"patch_engine_core", "patch_scheduler"} <= APPLIED else frozenset()
 
 
 SEEDED_PARSERS = ("inkling",)  # oMLX output parsers an edit's request is seeded through (_continued): Inkling 2's
@@ -261,16 +263,20 @@ async def _continues(core, request_id, ctx: dict) -> None:
         ctx["started"].set()
 
 
+def _prompt(req) -> list:
+    """A request's prompt as it came in: a memory requeue appends the reply so far to oMLX's (which keeps it in the
+    reply too)."""
+    prompt = list(req.prompt_token_ids or ())
+    return prompt[:len(prompt) - (getattr(req, "requeued_output_tokens", 0) or 0)]
+
+
 def _keep(rid, req) -> None:
     """Keep a traced reply's token ids for an edit (edit.py). Called before finish, so an edit waiting for it finds
-    it. The prompt as it came in (a memory requeue appends the reply so far to it) and the reply (oMLX leaves the
-    stop token out)."""
+    it. The prompt as it came in (_prompt) and the reply (oMLX leaves the stop token out)."""
     rt = MANAGER.requests.get(rid)
     if rt is None or rt.level is None:
         return
-    prompt = list(req.prompt_token_ids or ())
-    prompt = prompt[:len(prompt) - (getattr(req, "requeued_output_tokens", 0) or 0)]
-    MANAGER.kept.put(rid, prompt, list(req.output_token_ids or ()), rt.base, rt.meta.get("model"))
+    MANAGER.kept.put(rid, _prompt(req), list(req.output_token_ids or ()), rt.base, rt.meta.get("model"), rt.meta)
 
 
 def patch_engine_core(module) -> None:
@@ -299,7 +305,6 @@ def patch_engine_core(module) -> None:
         await _continues(self, request_id, ctx)
         try:
             if ctx["text"] is None:
-                from fastapi import HTTPException
                 raise HTTPException(400, NO_EDIT)
             return await tracked(self, [*base[0], *base[1]], sampling_params, request_id, ctx, level, spec, a, k)
         except BaseException:
@@ -322,15 +327,15 @@ def patch_engine_core(module) -> None:
             # the reason; an open stream ends with oMLX's error event), never served unsteered.
             if spec is not None:
                 log.warning("metalscope: steered request refused: %s", exc)   # one line: install logged the traceback
-                from fastapi import HTTPException
                 raise HTTPException(503, f"{config.NO_STEERING}: {exc}") from exc
             if _due("an untraced request"):
                 log.warning("metalscope: request served untraced: %s", exc)
             return await orig(self, prompt, sampling_params, request_id, *a, **k)
         if spec is not None:
-            # oMLX's own flag (its benchmark probes set it): no KV store is prepared for a steered request at its
-            # end or on cancel. patch_prefix_cache refuses the stores this flag does not reach.
-            k["skip_cache_store"] = True
+            # oMLX's own switch for a request that neither reads nor writes any prefix store (its header
+            # X-oMLX-Cache: off sets it): the stores at its end, on cancel and on a memory requeue, the exact prefix,
+            # the drafter's context and MTP's prefix history (each guard pinned in tests/test_omlx_contract.py).
+            k["bypass_prefix_cache"] = True
         try:
             return await orig(self, prompt, sampling_params, request_id, *a, **k)
         except BaseException:
@@ -358,25 +363,43 @@ def patch_engine_core(module) -> None:
 
 # --------------------------------------------------------------- scheduler
 
+def _note(request, tracer, stop=()) -> None:
+    """A tracked request's prompt, the first time a forward holds it (MANAGER.note_prompt), and its ``stop`` ids."""
+    ids = request.prompt_token_ids or ()
+    MANAGER.note_prompt(request.request_id, len(ids), stop, prompt=ids, attn=tracer.records_attn(), tracer=tracer,
+                        cached=getattr(request, "cached_tokens", 0) or 0)
+
+
+def _flag_request(sched, request) -> None:
+    """oMLX's own flags on a tracked request, before the scheduler takes it (patch_scheduler's add_request)."""
+    if MANAGER.steered(request.request_id):
+        request.packed_prefill_excluded = True
+    if request.request_id in (getattr(sched, "_output_parser_sessions", None) or ()):
+        request.think_prefix_sent = True
+
+
 def _prefill(sched, requests_of, run):
     """Run a prefill forward ``run()`` of the requests ``requests_of()`` gives. One request: its rows are selected
-    when it is tracked. Several share one packed forward, which row selection cannot split: it runs untraced and
-    each tracked request in it is marked partial."""
+    when it is tracked. Several share one packed forward (a traced request may be packed, as any other; a steered
+    one is kept out by add_request), which row selection cannot split: it runs untraced and each tracked request in
+    it is marked partial, its rows there left empty."""
     tracer = None
     if MANAGER.requests:
         try:
             requests = requests_of()
             rids = [r.request_id for r in requests]
             if len(rids) > 1:
-                for rid in rids:
-                    MANAGER.steer_partial(rid)
-                    MANAGER.mark_partial(rid, "a prefill chunk ran packed with other requests, untraced")
+                packed = MANAGER.tracer_for(sched.model) if any(map(MANAGER.is_traced, rids)) else None
+                for r in requests:
+                    if MANAGER.is_traced(r.request_id):
+                        MANAGER.steer_partial(r.request_id)
+                        MANAGER.mark_partial(r.request_id, "a prefill chunk ran packed with other requests, untraced")
+                        if packed is not None:
+                            _note(r, packed, stop_ids(sched, r))
             elif any(map(MANAGER.is_traced, rids)):
                 tracer = MANAGER.tracer_for(sched.model)
                 if tracer is not None:
-                    ids = requests[0].prompt_token_ids or ()
-                    MANAGER.note_prompt(rids[0], len(ids), stop_ids(sched, requests[0]),
-                                        prompt=ids if getattr(tracer, "records_attn", bool)() else None, tracer=tracer)
+                    _note(requests[0], tracer, stop_ids(sched, requests[0]))
                     MANAGER.rows_for(tracer, rids, "prefill")
         except Exception as exc:
             _unselected(exc)
@@ -401,11 +424,24 @@ def _batch_rows(batch):
         return _unselected(exc)
 
 
+def _select(batch, uids) -> None:
+    """Inside MTP next() or extend() (patches_mtp), whose rows are ``_current.outer_rows``: select the requests
+    ``uids``, the rows of ``batch``'s next forward, when they are not the ones selected."""
+    selected = getattr(_current, "outer_rows", None)
+    if selected is None or list(uids) == selected:
+        return
+    try:
+        rids = [_current.scheduler.uid_to_request_id.get(uid) for uid in uids]
+        MANAGER.rows_for(MANAGER.tracer_for(batch.model), rids, "decode")
+        _current.outer_rows = list(uids)
+    except Exception as exc:
+        _unselected(exc)
+
+
 def patch_scheduler(module) -> None:
     """Scheduler and GenerationBatch, for every model: select the traced rows for each prefill and decode forward,
-    keep traced requests out of packed and helper prefill, and save or release them when oMLX finishes, aborts or
-    fails them."""
-    global _DETOKENIZERS
+    keep steered requests out of packed prefill and tracked ones off a helper Mac, and save or release them when oMLX
+    finishes, aborts or fails them."""
     sched_cls, batch_cls = module.Scheduler, module.GenerationBatch
     if _patched(sched_cls, "patch_scheduler"):
         return
@@ -428,31 +464,29 @@ def patch_scheduler(module) -> None:
         return _prefill(self, lambda: [request], lambda: orig_prefill(self, request, *a, **k))
 
     # Chunked prefill (one chunk per scheduler step, used whenever another request is decoding) runs every chunk
-    # through here. On models with packed prefill (qwen3_5, qwen3_5_moe, qwen4_exp, glm5_next and hy_v3, unless
-    # expert offload or a block drafter is on) that includes the chunks _advance_chunked_prefills plans itself and
-    # the generation-prompt tail. One plan is one request's chunk. add_request below keeps traced requests out of
-    # packed forwards; if a pack holds one anyway, _prefill marks it partial.
+    # through here. On models with packed prefill that includes the chunks _advance_chunked_prefills plans itself and
+    # the generation-prompt tail. One plan is one request's chunk. add_request below keeps steered requests out of
+    # packed forwards; _prefill marks a tracked one in a pack partial.
     @functools.wraps(orig_run)
     def _run_prefill_chunks(self, plans, *a, **k):
         return _prefill(self, lambda: [p.state.request for p in plans], lambda: orig_run(self, plans, *a, **k))
 
-    # Keep traced requests out of packed prefill with oMLX's own flag (set for a request that failed in a pack):
-    # they prefill alone, through the wrappers above. An edit's request whose parser session _continued seeded: its
-    # kept text already holds the thinking's opener, so oMLX's own (``needs_think_prefix``, when the kept tokens end
-    # just after Inkling's <|content_thinking|>) is marked sent and never added.
+    # Keep steered requests out of packed prefill with oMLX's own flag (set for a request that failed in a pack): a
+    # pack's rows can't be steered apart, so they prefill alone, through the wrappers above. A traced request is
+    # packed as any other (its rows there left empty, _prefill). An edit's request whose parser session _continued
+    # seeded: its kept text already holds the thinking's opener, so oMLX's own (``needs_think_prefix``, when the kept
+    # tokens end just after Inkling's <|content_thinking|>) is marked sent and never added.
     @functools.wraps(orig_add)
     def add_request(self, request, *a, **k):
-        rid = getattr(request, "request_id", None)
-        if MANAGER.requests and MANAGER.is_traced(rid):
-            _safe(setattr, request, "packed_prefill_excluded", True)
-            if rid in (getattr(self, "_output_parser_sessions", None) or ()):
-                _safe(setattr, request, "think_prefix_sent", True)
+        if MANAGER.requests and MANAGER.is_traced(getattr(request, "request_id", None)):
+            _safe(_flag_request, self, request)
         return orig_add(self, request, *a, **k)
 
     # oMLX 0.8's Prefill Accelerator (off unless a model's settings name a helper Mac) runs each prompt chunk's first
     # layers on a paired Mac and the rest here without a top-level forward: the helper's layers go unrecorded and
-    # unsteered, the rest's records land in the next forward. Tracked requests prefill on this Mac (False is oMLX's
-    # own answer when no helper takes a request).
+    # unsteered, the rest's records land in the next forward (misfiled, not merely missing). Tracked requests prefill
+    # on this Mac (False is oMLX's own answer when no helper takes a request). Kept for traced requests too: filing a
+    # helper's chunks is untested.
     @functools.wraps(orig_helper)
     def _start_helper_prefill(self, request, *a, **k):
         if MANAGER.requests and MANAGER.is_traced(getattr(request, "request_id", None)):
@@ -470,7 +504,7 @@ def patch_scheduler(module) -> None:
             for rid, req in done:
                 if req is not None:
                     _safe(_keep, rid, req)
-                    _safe(MANAGER.finish, rid, req.prompt_token_ids, req.output_token_ids, tracer)
+                    _safe(MANAGER.finish, rid, _prompt(req), req.output_token_ids, tracer)
                 else:
                     _safe(MANAGER.release, rid)
         return result
@@ -479,7 +513,7 @@ def patch_scheduler(module) -> None:
     # engine loop's safety net after step() raised. These run once per abort or failure, not per step. An abort
     # always releases. A running request kept for a resend was already saved by the _cleanup_finished it ran inside
     # the abort (the release is then a no-op). One left in oMLX's requests for a deferred cache store (a cancel
-    # mid-prefill) never comes back through us; a steered one stays tombstoned for that store.
+    # mid-prefill) never comes back through us.
     @functools.wraps(orig_abort)
     def _do_abort_request(self, request_id, *a, **k):
         try:
@@ -498,8 +532,10 @@ def patch_scheduler(module) -> None:
 
     @functools.wraps(orig_batch_step)
     def _step(self, *a, **k):
-        # Inside MTP next() (patches_mtp) the rows are already selected.
-        found = None if getattr(_current, "outer_rows", False) else _batch_rows(self)
+        inside = getattr(_current, "outer_rows", None) is not None     # MTP next(), extend(): selected there
+        if inside:
+            _select(self, self.uids)
+        found = None if inside else _batch_rows(self)
         if found is None:
             return orig_batch_step(self, *a, **k)
         _safe(MANAGER.rows_for, found[0], found[1], "decode")
@@ -509,53 +545,11 @@ def patch_scheduler(module) -> None:
             _safe(MANAGER.clear_rows, found[0])
 
     _apply("patch_scheduler",
-           (sched_cls, dict(step=step, _do_external_prefill=_do_external_prefill, _run_prefill_chunks=_run_prefill_chunks,
-                            add_request=add_request, _start_helper_prefill=_start_helper_prefill,
-                            _cleanup_finished=_cleanup_finished,
+           (sched_cls, dict(step=step, _do_external_prefill=_do_external_prefill,
+                            _run_prefill_chunks=_run_prefill_chunks, add_request=add_request,
+                            _start_helper_prefill=_start_helper_prefill, _cleanup_finished=_cleanup_finished,
                             _do_abort_request=_do_abort_request, fail_all_requests=fail_all_requests)),
            (batch_cls, dict(_step=_step)))
-    _DETOKENIZERS = all(callable(getattr(sched_cls, n, None)) for n in ("_get_detokenizer", "_cleanup_detokenizer"))
-
-
-# --------------------------------------------------------------- prefix cache
-
-def _kv_isolated(request_id) -> bool:
-    """MANAGER.kv_isolated for a prefix-cache store id. oMLX stores some of a request's KV under its id plus a
-    suffix, ``<id>#requeue<n>`` (a request requeued under memory pressure) and ``<id>#system`` (the shared
-    system-prompt tail); those are the request's own KV too."""
-    if MANAGER.kv_isolated(request_id):
-        return True
-    return isinstance(request_id, str) and "#" in request_id and MANAGER.kv_isolated(request_id.split("#", 1)[0])
-
-
-def patch_prefix_cache(module) -> None:
-    """BlockAwarePrefixCache, for every model. Traced requests skip prefix reuse, so cached tokens never bypass the
-    layers. Steered requests also never store their KV and never take an exact prefix. oMLX's ``skip_cache_store``
-    (set in patch_engine_core) stops the stores it prepares at a request's end or cancel. ``store_cache`` is refused
-    here for the one store that flag misses (``<id>#requeue<n>``, a memory requeue's) and as a backstop for the
-    rest: a store can run on a worker after the request finished, hence the tombstone in MANAGER.kv_isolated.
-    ``store_exact_prefix`` stores through ``store_cache``."""
-    cls = module.BlockAwarePrefixCache
-    if _patched(cls, "patch_prefix_cache"):
-        return
-    orig_fetch, orig_store, orig_exact = cls.fetch_cache, cls.store_cache, cls.fetch_exact_prefix
-
-    @functools.wraps(orig_fetch)
-    def fetch_cache(self, request_id, tokens, *a, **k):
-        # oMLX's system-tail store first fetches under "<id>#system" to anchor its block table. Refusing that for a
-        # steered request stops the store there (its store_cache is refused too).
-        if MANAGER.is_traced(request_id) or _kv_isolated(request_id):
-            return None, tokens
-        return orig_fetch(self, request_id, tokens, *a, **k)
-
-    def guarded(orig_fn):
-        @functools.wraps(orig_fn)
-        def wrapper(self, request_id, *a, **k):
-            return None if _kv_isolated(request_id) else orig_fn(self, request_id, *a, **k)
-        return wrapper
-
-    _apply("patch_prefix_cache", (cls, dict(fetch_cache=fetch_cache, store_cache=guarded(orig_store),
-                                            fetch_exact_prefix=guarded(orig_exact))))
 
 
 # --------------------------------------------------------------- engine pool (GPU lock)
@@ -578,9 +572,8 @@ def _job_elsewhere(pool, model_id) -> str | None:
     """The running job, as the refusal says it, when it runs on the other backend: its model is not one of this
     pool's (a calibration on ds4 holds no GPU lock, and a model loaded here would sit beside ds4's). A job on one of
     oMLX's own models refuses nothing: its requests load its model, a learn job reloads it."""
-    from ..learn import state
     job = state.running()
-    model = config.short_name((job or {}).get("model"))      # a job from the terminal keeps the name as typed (org/NAME)
+    model = config.short_name((job or {}).get("model"))     # a job from the terminal keeps the name as typed (org/NAME)
     if not model or model == config.short_name(model_id) or pool.get_entry(model) is not None:
         return None
     return state.running_text(job)
@@ -601,7 +594,6 @@ def patch_engine_pool(module) -> None:
     loads normally once the lock is free.
     """
     global GPU_LOCK_ENFORCED
-    from .. import gpulock
     cls, unavailable = module.EnginePool, module.ModelUnavailableError
     if _patched(cls, "patch_engine_pool"):
         return
@@ -622,8 +614,8 @@ def patch_engine_pool(module) -> None:
         avail = await asyncio.to_thread(_safe, gpulock.available) if need else None     # vm_stat: off the event loop
         if avail is not None and avail < need + 8 * gpulock.GB:
             raise unavailable(
-                model_id, f"Model '{model_id}' cannot load yet: a run that held the GPU stopped without releasing it, and only "
-                          f"{avail / gpulock.GB:.0f} GB is free; try again in a minute")
+                model_id, f"Model '{model_id}' cannot load yet: a run that held the GPU stopped without releasing "
+                          f"it, and only {avail / gpulock.GB:.0f} GB is free; try again in a minute")
         return await orig_load(self, model_id, *a, **k)
 
     @functools.wraps(orig_get)
@@ -642,7 +634,8 @@ def patch_engine_pool(module) -> None:
             refuse_if_held(self, admitting)
         return await orig_unload(self, model_id, *a, **k)
 
-    _apply("patch_engine_pool", (cls, dict(_load_engine=_load_engine, get_engine=get_engine, _unload_engine=_unload_engine)))
+    _apply("patch_engine_pool", (cls, dict(_load_engine=_load_engine, get_engine=get_engine,
+                                           _unload_engine=_unload_engine)))
     GPU_LOCK_ENFORCED = True
 
 

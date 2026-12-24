@@ -9,7 +9,7 @@ final norm + LM head, so the readout is our adapter's readout applied to
 
 Lenses live in ``~/.metalscope/models/<checkpoint>/lenses/<name>/``: a lens is the checkpoint's (models.py) whose
 folder holds it. Its lens.json's ``checkpoint`` records the one it was made for, written by whatever writes the lens
-(``save``, ``/jlens learn``, scripts/convert_lens.py, ``jlens pull``: share.pull_lens). The checkpoint's
+(``save``, ``jlens learn``, scripts/convert_lens.py, ``jlens pull``: share.pull_lens). The checkpoint's
 checkpoint.json names the lens it reads (``use`` switches, for every served name of it; ``use("logit")`` turns it
 off, back to the logit lens). With no choice recorded, a checkpoint that has exactly one lens reads it.
 
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     import mlx.core as mx
 
 SKIP_FIRST_N_POSITIONS = 16  # attention-sink positions are atypical: the fit (reference default) and its windows skip them
-LOGIT = "logit"         # the lens name /jlens use takes for the plain logit lens (J = I): the model reads no lens directory
+LOGIT = "logit"         # the lens name jlens use takes for the plain logit lens (J = I): the model reads no lens directory
 JLENS = "jlens"         # and for "the model's J-lens", whichever that is (pick_jlens)
 
 
@@ -123,9 +123,10 @@ def find_for(model_name: str) -> Optional[Path]:
 
 
 def candidates(model_name: str) -> list[dict]:
-    """Every lens directory that is or could be the served model's, for /jlens: the checkpoint's lenses (ones
-    ``/jlens learn`` fitted for it, ones installed for it), the one in use first. Each with its held-out hit@10 when lens.json has one (a learned lens: on its corpus's held-out
-    windows, against the logit lens and the lens in use when it was fitted). Ranked by hit@10, highest first; lenses
+    """Every lens directory that is or could be the served model's, for ``jlens status``: the checkpoint's lenses (ones
+    ``jlens learn`` fitted for it, ones installed for it), the one in use first. Each with its held-out hit@10 when
+    lens.json has one (a learned lens: on its corpus's held-out windows, against the logit lens and the lens in use
+    when it was fitted). Ranked by hit@10, highest first; lenses
     without a score after, by name. When there is any, the logit lens is one more (name ``LOGIT``, ``logit`` True; in
     use when no lens is), scored by the logit lens's hit@10 on the held-out windows of the best-scored lens that has
     one (``scored_on``)."""
@@ -151,7 +152,7 @@ def candidates(model_name: str) -> list[dict]:
 
 def in_use(lens: str, model: str) -> bool:
     """Whether the model's checkpoint chose lens directory ``lens``: reads it (checkpoint.json ``lens``) or goes back
-    to it on ``/jlens on`` (``jlens``)."""
+    to it on ``jlens on`` (``jlens``)."""
     rec = models.record(model)
     return lens in (rec.get("lens"), rec.get("jlens"))
 
@@ -182,8 +183,8 @@ def pick_jlens(model_name: str) -> Optional[str]:
 
 def use(lens: str, model_name: str) -> dict:
     """Make lens directory ``lens`` the J-lens of the served model's checkpoint, for every served name of it: its
-    checkpoint.json records ``lens`` (and ``jlens``, what ``JLENS`` goes back to). The server reads the lens when it loads the model, or at once
-    through ``ModelTracer.refresh_lens`` (the /jlens use route). ``lens``
+    checkpoint.json records ``lens`` (and ``jlens``, what ``JLENS`` goes back to). The server reads the lens when it
+    loads the model, or at once through ``ModelTracer.refresh_lens`` (the jlens use route). ``lens``
     ``LOGIT``: the checkpoint reads through the logit lens (``jlens`` kept). ``lens`` ``JLENS``: the model's J-lens
     (``pick_jlens``). ValueError when ``lens`` is not a lens directory of this checkpoint or is not as wide as it,
     or for ``JLENS`` when the model has none."""
@@ -193,7 +194,7 @@ def use(lens: str, model_name: str) -> dict:
     if lens == JLENS:
         lens = pick_jlens(name)
         if lens is None:
-            raise ValueError(f"no J-lens for {name} under {lenses_dir(name)}: /jlens learn fits one, or a published one "
+            raise ValueError(f"no J-lens for {name} under {lenses_dir(name)}: metalscope jlens learn fits one, or a published one "
                              f"converted for its checkpoint (scripts/convert_lens.py --checkpoint) goes there")
     rec = models.record(name)
     ckpt = rec["name"]
@@ -229,12 +230,12 @@ def spread_layers(layers: list[int], k: int) -> list[int]:
 
 
 def lens_steps(setup: Optional[LensSetup], n_layers: int) -> list[tuple[list[int], list[int]]]:
-    """The layers each of LENS's steps (- + in the dock, settings' lens_step; config.LENS_SIZES: small, medium, large)
+    """The layers each of LENS's steps (- + in top, settings' lens_step; config.LENS_SIZES: small, medium, large)
     reads, fewest first: (the J-lens's, the logit lens's), as many as config.lens_reads gives for the model's depth,
     spread over the depth (spread_layers), the last always. The main lens's: the J-lens's over the layers it has (all
     of them where it has fewer: 16 of 47 at medium on Flash Next, 8 of 8 on a lens fitted on 8), else the logit lens's
     over the model's. The logit lens beside a J-lens reads the same layers and the model's last (its output), so
-    either lens fills the same rows (s in the dock)."""
+    either lens fills the same rows (s in top)."""
     out = []
     for k in config.lens_reads(n_layers):
         if setup is None:
@@ -338,7 +339,7 @@ def setup_for(model_name: str) -> Optional[LensSetup]:
 
 
 def status(model_name: str) -> dict:
-    """What Pi's /jlens shows for a served model, from the files alone (no lens is loaded): whether a lens is
+    """What ``jlens status`` shows for a served model, from the files alone (no lens is loaded): whether a lens is
     installed and where; lens.json's source, hf_model, n_prompts and layer count; ``candidates``: every lens that is
     or could be the model's, ranked (``candidates``); ``checkpoint``: the model it is a copy of, ``served``: the
     served names that read the same lens (models.py)."""

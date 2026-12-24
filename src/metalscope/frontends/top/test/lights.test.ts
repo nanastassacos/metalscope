@@ -10,7 +10,7 @@ import {
 import { type Rgb, colourCode } from "../draw.ts";
 import type { Live } from "../state.ts";
 
-const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+const plain = (s: string) => s.replace(/\x1b\[[0-9;:]*m/g, "");
 const COLOURS: Record<string, number> = { success: 2, muted: 8, dim: 7, accent: 6, warning: 3, error: 1 };
 const theme = {
 	fg: (c: string, s: string) => `\x1b[38;5;${COLOURS[c] ?? 15}m${s}\x1b[39m`,
@@ -25,13 +25,13 @@ test("ramp: the dock's own amber, from a shade off its background to near-white,
 	assert.deepEqual(rampAt(STOPS, -1), [24, 27, 33]);
 });
 
-test("palette: 24-bit steps of the dock's ramp whatever Pi's theme; 256 colours where the terminal has no more", () => {
-	const pi = { colors: { customMessageBg: { kind: "rgb", r: 40, g: 30, b: 60 }, accent: { kind: "rgb", r: 180, g: 120, b: 255 } }, getColorMode: () => "truecolor" };
-	const p = palette(pi);
+test("palette: 24-bit steps of the dock's ramp whatever the theme given; 256 colours where the terminal has no more", () => {
+	const given = { colors: { customMessageBg: { kind: "rgb", r: 40, g: 30, b: 60 }, accent: { kind: "rgb", r: 180, g: 120, b: 255 } }, getColorMode: () => "truecolor" };
+	const p = palette(given);
 	assert.equal(p.fg.length, LEVELS);
-	assert.equal(p.fg[LEVELS - 1], "\x1b[38;2;255;245;216m");                    // Pi's purple is not used
+	assert.equal(p.fg[LEVELS - 1], "\x1b[38;2;255;245;216m");                    // the theme's purple is not used
 	assert.equal(palette(theme).bg[0], "\x1b[48;2;24;27;33m");
-	assert.match(palette({ ...pi, getColorMode: () => "256color" }).fg[5], /^\x1b\[38;5;\d+m$/);
+	assert.match(palette({ ...given, getColorMode: () => "256color" }).fg[5], /^\x1b\[38;5;\d+m$/);
 });
 
 test("halfBlocks: two lights a character, upper in the foreground, lower in the background; blanks stay the panel's", () => {
@@ -119,7 +119,7 @@ test("dock, EXPERTS: a reply without routing says why in one line, and loads its
 	const asked: string[] = [];
 	let answer: any = null;
 	const fetchJson = async (url: string) => { asked.push(url); return url.includes("/routing") ? answer : null; };
-	const d = new Dock({ terminal: { rows: 40 }, requestRender() {} }, theme, { live, captions: false, close() {}, unfocus() {}, panel: "EXPERTS", fetchJson });
+	const d = new Dock({ terminal: { rows: 40 }, requestRender() {} }, theme, { live, captions: false, panel: "EXPERTS", fetchJson });
 	let lines = text(d.render(60));
 	assert.ok(lines.includes("this reply was not saved: no experts to load"), lines.join("\n"));
 	assert.equal(asked.length, 0);                                            // no trace: nothing asked
@@ -127,17 +127,17 @@ test("dock, EXPERTS: a reply without routing says why in one line, and loads its
 	// Routing for reply tokens 0..1 (the last token is never fed back): 2 layers of top 2.
 	const ids = Buffer.alloc(2 * 4 * 2), w = Buffer.alloc(2 * 4);
 	[[5, 9, 7, 3], [8, 1, 2, 6]].forEach((row, t) => row.forEach((e, j) => { ids.writeUInt16LE(e, 2 * (t * 4 + j)); w[t * 4 + j] = j % 2 ? 55 : 200; }));
-	answer = { start: 0, n: 2, L: 2, k: 2, ids: ids.toString("base64"), w: w.toString("base64") };
+	answer = { start: 0, n: 2, L: 2, k: 2, ids: ids.toString("base64"), w: w.toString("base64"), layers: [5, 11] };   // dense layers between
 	lines = text(d.render(60));
 	assert.ok(lines.includes("loading this reply's experts from its saved trace…"));
-	assert.deepEqual(asked, ["http://h/scope/api/traces/T%201/routing?last=4096"]);
+	assert.deepEqual(asked, ["http://h/scope/api/traces/T%201/routing"]);
 	await new Promise((r) => setTimeout(r, 0));
 	const t = live.reply!.tokens;
 	assert.deepEqual([...t[0].experts!], [5, 9, 7, 3]);
 	assert.deepEqual([...t[1].expert_w!], [200, 55, 200, 55]);
 	assert.equal(t[2].experts, undefined);
 	lines = text(d.render(60));
-	assert.ok(lines.some((l) => /^layers? [\d-]+ of 2 · /.test(l)), lines.join("\n"));
+	assert.ok(lines.some((l) => /^L5-L11 · 2 MoE layers /.test(l)) && lines.includes("▸ L11"), lines.join("\n"));   // its layers: the model's, from 0
 	const dk: any = d, E = dk.experts.expertsView(live.reply).E;
 	assert.ok(dk.experts.levelsAt(live.reply, 0, E, 2).some((x: number) => x > 0), "following: the glow of the tokens loaded, though the newest has none");
 	d.render(60);

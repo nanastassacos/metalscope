@@ -20,6 +20,10 @@ own dtype, so the recorded picks are the model's picks. Families, by MoE block c
   token-id table (``tid2eid``) instead, so the hooks pass the token ids along;
 - Inkling 2 (oMLX's ``inkling2``, ``kernels.route_topk``): float32 logits, sigmoid, the top k by score plus
   ``router_bias``, weighted by the unbiased scores, renormalised, times ``route_scale``.
+- Mistral 5 Nano (oMLX's ``mistral_large5``, ``MistralLatentMoE._route``; llama.cpp's ``nemochonk``, the name both
+  record): float32 sigmoid scores, the top k by score plus ``router_biases``, weighted by the unbiased scores,
+  renormalised, times ``routed_scaling_factor`` (3.16). Its adapter records the picks ``_route`` returns, so this rule
+  only names them (``meta``).
 
 Anything else with a gate (``gate`` / ``router``) and a k is recorded as softmax over the experts, then the top k, and
 marked approximate. A trace says which: ``meta.routing`` = {rule, k, exact, shared, num_experts}.
@@ -66,7 +70,7 @@ class Rule:
     score: str = "softmax"          # applied to every expert's logit before selection
     pick_first: bool = False        # top k of the raw logits, then softmax over the k (Mixtral, gpt-oss)
     upcast: bool = False            # the model scores in float32 (else in the logits' own dtype)
-    high: bool = False              # the model writes argpartition(s, kth=-k)[..., -k:] (copied: ties fall the same way)
+    high: bool = False              # the model writes argpartition(s, kth=-k)[..., -k:] (copied: ties fall alike)
     groups: Optional[tuple] = None  # (n_group, topk_group, "max" | "top2"): group-limited selection
     weigh_masked: bool = False      # weights read from the group-masked scores (DeepSeek V2) rather than the scores
     renorm: bool = False
@@ -154,7 +158,7 @@ def _matmul(block, x):              # DeepSeek / GLM MoEGate: a bare weight
     return x @ block["gate"].weight.T
 
 
-def _matmul_f32(temp: float):       # DeepSeek V4.1 (mlx_lm's Router, oMLX's Gate): float32, over the config's temperature
+def _matmul_f32(temp: float):       # DeepSeek V4.1 (mlx_lm's Router, oMLX's Gate): float32, over its temperature
     return lambda block, x: (x.astype(mx.float32) @ block["gate"].weight.astype(mx.float32).T) / temp
 
 
@@ -191,7 +195,8 @@ def _n_shared(block) -> int:
 
 
 def _softmax_topk(name, block, renorm, high):
-    return Rule(name, _k(block), _experts(block["gate"]), _linear("gate"), shared=_n_shared(block), renorm=renorm, high=high)
+    return Rule(name, _k(block), _experts(block["gate"]), _linear("gate"), shared=_n_shared(block), renorm=renorm,
+                high=high)
 
 
 def _noaux(name, block, gate, eps: float = 0.0) -> Rule:
@@ -243,8 +248,9 @@ def rule_for(block: nn.Module) -> Optional[Rule]:
                     scale=float(gate.routed_scaling_factor),
                     bias=lambda b: getattr(b["gate"], "e_score_correction_bias", None),
                     table=lambda b: getattr(b["gate"], "tid2eid", None))
-    if name == "MoE" and type(gate).__name__ == "Gate" and hasattr(getattr(gate, "_config", None), "n_activated_experts"):
-        c = gate._config                                      # oMLX's own deepseek_v41 (what it serves): Gate(x, image_mask)
+    if (name == "MoE" and type(gate).__name__ == "Gate"
+            and hasattr(getattr(gate, "_config", None), "n_activated_experts")):
+        c = gate._config                                # oMLX's own deepseek_v41 (what it serves): Gate(x, image_mask)
         k = c.n_activated_experts
         return Rule("deepseek_v41", k, _experts(gate), _matmul_f32(c.gate_temp), shared=_n_shared(block),
                     score=c.score_func, renorm=bool(c.norm_topk_prob) and k > 1, eps=1e-20,
@@ -257,6 +263,8 @@ def rule_for(block: nn.Module) -> Optional[Rule]:
     if name == "Inkling2MoE":                                 # oMLX's inkling2: route, then kernels.route_topk
         return Rule("inkling2", block.top_k, int(block.router_weight.shape[0]), _router_weight, score="sigmoid",
                     renorm=True, eps=1e-20, scale=float(block.route_scale), bias=lambda b: b.router_bias)
+    if name == "MistralLatentMoE":                            # oMLX's mistral_large5: _route recorded as returned,
+        return Rule("nemochonk", block.top_k, block.num_experts, _linear("gate"), shared=_n_shared(block))  # names only
     if name == "MiniMaxSparseMoeBlock":
         return Rule("minimax", block.num_experts_per_tok, _experts(gate), _gate_f32, score="sigmoid",
                     renorm=True, eps=1e-20, bias=lambda b: b.e_score_correction_bias)

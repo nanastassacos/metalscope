@@ -1,5 +1,6 @@
 """Helpers several test files share: tiny MLX models, a stand-in tokenizer, a fake GPU
-child, a fake profile, synthetic expert traces, and the steering tests' vectors and middleware runs."""
+child, a fake profile, synthetic expert traces, the steering tests' vectors and middleware runs, and the learn tests'
+hosted-engine job (ds4_setup, ds4_child), supplied corpus and open-descriptor check."""
 
 import asyncio
 import json
@@ -9,15 +10,16 @@ from types import SimpleNamespace
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+import pytest
 from mlx_lm.models import llama, qwen3_moe
 from mlx_lm.models.base import create_attention_mask, scaled_dot_product_attention
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from metalscope import concepts as C, gpulock, middleware, models, vectors, web
-from metalscope.learn import gpu, job as J, plan as P
-from metalscope.omlx import backend as omlx_backend
+from metalscope import concepts as C, gpulock, hooks, middleware, models, vectors, web
+from metalscope.learn import gpu, job as J, plan as P, writer as W
+from metalscope.omlx import admin as omlx_admin, backend as omlx_backend
 from metalscope.store import Trace
 
 
@@ -31,6 +33,10 @@ VOCAB: dict[str, int] = {}   # shared across traces so equal texts get equal tok
 
 
 TOKENS = mx.array([[1, 5, 9, 2, 7]])
+
+
+def is_hooked(module: nn.Module) -> bool:
+    return bool(module.__dict__.get(hooks._HOOKS_ATTR))
 
 
 def tiny_moe():
@@ -65,6 +71,8 @@ class ProjectedAttention(llama.Attention):
     ``_prepare_projected_qkv`` (which returns them with the keys after the cache's update): what the attention capture
     reads (adapters.generic.install_attention)."""
 
+    num_attention_heads = property(lambda self: self.n_heads)       # mlx-vlm's name for it
+
     def __call__(self, x, mask=None, cache=None):
         return self.attend(x, mask, cache)
 
@@ -87,13 +95,13 @@ class ProjectedAttention(llama.Attention):
         return q, k, v, None, mask
 
 
-def projected_llama(layers=3, heads=8, kv_heads=2):
+def projected_llama(layers=3, heads=8, kv_heads=2, hidden=64, vocab=100):
     """tiny_llama with ProjectedAttention (8 query heads on 2 KV heads), in bfloat16 as served models are: attention
     the capture records. Fewer heads make them wider (2 on 1: 32, as a quantized cache's groups need)."""
     args = llama.ModelArgs(
-        model_type="llama", hidden_size=64, num_hidden_layers=layers,
-        intermediate_size=128, num_attention_heads=heads, num_key_value_heads=kv_heads,
-        rms_norm_eps=1e-5, vocab_size=100, tie_word_embeddings=False,
+        model_type="llama", hidden_size=hidden, num_hidden_layers=layers,
+        intermediate_size=2 * hidden, num_attention_heads=heads, num_key_value_heads=kv_heads,
+        rms_norm_eps=1e-5, vocab_size=vocab, tie_word_embeddings=False,
     )
     mx.random.seed(0)
     model = llama.Model(args)
@@ -105,7 +113,7 @@ def projected_llama(layers=3, heads=8, kv_heads=2):
 
 
 def hc_write(streams, branch, gate):
-    """A pending write applied, as oMLX's qwen4_exp does (adapters.qwen4_exp._apply_write)."""
+    """A pending write applied, as oMLX's qwen4_exp does (adapters.qwen4_exp.apply_write)."""
     return streams + (branch[..., None, :] * gate[..., None]).reshape(*streams.shape)
 
 
@@ -236,6 +244,14 @@ class Tok:
         return "".join(f"<{i}>" for i in ids)
 
 
+class SizedTok(Tok):
+    """Tok with a vocabulary size (the tiny models'): models.save_vocab writes its table as it attaches."""
+    all_special_ids: list = []
+
+    def __len__(self):
+        return 100
+
+
 def fake_profile(home, model="tiny", name="toy", layers=(0, 1, 2), peak=1):
     rng = np.random.default_rng(0)
     vec = vectors.Vector(name, {l: vectors.unit(rng.standard_normal(D)) for l in layers}, dict(hc_count=1))
@@ -246,8 +262,6 @@ def fake_profile(home, model="tiny", name="toy", layers=(0, 1, 2), peak=1):
                              streams=[], fold_repeats=5)
     prof = dict(concept=name, title="Toy", description="d", model=model, stats=stats,
                 adjacent_cosine={}, n_pos=3, n_neg=3, position="mean",
-                inputs=dict(n_pos=3, n_neg=3, position="mean", n_layers=len(layers), pos_example="soft", neg_example="hard", words=["soft"],
-                            word_tokens=["soft"], target_words=["cat"], target_tokens=["cat"]),
                 writer=dict(first=0, jump=1, rule="p < 0.01"),
                 reader=dict(layer=1, base_p=0.3, base_chosen=0.25, best=dict(strength=0.5, concept=0.8, control=0.1, effect=0.7, concept_mass_ratio=0.97,
                                                                          control_mass_ratio=1.0, chosen=0.6, control_chosen=0.3)),
@@ -351,5 +365,120 @@ def scope_client(backend=None) -> TestClient:
     off."""
     app = FastAPI()
     web.mount(app, backend or omlx_backend.BACKEND)
-    app.dependency_overrides[middleware._local_only] = lambda: None
+    app.dependency_overrides[middleware.local_only] = lambda: None
     return TestClient(app)
+
+
+PROXY = "http://127.0.0.1:8009"
+
+
+def ds4_setup(monkeypatch, proxy_name="m", route="/scope/api/ds4"):
+    """A learn job's surroundings on ds4 (or the hosted engine whose info ``route`` it is): the proxy answers
+    ``route`` as serving ``proxy_name`` (a list: one per ask, the last from then on); the corpus writer, the result
+    and the calibration are faked; oMLX's admin must never be asked. Returns what went where."""
+    from metalscope import client
+    from metalscope.learn import calibrate as K, job as J
+    asked, names = [], list(proxy_name) if isinstance(proxy_name, list) else [proxy_name]
+
+    def get(self, path, timeout=60):
+        if path != route:                     # another engine's info route: not this proxy's (404)
+            raise client.ServerError(f"404 {path}", 404)
+        asked.append((self.url, path))
+        return dict(name=names.pop(0) if len(names) > 1 else names[0], gguf="/m.gguf", upstream="http://127.0.0.1:8010")
+    monkeypatch.setattr(client.Client, "get", get)
+
+    def write(wr, name, desc, on_stage=None):
+        asked.append((wr.server.url, "writer", wr.model))
+        return dict(concept=dict(kind="style", contrast="plain", learned=dict(writer=wr.model, request=desc, date="2026-10-28")),
+                    pos=["p"], neg=["n"], task=dict(items=[1, 2]),
+                    writing=dict(writer=wr.model, date="2026-10-28", request=desc, prompts=["spec?", "pairs?", "items?"]),
+                    log=dict(requests=3, seconds=1))
+    monkeypatch.setattr(W, "write", write)
+
+    monkeypatch.setattr(J.LearnJob, "measured", lambda self: dict(steerable=True, reason=None))
+
+    def calibrate(name, model, server=None, log=None, on_progress=None):
+        asked.append((server.url, "calibrate"))
+        return dict(version=4, default_dose=0.4, good=15, turns=18, reason="15/18 good @0.4")
+    monkeypatch.setattr(K, "calibrate", calibrate)
+    monkeypatch.setattr(omlx_admin, "Admin", lambda *a, **k: pytest.fail("a ds4 learn job asked oMLX"))
+    killed = []
+    monkeypatch.setattr(J.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    return asked, killed
+
+
+def ds4_child(monkeypatch, lines, rc=0, interrupt=False):
+    """subprocess.Popen for the GPU child: records its command and who holds the lock, prints ``lines``, exits with
+    ``rc`` (or the job is cancelled while it runs)."""
+    from metalscope.learn import job as J
+    real, seen = J.subprocess.Popen, {}
+
+    class Child:
+        pid = 987654321
+
+        def __new__(cls, cmd, **kw):           # only the GPU child is faked (subprocess.run uses Popen too)
+            return super().__new__(cls) if cmd[1:3] == ["-m", J.LearnJob.CHILD] else real(cmd, **kw)
+
+        def __init__(self, cmd, **kw):
+            seen.update(cmd=cmd, holder=gpulock.held(), pass_fds=kw.get("pass_fds"), env=kw.get("env"))
+            self.done = False
+
+            def out():
+                yield from lines
+                if interrupt:
+                    raise KeyboardInterrupt("stopped")
+                self.done = True
+            self.stdout = out()
+
+        def wait(self, timeout=None):
+            self.done = True
+            return rc
+
+        def poll(self):
+            return rc if self.done else None
+    monkeypatch.setattr(J.subprocess, "Popen", Child)
+    return seen
+
+
+def child_event(**kw) -> str:
+    return "@@" + json.dumps(kw) + "\n"
+
+
+CHILD_LINES = [child_event(stage="connecting"), child_event(stage="presence"),
+               child_event(step="presence", summary="held-out d′ 4.00 at L8"),
+               child_event(stage="measuring the items"), child_event(stage="selection sweep", n=0, total=10),
+               child_event(stage="selection sweep", n=10, total=10), child_event(stage="fluency ladder", n=0, total=4),
+               child_event(step="fluency ladder", summary="replies break from dose 1.6 · test dose 0.4"),
+               child_event(stage="test sweep", n=0, total=4), "a log line\n",
+               child_event(stage="done", profile="/p/profile.json")]
+
+
+def supplied_corpus(d, pairs=10, learned=None, pos_edit=None):
+    """A supplied corpus in DIR ``d``: ``pairs`` pairs, 10 items, ``learned`` in concept.json; ``pos_edit(lines)``."""
+    d.mkdir(parents=True, exist_ok=True)
+    pos = [f"He bit the crisp apple {i} and heard the sharp snap ring out in the quiet kitchen today." for i in range(pairs)]
+    neg = [f"He bit the ripe apple {i} and felt the soft flesh give way in the quiet kitchen today." for i in range(pairs)]
+    if pos_edit:
+        pos_edit(pos)
+    concept = dict(title="Crisp", kind="content", contrast="soft textures", description="Crisp textures. Contrast: soft.",
+                   words=["crisp"], **({"learned": learned} if learned else {}))
+    (d / "concept.json").write_text(json.dumps(concept))
+    (d / "pos.txt").write_text("\n".join(pos) + "\n")
+    (d / "neg.txt").write_text("\n".join(neg) + "\n")
+    items = [dict(prompt=f"Which snack {i}?", options=["chips", "pudding"], target="chips") for i in range(10)]
+    (d / "task.json").write_text(json.dumps(dict(items=items)))
+    return d
+
+
+def fds_on(path) -> list[int]:
+    """This process's open descriptors on ``path``'s file."""
+    import os
+    want = os.stat(path)
+    out = []
+    for name in os.listdir("/dev/fd"):
+        try:
+            if os.path.samestat(os.fstat(int(name)), want):
+                out.append(int(name))
+        except OSError:
+            pass
+    return out

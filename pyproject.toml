@@ -1,7 +1,7 @@
 [project]
 name = "metalscope"
-version = "0.1.3"
-description = "Look inside local LLMs as they are served on Apple Silicon: traces, lenses, experts, steering (oMLX, ds4 and llama.cpp backends; Pi and a terminal of its own, metalscope top)"
+version = "0.2.0"
+description = "Look inside local LLMs as they are served on Apple Silicon: traces, lenses, experts, steering (oMLX, ds4 and llama.cpp backends; a terminal front end, metalscope top)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -44,13 +44,13 @@ build-backend = "hatchling.build"
 # hatch_build.py: no wheel or sdist without top's bundle (built there when stale, if the folder has its dev packages).
 
 [tool.hatch.build.targets.wheel]
-# The package carries its front ends (frontends/pi, TypeScript Pi loads as is; frontends/top as its one bundled file,
-# git-ignored, built by `python -m metalscope.top` before `uv build`: hatch_build.py checks) and the ds4 patch
-# (ds4/metalscope.patch, with ds4's licence beside it, ds4/LICENSE.ds4).
+# The package carries its front end (frontends/top as its one bundled file, git-ignored, built by
+# `python -m metalscope.top` before `uv build`: hatch_build.py checks) and the ds4 patch (ds4/metalscope.patch, with
+# ds4's licence beside it, ds4/LICENSE.ds4).
 packages = ["src/metalscope"]
 artifacts = ["src/metalscope/frontends/top/dist/top.mjs"]
-exclude = ["**/node_modules", "**/.pi-modules", "src/metalscope/frontends/pi/test", "src/metalscope/frontends/pi/package-lock.json", "**/__pycache__",
-           "src/metalscope/frontends/top/*.ts", "src/metalscope/frontends/top/*.json", "src/metalscope/frontends/top/test*"]
+exclude = ["**/node_modules", "**/__pycache__", "src/metalscope/frontends/top/*.ts", "src/metalscope/frontends/top/*.json",
+           "src/metalscope/frontends/top/test*"]
 
 [tool.hatch.build.targets.sdist]
 # A source release: the package, its tests, the readme, the command reference (a test reads it), licence and
@@ -59,7 +59,9 @@ exclude = ["**/node_modules", "**/.pi-modules", "src/metalscope/frontends/pi/tes
 only-include = ["src/metalscope", "tests", "pyproject.toml", "hatch_build.py", "README.md", "docs/commands.md", "LICENSE",
                 "uv.lock"]
 artifacts = ["src/metalscope/frontends/top/dist/top.mjs"]
-exclude = ["**/node_modules", "**/.pi-modules", "**/__pycache__", "tests/test_make_public_tree.py"]
+# The tests .publish-exclude keeps private stay out too (tests/test_make_public_tree.py checks the two lists agree).
+exclude = ["**/node_modules", "**/__pycache__",
+           "tests/test_make_public_tree.py", "tests/test_attn_meaning.py", "tests/test_sinks_check.py"]
 
 [tool.ruff]
 target-version = "py311"

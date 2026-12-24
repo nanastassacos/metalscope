@@ -1,12 +1,11 @@
 """metalscope in front of a host's server (ds4-server, llama-server).
 
 ``metalscope ds4 serve`` and ``metalscope llama serve`` start the engine's server (the metalscope build, which takes a
-request's "scope" options) on a private port and this proxy on the public one (ds4/proxy.py, llama/proxy.py).
-The proxy answers the OpenAI routes by passing them through; a request that is
-traced (``X-Scope-Trace``, or the global mode) or steered (``X-Scope-Steer``)
-gets its scope options and is followed into a saved trace (backend.py). It
-also serves the /scope routes, so Pi uses a ds4 model as it uses
-an oMLX one (Pi finds ds4's on the default port when oMLX serves no model; ``METALSCOPE_URL`` points it elsewhere).
+request's "scope" options) on a private port and this proxy on the public one (``serve``; Host.start starts it).
+The proxy answers the OpenAI routes by passing them through; a request that is traced (``X-Scope-Trace``, or the
+global mode) or steered (``X-Scope-Steer``) gets its scope options and is followed into a saved trace (backend.py). It
+also serves the /scope routes, so a client (top among them) uses a hosted model as it uses an oMLX one (top finds it
+on the engine's default port; ``METALSCOPE_URL`` points it elsewhere).
 
 Chat and text completions, Anthropic messages and Responses requests are
 traced and steered alike (both servers take the scope options on all four).
@@ -30,7 +29,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 import anyio
 import httpx
@@ -38,12 +37,13 @@ from fastapi import FastAPI, Request
 from starlette.datastructures import Headers
 
 from .. import config, edit as editing, gpulock, lookup, web
-from ..edit import HOP_HEADERS, refuse, relay
 from ..live import MANAGER, new_request_id
-from ..middleware import OTHER_SITE, TRACED_PATHS, _reject, from_other_site
+from ..middleware import (OTHER_SITE, REQUEST_CTX, TRACED_PATHS, TraceContextMiddleware, _reject, from_other_site,
+                          patch_uvicorn_shutdown)
+from ..relay import HOP_HEADERS, refuse, relay
 from . import TOKENIZE, Host
 from .backend import HostedTracer, Run
-from .engine import HostedEngine
+from .engine import HostedEngine, sweep_runs
 from .frames import write_steering
 
 log = logging.getLogger("metalscope")
@@ -72,6 +72,7 @@ def make_served(host: Host, gguf: Path, name: Optional[str], upstream: str) -> S
     shape = host.check_shape(gguf, name)
     tracer = HostedTracer(host, name, host.tokenizer(gguf), **shape, gguf=gguf)
     MANAGER.tracers[id(tracer)] = tracer
+    MANAGER.keep_vocab(tracer)
     tracer.install(MANAGER)
     tracer.use_lens_step(MANAGER.lens_step())     # the saved step's J-lens file is the one kept
     keep = tracer.jlens_file()
@@ -140,8 +141,6 @@ class LocalOnly:
 
 def build_app(served: Served, transport: Optional[httpx.AsyncBaseTransport] = None):
     """The proxy's ASGI app for the served model's host (``transport``: tests stand a fake server behind it)."""
-    from ..middleware import REQUEST_CTX, TraceContextMiddleware
-
     host = served.tracer.host
     server = host.server
     client = httpx.AsyncClient(base_url=served.upstream, timeout=httpx.Timeout(None, connect=10.0), transport=transport)
@@ -152,6 +151,8 @@ def build_app(served: Served, transport: Optional[httpx.AsyncBaseTransport] = No
         await client.aclose()
 
     app = FastAPI(title=f"metalscope {host.name} proxy", lifespan=lifespan)
+    # Steering looks up the served copy, whatever name the client sent (the middleware, the steering routes).
+    served_name = lambda _name: served.name
     engine: list = []         # the HostedEngine the lookup measures on, made at its first ask
 
     async def lookup_lp(_tracer, ids: list, start: int, on: bool, job: lookup.Run):
@@ -162,18 +163,18 @@ def build_app(served: Served, transport: Optional[httpx.AsyncBaseTransport] = No
             try:
                 if not engine:
                     engine.append(HostedEngine(host, served.name, served.gguf, served.upstream))
-                return engine[0].next_logprobs(ids, start, on, job.stop, job.fed)
+                return engine[0].next_logprobs(ids, start, on, stop=job.stop, fed=job.fed)
             except httpx.HTTPError as exc:
                 raise RuntimeError(f"{server} did not answer ({type(exc).__name__}: {exc})") from None
         return await lookup.whole(run)          # cancelled, it still waits for the server to end the request
-    web.mount(app, dataclasses.replace(backend_for(host), lookup=lookup_lp))
+    web.mount(app, dataclasses.replace(backend_for(host), lookup=lookup_lp, resolve_model=served_name))
 
     @app.get("/v1/models")
     async def models():
         model = {"id": served.name, "object": "model", "owned_by": host.name, "created": int(time.time())}
-        # The server's context window (Host.context_length), under the name oMLX gives it (Pi's extension reads it as
-        # the context window). No answer from the server: 503, not the model listed as served (`metalscope status`,
-        # Pi and `ds4 start` read this).
+        # The server's context window (Host.context_length), under the name oMLX gives it (a client such as
+        # Pi reads it as the context window). No answer from the server: 503, not the model listed as served
+        # (`metalscope status` and `ds4 start` read this).
         try:
             r = await client.get("/v1/models", timeout=5.0)
             r.raise_for_status()
@@ -254,6 +255,13 @@ def build_app(served: Served, transport: Optional[httpx.AsyncBaseTransport] = No
             why = host.clean(data)            # what else the host's server must not take from a client
             if why:
                 return refuse(400, why)
+            # Both servers answer with the model they serve whatever a request names: another one is refused, traced
+            # or not (no model named, or the served one by its short name, passes).
+            want = data.get("model")
+            if request.method == "POST" and path in TRACED_PATHS and want \
+                    and config.short_name(want) != config.short_name(served.name):
+                return refuse(409, f"Requested model {want!r}, but {host.name} is serving {served.name!r}. "
+                                   f"Switch models with metalscope {host.name} MODEL before retrying.")
             body = json.dumps(data).encode()
         ctx = REQUEST_CTX.get()
         if request.method != "POST" or path not in TRACED_PATHS or ctx is None:
@@ -302,7 +310,7 @@ def build_app(served: Served, transport: Optional[httpx.AsyncBaseTransport] = No
                         if run.reader.end is None:
                             recorded.missing(rid, f"{host.name} recorded no end for that reply: it cannot be edited")
                         else:
-                            recorded.put(rid, run.reader.prompt or [], run.reader.end.sampled, base, served.name)
+                            recorded.put(rid, run.reader.prompt or [], run.reader.end.sampled, base, served.name, meta)
                     else:
                         MANAGER.finish(rid, [], [], served.tracer)
                 except Exception:
@@ -321,7 +329,7 @@ def build_app(served: Served, transport: Optional[httpx.AsyncBaseTransport] = No
             plan = rt.steer if rt is not None else None
             # Read once: nothing before write_steering below marks the request failed.
             steering = spec is not None and plan is not None and rt.steer_failed is None
-            n = served.tracer.n_layer
+            n = served.tracer.n_layers
             bad = [layer for layer in sorted({*plan.vectors, *plan.remove}) if not host.steer_from <= layer < n] \
                 if steering else []
             if bad:
@@ -335,6 +343,8 @@ def build_app(served: Served, transport: Optional[httpx.AsyncBaseTransport] = No
                 scope["trace"] = str(trace_path)
                 if host.max_attn and MANAGER.attn_enabled():      # never to a server that records none
                     scope["attn"] = min(config.capture_config().attn, host.max_attn)
+                    if host.heads and scope["attn"] and MANAGER.attn_heads_enabled():    # true or "prompt"
+                        scope["attn_heads"] = True
                 try:
                     scope.update(await anyio.to_thread.run_sync(scope_files, served.tracer))
                 except Exception:
@@ -392,8 +402,8 @@ def build_app(served: Served, transport: Optional[httpx.AsyncBaseTransport] = No
             is decoded whole."""
             return self.tokenizer.decode_bytes(kept)
 
-    # Steering looks up the served copy, whatever name the client sent; a page of another site is refused first.
-    return LocalOnly(TraceContextMiddleware(app, resolve_model=lambda _: served.name, edits="edit_at" in host.caps))
+    # A page of another site is refused first.
+    return LocalOnly(TraceContextMiddleware(app, resolve_model=served_name, edits="edit_at" in host.caps))
 
 
 # ---------------------------------------------------------------- launching and watching
@@ -429,8 +439,6 @@ def run(host: Host, served: Served, port: int, proc: subprocess.Popen, stopping:
     meanwhile (a crash, killed: the proxy stops too, so nothing reports the model as served), else None. ``stopping``
     set: the caller stopped the server itself."""
     import uvicorn
-
-    from ..middleware import patch_uvicorn_shutdown
     exited = []
     patch_uvicorn_shutdown()
     server = uvicorn.Server(uvicorn.Config(build_app(served), host="127.0.0.1", port=port, log_level="warning"))
@@ -442,23 +450,26 @@ def run(host: Host, served: Served, port: int, proc: subprocess.Popen, stopping:
             log.error("metalscope: %s exited with %s; stopping (see %s)", host.server, code, log_path)
             server.handle_exit(signal.SIGTERM, None)
     threading.Thread(target=watch, name=f"{host.server}-watch", daemon=True).start()
-    server.run()
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        # uvicorn raises the SIGTERM the watch's handle_exit gave it again once it has shut down (serve's handler:
+        # KeyboardInterrupt): the server's exit, not a stop
+        if not exited:
+            raise
     return exited[0] if exited else None
 
 
 # ---------------------------------------------------------------- serving
 
-Start = Callable[[Path, int, list, Path], subprocess.Popen]     # (gguf, port, the options passed on, log) -> the server
-
-
-def serve(host: Host, gguf: Path, name: Optional[str], port: int, server_port: int, extra: list[str],
-          start: Start) -> None:
-    """``metalscope <engine> serve``: the host's server started by ``start`` on ``server_port`` and this proxy on
-    ``port``, in the foreground, until Ctrl-C or SIGTERM (`<engine> stop`) or until the server exits; one model at a
-    time (backends.free_for: the other engines' models stopped or unloaded first, then the GPU lock held until the
-    server answers)."""
+def serve(host: Host, gguf: Path, name: Optional[str], port: int, build_dir: Path, server_port: int,
+          extra: list[str]) -> None:
+    """``metalscope <engine> serve``: the host's server from the build in ``build_dir`` (Host.start) on
+    ``server_port`` and this proxy on ``port``, in the foreground, until Ctrl-C or SIGTERM (`<engine> stop`) or until
+    the server exits; one model at a time (backends.free_for: the other engines' models stopped or unloaded first,
+    then the GPU lock held until the server answers)."""
     from .. import backends
-    from .engine import sweep_runs
+    d = build_dir.expanduser().resolve()
     host.check_options(extra, gguf.expanduser())
     # Before the model loads (minutes): a taken port would otherwise be found only once it had.
     backends.require_free_ports({port: f"the {host.name} proxy (--port)",
@@ -487,12 +498,12 @@ def serve(host: Host, gguf: Path, name: Optional[str], port: int, server_port: i
     lock = backends.free_for(host.name, served.name, log.info)  # the others' models freed; held until it answers
     try:
         backends.write_serving(host.name, served.name, ctx)
-        proc = start(gguf, server_port, extra, log_path)
+        proc = host.start(d, gguf, server_port, extra, log_path)
         # Its pid recorded: `stop` stops this server, never another one on the machine.
         backends.write_serving(host.name, served.name, ctx, server=proc.pid)
         log.info("metalscope: %s pid %d loading %s (log %s)", host.server, proc.pid, gguf.name, log_path)
         wait_ready(host, upstream, proc, host.load_timeout)
-        backends.register(host.name, served.name, gguf, extra)    # loaded: these options work, Pi's /model lists it
+        backends.register(host.name, served.name, gguf, extra)    # loaded: these options work, `status` lists it
         lock.release()                # loaded: oMLX may load again (its own memory check now sees this model's)
         log.info("metalscope: serving %s on http://127.0.0.1:%d (%s on %d)", served.name, port, host.server, server_port)
         # The server gone (a crash, killed): the proxy stops too, so `metalscope <engine> MODEL` starts it again.

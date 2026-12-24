@@ -1,0 +1,37 @@
+{
+ "model": "Inkling-2-Mini-oQ4e-mtp",
+ "engine": "omlx",
+ "when": "2026-11-26",
+ "note": "reconstructed: the numbers docs/measurements.md showed; the run's own file was not kept",
+ "speed": [
+  {
+   "traced": false,
+   "step": null,
+   "tps": 100
+  },
+  {
+   "traced": true,
+   "step": "off",
+   "layers": 0,
+   "tps": 92
+  },
+  {
+   "traced": true,
+   "step": "small",
+   "tps": 57
+  },
+  {
+   "traced": true,
+   "step": "medium",
+   "tps": 32
+  },
+  {
+   "traced": true,
+   "step": "large",
+   "tps": 24
+  }
+ ],
+ "edit": {
+  "first_s": 0.4
+ }
+}

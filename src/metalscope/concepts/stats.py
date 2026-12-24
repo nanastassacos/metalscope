@@ -16,10 +16,13 @@ import numpy as np
 
 from ..vectors import Vector, dprime, unit
 
-WRITER_ALPHA = 0.01           # the writer is the first layer whose permutation p-value (held-out d' vs held-out d' under within-pair label flips) is below this
+# The writer is the first layer whose permutation p-value (held-out d' vs held-out d' under within-pair label flips) is
+# below this.
+WRITER_ALPHA = 0.01
 PERMUTATIONS = 200
 CARRIER_COS = 0.7             # adjacent-layer cosine that counts as "carried unchanged"
-FOLD_REPEATS = 5              # paired held-out d' is the mean over this many independent fold splits (one split at 16 pairs carries ~±0.7 of seed noise)
+# Paired held-out d' is the mean over this many independent fold splits (one at 16 pairs carries ~±0.7 of seed noise).
+FOLD_REPEATS = 5
 
 
 # ---------------------------------------------------------------- contrast statistics

@@ -42,14 +42,14 @@ def test_pick_words_takes_one_token_vectors_first_then_words_to_make():
 
 def test_the_table_puts_each_feature_by_engine():
     ds4 = {"traced reply": [True], "lens rows": [None, True], "expert routing": [True, False]}
-    omlx = {"traced reply": [True], "one-token edit": [None]}
+    omlx = {"traced reply": [True], "word edit": [None]}
     assert [livecheck.verdict(g) for g in ([True, None], [None], [], [True, False])] == \
         ["passed", "not checked", "not checked", "failed"]
     lines = livecheck.table([("ds4", ds4), ("omlx", omlx)])
     assert len(lines) == 1 + len(livecheck.FEATURES) and lines[0].split() == ["Live", "ds4", "omlx"]
     rows = [" ".join(l.split()) for l in lines[1:]]
     assert rows[0] == "traced reply passed passed" and "lens rows passed not checked" in rows
-    assert "expert routing failed not checked" in rows and "one-token edit not checked not checked" in rows
+    assert "expert routing failed not checked" in rows and "word edit not checked not checked" in rows
     assert lines[1].index(" passed") + 1 == lines[0].index("ds4") and lines[1].rindex(" passed") + 1 == lines[0].index("omlx")
     assert livecheck.summary("ds4", ds4) == f"ds4 · 2 passed · 1 failed · {len(livecheck.FEATURES) - 3} not checked"
     assert livecheck.summary("ds4", {f: [True] for f in livecheck.FEATURES}) == f"ds4 · {len(livecheck.FEATURES)} passed"
@@ -196,7 +196,7 @@ def test_a_working_backend_passes_every_finding(server, capsys):
     assert "lens layers: small 2" in out, "each size by its name"
     assert "J-lens rows on 12/12 tokens (2 layers), top 10s on 12" in out and "logit lens rows on 12/12 tokens (3 layers)" in out
     assert "routing on 12/12 tokens of the feed; 11 tokens x 48 layers x top 2" in out
-    assert "  ✓ layer writes on 12/12 tokens of the feed (3 layers x 4 streams), shares beside them" in out
+    assert "  ✓ raw layer contributions on 12/12 tokens of the feed (3 layers x 4 streams), shares beside them" in out
     assert "expert 7: 30 tokens" in out and "made a word vector for tiger" in out and server["made"] == ["tiger", "lion"]
     assert server["sent"] == [("", 0.0), ("calm@0.3/24", 0.0)]                 # a word changes one token: the edit's
     assert server["edit"] == "r0@8 remove~tiger/18-44"
@@ -232,7 +232,7 @@ def test_no_j_lens_is_not_a_failure_and_no_word_vector_is_asked_for(server, caps
     ok, out, found = check(server, capsys)
     assert ok and "✗" not in out and server["made"] == [], out
     assert "  · no J-lens on this model: no word to edit with" in out and "no one-token word vector" not in out
-    assert livecheck.verdict(found["one-token edit"]) == "passed"
+    assert livecheck.verdict(found["word edit"]) == "passed"
     assert server["edit"] == "r0@8 calm@0.3/24"              # the edit with the concept's steer
 
 
@@ -244,11 +244,28 @@ def test_a_word_vector_refused_with_a_j_lens_still_fails(server, capsys, monkeyp
     assert not ok and "  ✗ a word vector for tiger could not be made" in out
 
 
+def test_a_word_of_more_than_one_token_is_passed_over_not_failed(server, capsys, monkeypatch):
+    """vectors.from_lens refuses it (the route's 400): that word is not used, the spare is made and edited by."""
+    made = FakeServer.post
+
+    def post(self, path, body, timeout=60):
+        if path == "/scope/api/steer/words" and body["name"] == "tiger":
+            raise client.ServerError(f"POST {path}: HTTP 400: tiger: more than one token; a word vector takes one-token words",
+                                     400, "tiger: more than one token; a word vector takes one-token words")
+        return made(self, path, body, timeout)
+    monkeypatch.setattr(FakeServer, "post", post)
+    server["caps"] = ["edit_at"]
+    ok, out, _ = check(server, capsys)
+    assert ok and "✗" not in out, out
+    assert "  · no word vector for tiger: more than one token, not used" in out and server["made"] == ["lion"]
+    assert server["edit"] == "r0@8 remove~lion/18-44"
+
+
 def test_the_edit_removes_the_word_over_the_servers_band(server, capsys):
     """Inkling 2's band: the last block's visits."""
     server.update(caps=["edit_at"], band=[42, 46])
     ok, out, found = check(server, capsys)
-    assert ok and server["edit"] == "r0@8 remove~tiger/42-46" and livecheck.verdict(found["one-token edit"]) == "passed", out
+    assert ok and server["edit"] == "r0@8 remove~tiger/42-46" and livecheck.verdict(found["word edit"]) == "passed", out
 
 
 @pytest.mark.parametrize("change, fails, says", [
@@ -260,10 +277,10 @@ def test_the_edit_removes_the_word_over_the_servers_band(server, capsys):
     (dict(concepts=concepts()), False, "  · no concept profiled for M"),
     (dict(concepts=concepts(dict(name="calm", reader=dict(layer=24)), steer_enabled=False)), False, "steering is off"),
     (dict(moe=0), False, "  · no expert routing (a dense model, or a server that reads none)"),
-    (dict(stream=None), False, "  · no layer writes (a model that records none): RESIDUAL STREAM not checked"),
-    (dict(stream="writes"), False, "  ✓ layer writes on 12/12 tokens of the feed (3 layers x 4 streams), no shares"),
-    (dict(stream="lost"), True, "  ✗ layer writes on 0/12 tokens of the feed"),
-    (dict(stream="some"), True, "  ✗ layer writes on 12/12 tokens of the feed in 2 shapes"),
+    (dict(stream=None), False, "  · no raw layer contributions (a model that records none): RESIDUAL STREAM not checked"),
+    (dict(stream="writes"), False, "  ✓ raw layer contributions on 12/12 tokens of the feed (3 layers x 4 streams), no shares"),
+    (dict(stream="lost"), True, "  ✗ raw layer contributions on 0/12 tokens of the feed"),
+    (dict(stream="some"), True, "  ✗ raw layer contributions on 12/12 tokens of the feed in 2 shapes"),
     (dict(caps=["load_copy"]), False, "  · the server lists no edit_at"),
     (dict(caps=["edit_at"]), False, "  · no n-gram lookup on this model: not checked"),
     (dict(caps=["lookup"], lookup_fails=True), True, "  ✗ the lookup: POST /scope/api/lookup: HTTP 503"),
@@ -283,7 +300,7 @@ def test_a_server_that_reads_no_lens_is_not_a_failure_and_its_lenses_are_not_tur
     ok, out, found = check(server, capsys)
     assert ok and "✗" not in out, out
     assert "  · this server reads no lens: the lens rows not checked" in out
-    assert "  · this server reads no lens: LENS's steps not checked" in out and "the lenses are off here" not in out
+    assert "  · this server reads no lens: the lens sizes not checked" in out and "the lenses are off here" not in out
     assert "steps_set" not in server and found["lens rows"] == [None] and found["lens layers"] == [None]
     assert "  ✓ steered by calm@0.3/24: applied" in out and "  · the server lists no edit_at" in out
 
@@ -310,3 +327,8 @@ def test_two_backends_end_with_the_table(monkeypatch):
     n = len(livecheck.FEATURES) - 1
     assert lines[:2] == [f"  omlx · 1 failed · {n} not checked", f"  ds4 · 1 passed · {n} not checked"]
     assert lines[3].split() == ["Live", "omlx", "ds4"] and lines[4].split() == ["traced", "reply", "failed", "passed"]
+
+
+def test_the_word_edit_check_compares_text_without_any_formats_thinking_marks():
+    """A chat stream drops the thinking marks the raw tokens hold: Qwen's and Mistral 5 Nano's alike."""
+    assert livecheck._bare("<think>a</think>\n b") == livecheck._bare("[THINK]a[/THINK] b") == "ab"

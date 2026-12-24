@@ -172,8 +172,8 @@ def load_vector(model_name: str, name: str) -> Vector:
     vecs = {}
     for k, v in read_tensors(path).items():
         if k.startswith("v."):
-            a = v.astype(np.float32)
-            vecs[int(k.split(".", 1)[1])] = a / max(float(np.linalg.norm(a)), 1e-12)
+            # A copy: the last bit of a norm depends on the array's alignment, and the file's is any.
+            vecs[int(k.split(".", 1)[1])] = unit(v.astype(np.float32))
     meta_path = path.with_suffix(".json")
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     return Vector(name, vecs, meta)
@@ -209,8 +209,8 @@ def dprime(a: np.ndarray, b: np.ndarray) -> float:
 
 # ---------------------------------------------------------------- making vectors
 
-def from_lens(unembed, tokenizer, model_name: str, name: str, words: list[str],
-              layers: Optional[list[int]] = None, lens=None, ids: Optional[list[int]] = None,
+def from_lens(unembed, tokenizer, model_name: str, name: str, words: list[str], lens,
+              layers: Optional[list[int]] = None, ids: Optional[list[int]] = None,
               columns: Optional[Callable[[int, int], slice]] = None) -> Vector:
     """A steering vector from Jacobian-lens concept directions: the (unit) sum
     over ``words`` of ``J_l^T (gamma * u_t)`` at each layer (jlens.concept_vectors).
@@ -220,23 +220,21 @@ def from_lens(unembed, tokenizer, model_name: str, name: str, words: list[str],
     lens not as wide as the model's state); None: all of it.
     ``unembed(ids)``: the tokens' output-head rows and the final norm's gain or
     None (a tracer's ``unembed``: the MLX model's, or the GGUF's on ds4).
-    Its natural norm per layer is kept in meta. ``lens``: an already loaded
-    Lens (the server passes its own; loading one is gigabytes). ``ids``: the
-    words' tokens themselves (the dock's eyepiece: a word as shown, with or
-    without a leading space), each checked against its word; else each word's
-    first token after a space (``cut``: the words longer than that)."""
+    Its natural norm per layer is kept in meta. ``lens``: the loaded Lens (the
+    server passes its own; loading one is gigabytes). ``ids``: the words'
+    tokens themselves (top's word edit: a word as shown, with or without a
+    leading space), each checked against its word; else each word's token after a
+    space, ValueError naming the words longer than one (meta's ``cut`` stays,
+    empty: older vectors may name words cut to a first token)."""
     from . import jlens
     check_name(name)
-    lens_dir = jlens.find_for(model_name)
-    if lens is None:
-        if lens_dir is None:
-            raise ValueError(f"no Jacobian lens for {model_name}")
-        lens = jlens.load(lens_dir)
     if ids is None:
         pairs = jlens.first_token_ids(tokenizer, words)
-        cut = [w for w, _ in pairs if len(tokenizer.encode(" " + w, add_special_tokens=False)) > 1]   # first piece only
+        long = [w for w, _ in pairs if len(tokenizer.encode(" " + w, add_special_tokens=False)) > 1]
+        if long:
+            raise ValueError(f"{', '.join(long)}: more than one token; a word vector takes one-token words")
     else:
-        pairs, cut = [(w.strip(), i) for w, i in zip(words, ids, strict=True)], []
+        pairs = [(w.strip(), i) for w, i in zip(words, ids, strict=True)]
         wrong = [f"{i} is not {w!r}" for w, i in pairs if not w or tokenizer.decode([i]).strip() != w]
         if wrong:
             raise ValueError(f"token {', '.join(wrong)}")
@@ -256,8 +254,9 @@ def from_lens(unembed, tokenizer, model_name: str, name: str, words: list[str],
         vecs[l] = unit(v)
     J = lens.jacobians[layers[0]]                                          # [d_model, W]: W / d_model streams
     hc = 1 if columns is not None else int(J.shape[1]) // int(J.shape[0])
+    lens_dir = jlens.find_for(model_name)
     meta = dict(source=f"J-lens concept direction for {', '.join(w for w, _ in pairs)}",
-                words=[w for w, _ in pairs], token_ids=ids, cut=cut, hc_count=hc,
+                words=[w for w, _ in pairs], token_ids=ids, cut=[], hc_count=hc,
                 natural_norm=natural, lens=str(lens_dir.name) if lens_dir else None)
     return Vector(name, vecs, meta)
 

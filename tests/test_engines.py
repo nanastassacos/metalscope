@@ -244,7 +244,7 @@ def test_mlx_engine_matches_hook_free_references():
     np.testing.assert_allclose(mean[0, 0], grab[0][SINK:].mean(0), rtol=1e-6)
     toks, stopped = engine.generate(ids, {1: v}, 4)
     assert len(toks) <= 4 and stopped == (len(toks) < 4)
-    from metalscope.hooks import is_hooked
+    from tests.helpers import is_hooked
     assert not any(is_hooked(l) for l in model.model.layers)
 
 
@@ -294,7 +294,7 @@ def _with_ple(model, at=1):
 @pytest.mark.parametrize("start", [1, 4, 22])
 def test_mlx_next_logprobs_match_one_whole_forward_with_and_without_the_lookup(monkeypatch, start):
     from metalscope.engines import mlx as mlx_engine
-    from metalscope.hooks import is_hooked
+    from tests.helpers import is_hooked
     model, off = _with_ple(tiny_llama())
     engine = MlxEngine(model, Tok(), "tiny")
     assert engine.lookups == [model.model.layers[1].ple]
@@ -323,7 +323,7 @@ def test_mlx_next_logprobs_match_one_whole_forward_with_and_without_the_lookup(m
 
 
 def test_mlx_next_logprobs_take_the_lookups_zeroing_off_when_a_chunk_fails():
-    from metalscope.hooks import is_hooked
+    from tests.helpers import is_hooked
     model, _off = _with_ple(tiny_llama())
     later = model.model.layers[2]
 
@@ -597,7 +597,7 @@ def test_the_learn_child_on_ds4_measures_the_served_model(home, monkeypatch, cap
     assert stages[0] == "connecting" and stages[-1] == "done" and "loading the model" not in stages
     assert set(stages) - {"done"} <= set(J.LearnJob.SERVED_WEIGHTS)
     prof = json.loads(models.profile_path("fake", "toy").read_text())
-    assert prof["learn"]["sweep_layers"] == [0, 2] and prof["inputs"]["strengths"] == [0.5, 1.0]
+    assert prof["learn"]["sweep_layers"] == [0, 2] and prof["coarse"]["strengths"] == [0.5, 1.0]
     assert evs[-1]["profile"] == str(models.profile_path("fake", "toy"))
 
     # A push that works one way only (pushing away raises it too): learn still calibrates in conversation, whose verdict
@@ -613,7 +613,7 @@ def test_the_learn_child_on_ds4_measures_the_served_model(home, monkeypatch, cap
     prof = json.loads(p.read_text())
     assert prof["learn"]["layer"] is not None                              # a steer layer was found
     row = lambda s, lo, chosen: dict(strength=s, concept=lo, control=0.1, effect=lo - 0.1, mass_kept=0.95, chosen=chosen,
-                                     control_chosen=0.25, base_chosen=0.25, flips_over_control=chosen - 0.25)
+                                     control_chosen=0.25, base_chosen=0.25)
     prof["learn"]["push"] = dict(dose=0.4, n_against=8, at_dose=row(0.4, 1.2, 0.75), at_quarter=row(0.1, 0.3, 0.25),
                                  away=row(-0.4, 0.8, 0.5), curve=[])
     p.write_text(json.dumps(prof))

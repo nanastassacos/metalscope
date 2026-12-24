@@ -42,7 +42,9 @@ from pathlib import Path
 from typing import Optional
 
 from . import config, models, store
-from .concepts.corpus import TEXTS
+from .concepts import calibration_of, summarize, summary_lines, texts_dir, texts_line, write_profile
+from .concepts.corpus import DATA_DIR, TEXTS
+from .concepts.stats import reader_best
 from .vectors import safetensors_header
 
 FORMAT = 1
@@ -55,7 +57,7 @@ REVISION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-/]*$")   # a branch, tag or co
 LICENSE_ID = re.compile(r"^[a-z0-9][a-z0-9.\-]*$")  # a Hugging Face licence id: apache-2.0, mit, other...
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # C0 but tab and newline, DEL, C1: what drives a terminal
 TAGS = ("steering-vectors", "activation-steering", "representation-engineering", "apple-silicon", "metalscope")
-ENGINE_TAGS = {"mlx": "mlx", "ds4": "gguf"}         # what the served copies' weights were
+ENGINE_TAGS = {"mlx": "mlx", "ds4": "gguf", "llama": "gguf"}         # what the served copies' weights were
 # What a pull downloads (huggingface_hub's * spans folders): a package's files, or a lens's two at the repo's root. A
 # model repo named by mistake downloads no weights, and pull then finds no manifest or lens.
 PACKAGE_FILES = ["manifest.json", *(f"*/{f}" for f in TEXTS), *(f"*/*/*{s}" for s in SUFFIXES)]
@@ -74,7 +76,7 @@ def _name(s, what: str) -> str:
     return s
 
 
-def _version() -> str:
+def installed_version() -> str:
     from importlib.metadata import PackageNotFoundError, version
     try:
         return version("metalscope")
@@ -96,7 +98,6 @@ def _files(d: Path, roots: tuple[Path, ...] = ()) -> list[Path]:
 
 def shipped() -> set[str]:
     """The concepts that ship with metalscope (data/concepts/)."""
-    from .concepts.corpus import DATA_DIR
     return {p.name for p in DATA_DIR.iterdir() if (p / "concept.json").is_file()} if DATA_DIR.is_dir() else set()
 
 
@@ -111,8 +112,6 @@ def pack(model: str, out_dir, base_model: str, names: Optional[list[str]] = None
     package (whose concept folders, README and LICENSE are replaced). The manifest written, with ``left_out``: the
     concepts with a vector and profile not packed, and ``no_texts``: the ones packed without texts (none on the
     checkpoint). ValueError naming what is missing."""
-    from .concepts import calibration_of, texts_dir
-    from .concepts.stats import reader_best
     ckpt = models.checkpoint_of(model)
     rec = models.record(ckpt)
     base_model, license, license_name = (base_model or "").strip(), (license or "").strip(), (license_name or "").strip()
@@ -194,7 +193,8 @@ def pack(model: str, out_dir, base_model: str, names: Optional[list[str]] = None
         readme += _readme_concept(name, prof, texts, layer, refs)
     made_on = list({m["served"]: m for m in made_on}.values())
     manifest = dict(format=FORMAT, base_model=base_model, license=license, checkpoint=ckpt, shape=rec["shape"],
-                    made_with=_version(), made=time.strftime("%Y-%m-%dT%H:%M:%S"), made_on=made_on, concepts=entries)
+                    made_with=installed_version(), made=time.strftime("%Y-%m-%dT%H:%M:%S"), made_on=made_on,
+                    concepts=entries)
     if license_name:
         manifest["license_name"] = license_name
     config.atomic_write(out / "manifest.json", json.dumps(manifest, indent=1) + "\n")
@@ -233,14 +233,14 @@ def _license_note(m: dict) -> str:
 def _readme_concept(name: str, prof: dict, texts: Optional[Path], layer, refs: list) -> list[str]:
     """The concept's lines in the README; ``refs``: (served, its calibration). A calibration is how it did on the
     packer's copy: a reference, never a default dose."""
-    from .concepts import texts_line
     lines = [f"### {name}", "", f"{prof.get('title') or name}: {prof.get('description') or '(no description)'}", ""]
     lines.append("- " + (texts_line(texts) if texts is not None else "texts: none on the packer's model"))
-    lines.append(f"- steers at layer {layer}" if layer is not None else "- no steer layer: its sweep found no dose that moved the choice")
+    lines.append(f"- steers at layer {layer}" if layer is not None else
+                 "- no steer layer: its sweep found no dose that moved the choice")
     if not refs:
-        lines.append("- on the packer's copies: not calibrated in conversation")
+        lines.append("- on the packer's served models: not calibrated in conversation")
     for served, cal in refs:
-        lines.append(f"- on the packer's copy {served}: {cal.get('good')} of {cal.get('turns', 18)} replies good at dose "
+        lines.append(f"- on the packer's served model {served}: {cal.get('good')} of {cal.get('turns', 18)} replies good at dose "
                      f"{cal['default_dose']:g}, its best (a good one: style, coherence and usefulness 2 of 3); graded by "
                      f"{(cal.get('grader') or {}).get('model') or served}")
     return lines + [""]
@@ -254,21 +254,21 @@ def _readme(m: dict, concepts: list[str]) -> str:
         f"Steering vectors for metalscope, learned on {m['checkpoint']} ({models.shape_text(m['shape'])}) with "
         f"metalscope {m['made_with']}" + (f", measured on {copies}." if copies else "."),
         "Each concept's texts (the contrast pairs and the task) come with it, so you can learn it again on another model.",
-        "The calibrations under `<concept>/<checkpoint>/reference/` show how each did on the packer's copy.",
+        "The calibrations under `<concept>/<checkpoint>/reference/` show how each did on the packer's served model.",
         "They are references, not defaults: calibrate your own with `metalscope concept calibrate`.", "",
         "## Concepts", "", *concepts,
         "## Setup", "",
         f"1. Install metalscope with the share extra: {install('share')}.",
-        "2. An engine with metalscope: oMLX with the hook (`metalscope omlx install`), or ds4 built with metalscope's "
-        "patch (`metalscope ds4 install`).",
-        f"3. A copy of {m['base_model']} served by it, at the shape above. Serve it once so metalscope records its shape.",
-        "4. Optional: Pi with the metalscope extension (`metalscope pi install`) and the provider for that server.",
-        "5. `metalscope on`, then one real chat with the served model (it measures what a dose means on your copy).",
+        "2. An engine with metalscope: oMLX with the hook (`metalscope omlx install`), or ds4 or llama.cpp built with "
+        "metalscope's patch (`metalscope ds4 install`, `metalscope llama install`).",
+        f"3. A served model of {m['base_model']} on it, at the shape above. Serve it once so metalscope records its shape.",
+        "4. Optional: `metalscope top`, to watch the served model and steer it.",
+        "5. `metalscope on`, then one real chat with the served model (it measures what a dose means on your served model).",
         "6. `metalscope concept pull THIS_REPO[@REVISION] SERVED` (or the downloaded folder), where SERVED is your "
         "served model's name.",
-        f"7. `metalscope concept calibrate {first} SERVED` finds your copy's dose; `/steer {first}` "
-        "in Pi then uses it.",
-        f"8. To try a dose by hand first: `/steer {first} DOSE`.", "",
+        f"7. `metalscope concept calibrate {first} SERVED` finds your served model's dose; `metalscope steer {first}` "
+        "then uses it.",
+        f"8. To try a dose by hand first: `metalscope steer {first} DOSE`.", "",
         "## Licences", "",
         f"This package: {m.get('license_name') or m['license']} (LICENSE).",
         f"The vectors are derived from {m['base_model']}: its licence applies to them too.", ""])
@@ -370,7 +370,6 @@ def _check_profile(p: Path, name: str, where: str) -> None:
     profile of a checkpoint), title and description as text, and what ``concept show`` prints of it
     (``concepts.summary_lines``, its measured-on copy included) free of control characters: ValueError when it
     cannot be read so."""
-    from .concepts import summarize, summary_lines
     prof = config.read_json(p)
     try:
         if not isinstance(prof, dict):
@@ -386,24 +385,18 @@ def _check_profile(p: Path, name: str, where: str) -> None:
         raise ValueError(f"the package's {where} cannot be read ({str(exc) or type(exc).__name__})") from None
 
 
-def tensors(p: Path) -> dict[str, tuple[str, list, int]]:
-    """The tensors a safetensors file declares, ``{key: (dtype, shape, bytes)}``, from its header alone (no tensor
-    loaded; vectors.safetensors_header). ValueError when it is not one."""
-    return {k: (dtype, dims, end - start) for k, (dtype, dims, (start, end)) in safetensors_header(p)[1].items()}
-
-
 def _check_layers(p: Path, where: str, key: str, what: str, shape: dict, whose: str, fits, need: str) -> dict:
     """A per-layer file's real tensors against a shape (models.SHAPE_KEYS, ``whose`` it is): safetensors (the one
     format read), keys ``<key>.<layer>`` with a layer the model has, each ``fits`` (its dims; ``need`` says what fits)
-    in a float type that fills its bytes. ``tensors``'s table; ValueError (models.ShapeMismatch for the shape) naming
-    what is wrong, ``what`` the file's kind (a vector, a lens)."""
+    in a float type that fills its bytes. Its tensors (vectors.safetensors_header); ValueError (models.ShapeMismatch
+    for the shape) naming what is wrong, ``what`` the file's kind (a vector, a lens)."""
     try:
-        have = tensors(p)
+        have = safetensors_header(p)[1]
     except (OSError, ValueError) as exc:
         raise ValueError(f"{where} is not a safetensors file ({exc}): metalscope reads safetensors only") from None
     if not have:
         raise ValueError(f"{where} holds no tensors")
-    for k, (dtype, dims, nbytes) in sorted(have.items()):
+    for k, (dtype, dims, (start, end)) in sorted(have.items()):
         m = re.fullmatch(rf"{key}\.(0|[1-9][0-9]*)", k)      # ASCII, no leading zero: one key a layer
         if not m:
             raise ValueError(f"{where} holds a tensor {k!r}: {what} holds one per layer, {key}.<layer>")
@@ -415,8 +408,9 @@ def _check_layers(p: Path, where: str, key: str, what: str, shape: dict, whose: 
                                        f"({models.shape_text(shape)}) needs {need}")
         if dtype not in DTYPES:
             raise ValueError(f"{where}'s {k} is {dtype}; {what} is {', '.join(DTYPES)}")
-        if nbytes != math.prod(dims) * DTYPES[dtype]:
-            raise ValueError(f"{where}'s {k} holds {nbytes} bytes, not the {math.prod(dims) * DTYPES[dtype]} its shape needs")
+        if end - start != math.prod(dims) * DTYPES[dtype]:
+            raise ValueError(f"{where}'s {k} holds {end - start} bytes, not the {math.prod(dims) * DTYPES[dtype]} its "
+                             "shape needs")
     return have
 
 
@@ -459,7 +453,7 @@ def check_shape(served: str, manifest: dict) -> dict:
     name = config.short_name(served)
     rec = _recorded(name)
     want = manifest["shape"]
-    if any(int(rec["shape"][k]) != int(want[k]) for k in models.SHAPE_KEYS):
+    if not models.same_shape(rec["shape"], want):
         raise models.ShapeMismatch(f"{name} is {models.shape_text(rec['shape'])}, the package is for "
                                    f"{models.shape_text(want)} ({manifest.get('base_model')}): not the same model")
     return rec
@@ -471,7 +465,7 @@ def checkpoint_for(served: str, manifest: dict) -> tuple[str, bool]:
     here, models.link)."""
     name = config.short_name(served)
     ckpt, theirs = check_shape(name, manifest)["name"], manifest["checkpoint"]
-    if ckpt != name or ckpt == theirs or models._holds_data(name) or models.checkpoint_of(theirs) != theirs:
+    if ckpt != name or ckpt == theirs or models.holds_data(name) or models.checkpoint_of(theirs) != theirs:
         return ckpt, False
     return models.link(name, theirs)["name"], True
 
@@ -486,7 +480,6 @@ def pull(source: str, served: str) -> dict:
     overwritten (``kept``: the user's, ``kept_other``: another package's). ``{checkpoint, linked, package, source,
     base_model, placed, kept, kept_other, unchanged, references: {concept:
     [(served, calibration)]}, layers: {concept: steer layer}}``."""
-    from .concepts import texts_dir
     d, origin = fetch(source)
     roots = _roots(d)
     _check_package(d, roots)
@@ -513,7 +506,7 @@ def pull(source: str, served: str) -> dict:
     out = dict(checkpoint=ckpt, linked=linked, package=package, source=origin,
                base_model=m.get("base_model"), placed=[], kept=[], kept_other=[], unchanged=[], references={},
                layers={c["name"]: c.get("steer_layer") for c in m["concepts"]})
-    with models._locked(ckpt):                   # one pull at a time on a checkpoint: each sees the other's whole
+    with models.locked(ckpt):                   # one pull at a time on a checkpoint: each sees the other's whole
         for c in m["concepts"]:
             name, pkg = c["name"], d / c["name"]
             out["references"][name] = _references(pkg / theirs / REFERENCE)
@@ -545,8 +538,8 @@ def _finite(v) -> bool:
 
 
 def _check_lens_meta(meta, where: str) -> None:
-    """A shared lens.json as its readers take it (jlens.candidates and status, the lens routes, ``jlens status``, Pi's
-    /jlens): a JSON object, no control character in what they print, its texts text, ``n_prompts`` and heldout's
+    """A shared lens.json as its readers take it (jlens.candidates and status, the lens routes, ``jlens status``): a
+    JSON object, no control character in what they print, its texts text, ``n_prompts`` and heldout's
     scores numbers, ``heldout`` a table, no number anywhere infinite or NaN; each may be absent. ValueError naming
     the key."""
     if not isinstance(meta, dict):
@@ -602,7 +595,7 @@ def pull_lens(source: str, served: str) -> dict:
     package = f"{src}@{origin.get('commit') or ''}"
     dest = jlens.lenses_dir(ckpt) / name
     was = jlens.find_for(served)
-    with models._locked(ckpt):
+    with models.locked(ckpt):
         if os.path.lexists(dest) and not dest.is_dir():
             raise ValueError(f"{ckpt} has a file named {name} where the lens goes ({dest}): it is kept; pull the lens "
                              "from a folder of another name, or remove the file")
@@ -660,7 +653,6 @@ def _place(name: str, pkg: Path, theirs: str, roots: tuple[Path, ...], ckpt: str
     """The package's concept ``pkg`` (``_inside`` ``roots``) into ``name``'s folder for ``ckpt``: its texts, and the
     vector, profile and other files of ``pkg/theirs``, ``origin`` (fetch's) as their ``source`` (``_swap``). Run under
     the checkpoint's lock (pull)."""
-    from .concepts import write_profile
     src = pkg / theirs
 
     def fill(part: Path) -> None:
@@ -735,22 +727,22 @@ def next_steps(out: dict, served: str) -> list[str]:
     """What to do after a pull, in lines: norms when the served copy has none, how each concept did on the packer's
     copies (the one with the most good replies at its default: a reference, not a dose to use), then the calibration
     that gives the user's own dose (for a concept with texts on the model: calibrating needs them)."""
-    from .concepts import texts_dir
     name = config.short_name(served)
     lines = []
     if not models.norms_path(name).exists():
-        lines.append(f"  {name} has no dose units yet: `metalscope on`, one real chat with it, then "
+        lines.append(f"  {name} has no norms yet: `metalscope on`, one real chat with it, then "
                      f"`metalscope vector norms {name}`")
     for c, refs in out["references"].items():
         if out["layers"].get(c) is None:
             lines.append(f"  {c} has no steer layer (its sweep found no dose that moved the choice)")
             continue
         top = max(refs, key=lambda x: x[1].get("good") or 0, default=None)
-        lines.append(f"  {c}: on the packer's copy {top[0]}, {top[1].get('good')} of {top[1].get('turns', 18)} replies good "
-                     f"at dose {top[1]['default_dose']:g}" if top else f"  {c}: not calibrated on the packer's copies")
+        lines.append(f"  {c}: on the packer's served model {top[0]}, {top[1].get('good')} of {top[1].get('turns', 18)} replies good "
+                     f"at dose {top[1]['default_dose']:g}" if top else f"  {c}: not calibrated on the packer's served models")
     can = [c for c in out["references"] if texts_dir(out["checkpoint"], c) is not None]
     if can:
-        lines.append(f"  calibrate your own: metalscope concept calibrate {can[0]} {name} (then /steer {can[0]} uses your dose)")
+        lines.append(f"  calibrate your own: metalscope concept calibrate {can[0]} {name} "
+                     f"(then metalscope steer {can[0]} uses your dose)")
     first = next(iter(out["references"]), "NAME")
-    lines.append(f"  to try a dose by hand first: /steer {first} DOSE")
+    lines.append(f"  to try a dose by hand first: metalscope steer {first} DOSE")
     return lines
