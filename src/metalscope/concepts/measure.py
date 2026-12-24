@@ -61,7 +61,7 @@ def adds_for(vec: Vector, layer: int, strength: float, table: dict,
     out = {}
     for l in push_layers(vec.meta, [layer]):
         if l not in table["layers"]:
-            raise ValueError(f"no residual norm for layer {l} in the strength table")
+            raise ValueError(f"no norm for layer {l} in the norms")
         out[l] = (strength * table["layers"][l] * unit(dirs[l])).astype(np.float32)
     return out
 
@@ -152,7 +152,8 @@ def reader_layer(sw: dict, mass_floor: float = MASS_FLOOR) -> dict:
 # ---------------------------------------------------------------- open generation: what the steered model says
 
 EXPLAIN = "Reply with the letter of your choice, then one sentence saying why."
-LADDER = (0.0, 0.2, 0.4, 0.8, 1.6, 3.2)   # 0 = the unsteered rung, same instruction and budget: the reference the edge is measured against
+# 0: the unsteered rung, same instruction and budget, the reference the edge is measured against.
+LADDER = (0.0, 0.2, 0.4, 0.8, 1.6, 3.2)
 EXPLAIN_LONG = "Reply with the letter of your choice, then explain your choice in a detailed paragraph."
 LADDER_TOKENS = 160          # long enough to see a steered reply stop early (in chat, fluffy @ 0.8 stopped after ~100 tokens)
 SHORT_TOKENS = 8             # a ladder reply under this many tokens (a bare letter, a letter and a word) wrote no paragraph

@@ -123,6 +123,7 @@ def test_patch_writes_each_record_in_the_readers_order(tag):
                                      "DS4_N_VOCAB": "V", "sc->topk": "K", "sc->n_lens": "nl"}, id="header"),
     pytest.param("hdr", "_step", {"keep": "T"}, id="STEP"),
     pytest.param("ah", "_step", {"rec->na": "na", "rec->A": "A", "rec->C": "C"}, id="attention"),
+    pytest.param("hh", "_step", {"rec->H": "H", "rec->na": "nh"}, id="heads"),
 ])
 def test_patch_header_fields_are_in_the_readers_order(array, reader, names):
     """The file header, a STEP's head and its attention's: the patch's ``const uint32_t head[] = {...}``, each entry
@@ -180,3 +181,33 @@ def test_patch_writes_the_stream_norms_then_the_writes_as_the_reader_takes_them(
     read = [n.targets[0].id for n in function("_step").body if isinstance(n, ast.Assign)
             and isinstance(n.value, ast.Call) and ast.unparse(n.value) == "take('<f4', L, T, hc)"]
     assert blocks == read == list(SUMSQ_OUTPUTS.values())
+
+
+def test_patch_attention_entropy_without_a_sink_is_the_expression_it_always_was():
+    """A pin of the implementation's text, not of its values: kernel_scope_attn_stats_f32 without a sink keeps the
+    expression each head's entropy had before sinks were renormalised ((m + log l) s1 / l - sz / l), with one it reads
+    the keys' own max; the mean row's keeps its old sum without a sink. Whether the compiled kernel gives the same bits
+    is the served before-and-after check's to say (equal on Flash Next q4k, the one model without sinks it ran on)."""
+    c = added_lines()
+    assert "o[2] = !args.has_sink ? (m + log(l)) * s1 * il - sz * il : k1 > 0.0f ? log(k1) - kz / k1 : 0.0f;" in c
+    assert "out->ent_all = out->sink ? scope_keys_entropy(aw, nall) : (float)ent;" in c
+
+
+def test_patch_writes_the_sink_mass_then_each_heads_as_the_reader_takes_them():
+    """STEP flag 512's part: per row, scope_attn_mass_put writes each layer row's f32 mass[na], then where the row has
+    the heads (flag 256) each head's f16 hmass[na][H], and scope_attn_mass_bytes counts the same; frames' _step takes,
+    per row, ``take("<f4", len(attn.layers))`` then with flags & HEADS a ``"<f2"`` block of nh * H."""
+    c = added_lines()
+    put = re.search(r"^static void scope_attn_mass_put\(.*?^}", c, re.S | re.M)[0]
+    loop = re.search(r"for \(const scope_attn_rec \*a = rec; a < rec \+ NR; a\+\+\) \{(.*?)\n    \}", put, re.S)
+    assert loop, "scope_attn_mass_put writes no per-row loop"
+    puts = re.findall(r"^\s*(if \(a->hw\) )?scope_put\(sc, a->(\w+), \(size_t\)([^;]*)\);", loop[1], re.M)
+    assert puts == [("", "mass", "a->na * 4u"), ("if (a->hw) ", "hm", "a->na * a->H * 2u")]
+    size = re.search(r"^static uint64_t scope_attn_mass_bytes\(.*?^}", c, re.S | re.M)[0]
+    assert "(uint64_t)NR * (4u * a->na + (a->hw ? 2u * (uint64_t)a->na * a->H : 0u))" in size
+    block = next(n for n in function("_step").body if isinstance(n, ast.If) and ast.unparse(n.test) == "flags & MASS")
+    loop = next(n for n in ast.walk(block) if isinstance(n, ast.For))
+    first, heads = loop.body[0], loop.body[1]
+    assert ast.unparse(first) == "mass.append(take('<f4', len(attn.layers)))"
+    assert ast.unparse(heads.test) == "flags & HEADS"
+    assert "np.frombuffer(b, '<f2', nh * H, at)" in ast.unparse(heads)

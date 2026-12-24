@@ -1,0 +1,390 @@
+{
+ "model": "Qwen3.5-2B-Q4_K_M-llama",
+ "engine": "llama",
+ "url": "http://127.0.0.1:8011",
+ "machine": "Apple M5 Max, 128 GB, macOS 26.5.2",
+ "caps": [
+  "edit_at",
+  "measure_served",
+  "token_prompts"
+ ],
+ "when": "2026-12-10 02:03",
+ "prompt": "Write a long, detailed story about a lighthouse keeper who finds a message in a bottle. Describe the island, the weather, the keeper's routine and every person in the story. At least 1500 words.",
+ "max_tokens": 300,
+ "repeats": 3,
+ "rest": 60.0,
+ "was": {
+  "lens_step": -1
+ },
+ "speed": [
+  {
+   "traced": false,
+   "step": null,
+   "runs": [
+    {
+     "seconds": 1.2145,
+     "first_s": 0.0099,
+     "last_s": 1.2145,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "tps": 248.2
+    },
+    {
+     "seconds": 1.2147,
+     "first_s": 0.0097,
+     "last_s": 1.2146,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "tps": 248.2
+    },
+    {
+     "seconds": 1.2145,
+     "first_s": 0.0099,
+     "last_s": 1.2144,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "tps": 248.2
+    }
+   ],
+   "warmup": {
+    "seconds": 1.2962,
+    "first_s": 0.0877,
+    "last_s": 1.2961,
+    "pieces": 289,
+    "tokens": 300,
+    "prompt_tokens": 56,
+    "finish": "length"
+   },
+   "tps": 248.2
+  },
+  {
+   "traced": true,
+   "step": "off",
+   "layers": 0,
+   "runs": [
+    {
+     "seconds": 1.4716,
+     "first_s": 0.0243,
+     "last_s": 1.4716,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020536-7f3e6e67",
+     "lens_step": "off",
+     "server_tps": 205.9,
+     "tps": 206.6
+    },
+    {
+     "seconds": 1.4744,
+     "first_s": 0.0245,
+     "last_s": 1.4743,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020538-9eb6281c",
+     "lens_step": "off",
+     "server_tps": 205.5,
+     "tps": 206.2
+    },
+    {
+     "seconds": 1.4724,
+     "first_s": 0.0244,
+     "last_s": 1.4723,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020540-ec296f6f",
+     "lens_step": "off",
+     "server_tps": 205.8,
+     "tps": 206.5
+    }
+   ],
+   "warmup": {
+    "seconds": 1.5139,
+    "first_s": 0.0644,
+    "last_s": 1.5139,
+    "pieces": 289,
+    "tokens": 300,
+    "prompt_tokens": 56,
+    "finish": "length",
+    "trace": "20261210-020534-0b62f70f",
+    "lens_step": "off",
+    "server_tps": 205.6
+   },
+   "tps": 206.5
+  },
+  {
+   "traced": true,
+   "step": "small",
+   "layers": 4,
+   "layer_ids": [
+    5,
+    11,
+    17,
+    23
+   ],
+   "runs": [
+    {
+     "seconds": 1.9155,
+     "first_s": 0.0263,
+     "last_s": 1.9154,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020644-5fd9cce6",
+     "lens_step": "small",
+     "server_tps": 157.6,
+     "tps": 158.3
+    },
+    {
+     "seconds": 1.9232,
+     "first_s": 0.0269,
+     "last_s": 1.9231,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020647-56145206",
+     "lens_step": "small",
+     "server_tps": 157.0,
+     "tps": 157.7
+    },
+    {
+     "seconds": 1.9345,
+     "first_s": 0.0324,
+     "last_s": 1.9344,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020649-6df31d00",
+     "lens_step": "small",
+     "server_tps": 156.6,
+     "tps": 157.2
+    }
+   ],
+   "warmup": {
+    "seconds": 1.9435,
+    "first_s": 0.0477,
+    "last_s": 1.9434,
+    "pieces": 289,
+    "tokens": 300,
+    "prompt_tokens": 56,
+    "finish": "length",
+    "trace": "20261210-020642-3ac857b3",
+    "lens_step": "small",
+    "server_tps": 157.0
+   },
+   "tps": 157.7
+  },
+  {
+   "traced": true,
+   "step": "medium",
+   "layers": 8,
+   "layer_ids": [
+    2,
+    5,
+    8,
+    11,
+    14,
+    17,
+    20,
+    23
+   ],
+   "runs": [
+    {
+     "seconds": 1.9915,
+     "first_s": 0.0267,
+     "last_s": 1.9914,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020754-022f6262",
+     "lens_step": "medium",
+     "server_tps": 151.7,
+     "tps": 152.2
+    },
+    {
+     "seconds": 2.0073,
+     "first_s": 0.0326,
+     "last_s": 2.0072,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020757-d2a38256",
+     "lens_step": "medium",
+     "server_tps": 150.9,
+     "tps": 151.4
+    },
+    {
+     "seconds": 1.9919,
+     "first_s": 0.0263,
+     "last_s": 1.9918,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020759-f86c23c0",
+     "lens_step": "medium",
+     "server_tps": 151.6,
+     "tps": 152.1
+    }
+   ],
+   "warmup": {
+    "seconds": 2.0094,
+    "first_s": 0.0434,
+    "last_s": 2.0093,
+    "pieces": 289,
+    "tokens": 300,
+    "prompt_tokens": 56,
+    "finish": "length",
+    "trace": "20261210-020752-882d685d",
+    "lens_step": "medium",
+    "server_tps": 151.6
+   },
+   "tps": 152.1
+  },
+  {
+   "traced": true,
+   "step": "large",
+   "layers": 12,
+   "layer_ids": [
+    1,
+    3,
+    5,
+    7,
+    9,
+    11,
+    13,
+    15,
+    17,
+    19,
+    21,
+    23
+   ],
+   "runs": [
+    {
+     "seconds": 2.508,
+     "first_s": 0.0365,
+     "last_s": 2.5079,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020905-38ec3316",
+     "lens_step": "large",
+     "server_tps": 120.6,
+     "tps": 121.0
+    },
+    {
+     "seconds": 2.496,
+     "first_s": 0.0288,
+     "last_s": 2.4959,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020908-43489be6",
+     "lens_step": "large",
+     "server_tps": 120.8,
+     "tps": 121.2
+    },
+    {
+     "seconds": 2.5101,
+     "first_s": 0.037,
+     "last_s": 2.51,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "trace": "20261210-020911-d6350dbf",
+     "lens_step": "large",
+     "server_tps": 120.5,
+     "tps": 120.9
+    }
+   ],
+   "warmup": {
+    "seconds": 2.5166,
+    "first_s": 0.048,
+    "last_s": 2.5165,
+    "pieces": 289,
+    "tokens": 300,
+    "prompt_tokens": 56,
+    "finish": "length",
+    "trace": "20261210-020902-91c2856b",
+    "lens_step": "large",
+    "server_tps": 120.7
+   },
+   "tps": 121.0
+  },
+  {
+   "traced": false,
+   "step": null,
+   "again": true,
+   "runs": [
+    {
+     "seconds": 1.2213,
+     "first_s": 0.0101,
+     "last_s": 1.2212,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "tps": 246.9
+    },
+    {
+     "seconds": 1.2208,
+     "first_s": 0.01,
+     "last_s": 1.2207,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "tps": 247.0
+    },
+    {
+     "seconds": 1.2217,
+     "first_s": 0.0101,
+     "last_s": 1.2217,
+     "pieces": 289,
+     "tokens": 300,
+     "prompt_tokens": 56,
+     "finish": "length",
+     "tps": 246.8
+    }
+   ],
+   "warmup": {
+    "seconds": 1.2553,
+    "first_s": 0.0394,
+    "last_s": 1.2552,
+    "pieces": 289,
+    "tokens": 300,
+    "prompt_tokens": 56,
+    "finish": "length"
+   },
+   "tps": 246.9
+  }
+ ],
+ "edit": {
+  "na": "no J-lens on this model: no word to edit with; no word vector or concept to edit with"
+ },
+ "lookup": {
+  "na": "no engram on this model here"
+ },
+ "restored": {
+  "lens_step": -1
+ },
+ "overnight": true
+}

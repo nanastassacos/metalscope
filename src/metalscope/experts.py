@@ -20,6 +20,7 @@ from typing import Iterable
 
 import numpy as np
 
+from . import models
 from .store import Trace
 
 # ---------------------------------------------------------------- routing data
@@ -44,7 +45,6 @@ def has_routing(trace: Trace) -> bool:
 def find_traces(root: str | Path, model: str | None = None, checkpoint: str | None = None) -> list[Path]:
     """Trace directories under ``root`` with routing records: optionally of models whose name contains ``model``, or
     of the served copies of ``checkpoint`` (models.checkpoint_of)."""
-    from . import models
     of = models.checkpoint_lookup()
     out = []
     for meta in sorted(Path(root).expanduser().rglob("meta.json")):

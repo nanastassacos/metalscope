@@ -1,5 +1,5 @@
 """The expert map's layout (layout.py): built from the newest saved traces, kept per checkpoint, served one layer at a
-time as the dock's EXPERTS grid (read only; metalscope experts layout builds it); a saved reply's routing."""
+time as top's EXPERTS grid (read only; metalscope experts layout builds it); a saved reply's routing."""
 
 import base64
 import json
@@ -21,7 +21,7 @@ def test_layout_is_built_and_kept(tmp_path, monkeypatch):
         tr.meta["model"] = "Toy-MoE"
         tr.save(tmp_path / "traces" / "d" / f"tr{i}")
     lay = LY.build_layout("Toy-MoE")
-    assert LY.layout_path("Toy-MoE").exists() and LY._cached_layout("Toy-MoE") == json.loads(json.dumps(lay))
+    assert LY.layout_path("Toy-MoE").exists() and LY.usable_layout("Toy-MoE") == json.loads(json.dumps(lay))
     assert [l["layer"] for l in lay["layers"]] == [0, 1, 2] and lay["num_experts"] == E
     xy = [p for l in lay["layers"] for p in l["xy"] if p]
     assert xy and max(abs(v) for p in xy for v in p) <= 1.0001
@@ -42,33 +42,6 @@ def test_a_layout_pools_only_the_newest_traces_within_its_token_budget(tmp_path,
     assert [p.name for p in LY.newest_within(paths, 10)] == ["tr4"]               # at least one
     pooled = lambda budget: LY.build_layout("Toy-MoE", budget=budget)["tokens"]
     assert pooled(100) == 2 * pooled(10)
-
-
-def test_a_layout_built_with_token_categories_still_reads(tmp_path, monkeypatch):
-    """Layouts built before the token categories went hold cat, uses and pref per layer and the category labels:
-    the grid reads its xy and nothing else."""
-    monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path))
-    xy = [[0.9, 0.0], [-0.9, 0.5], None, [0.1, 0.2]]
-    old = dict(version=LY.LAYOUT_VERSION, model="Toy-MoE", num_experts=4, k=2, tokens=40, traces=1,
-               categories=["prose word", "function word"], layers=[dict(layer=0, xy=xy, cat=[0, -1, -1, 1], uses=[3, 0, 0, 5],
-                                                                     pref=[[0.5, 0.2], None, None, [0.4, 0.1]])])
-    LY.layout_path("Toy-MoE").parent.mkdir(parents=True)
-    LY.layout_path("Toy-MoE").write_text(json.dumps(old))
-    g = LY.expert_grid("Toy-MoE", 0, cols=2)
-    assert (g["num_experts"], g["n_layers"], g["pos"]) == (4, 1, LY.grid_positions(xy, 2)[1])
-
-
-def test_a_trace_saved_with_attention_sources_still_reads(tmp_path, monkeypatch):
-    """Traces saved before attention sources went hold attn_src_* records and attn_block_* meta: kept, never read."""
-    monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path))
-    rng = np.random.default_rng(0)
-    tr = make_trace([" the", " ice", ",", " 3"] * 10, random_ids(rng, 3, 40), prompt_len=10)
-    tr.meta.update(model="Toy-MoE", attn_block_size=4, attn_block_topk=2)
-    tr.arrays.update({"attn_src_ids/-1": np.full((40, 16), -1, np.int32), "attn_src_w/-1": np.zeros((40, 16), np.float32),
-                      "attn_src_votes/-1": np.zeros((40, 16), np.int32)})
-    path = tr.save(tmp_path / "traces" / "d" / "old")
-    assert LY.build_layout("Toy-MoE")["traces"] == 1
-    assert LY.reply_routing(path)["n"] == 30
 
 
 def test_grid_positions_keep_map_neighbours_together():
@@ -95,7 +68,7 @@ def _routed_home(tmp_path, monkeypatch):
     (tmp_path / "index.jsonl").write_text(json.dumps(dict(id="tr0", path=str(path), model="Toy-MoE", time=1, experts=True)) + "\n")
 
 
-NO_MAP = "no expert map for Toy-MoE yet: metalscope experts layout builds one"
+NO_MAP = "no expert layout for Toy-MoE yet: metalscope experts layout builds one"
 
 
 def test_expert_grid_route_reads_the_map_and_never_builds_one(tmp_path, monkeypatch):
@@ -128,19 +101,19 @@ def test_expert_grid_route_reads_the_map_and_never_builds_one(tmp_path, monkeypa
 
 
 def test_expert_grid_route_says_a_loaded_dense_model_has_no_experts(tmp_path, monkeypatch):
-    """A loaded model whose hooks found no MoE layers (capture.routing None): the note says it has none; one with a
+    """A loaded model whose hooks found no MoE layers (routing None): the note says it has none; one with a
     routing rule keeps the no-map note."""
-    from types import SimpleNamespace
-    from metalscope.live import MANAGER
+    from metalscope.live import MANAGER, Tracer
     from tests.helpers import scope_client
     _routed_home(tmp_path, monkeypatch)
-    t = SimpleNamespace(name="Dense", installed=True, capture=SimpleNamespace(routing=None))
+    t = Tracer()
+    t.name = "Dense"
     monkeypatch.setitem(MANAGER.tracers, id(t), t)
     c = scope_client()
     dense = c.get("/scope/api/experts/grid", params=dict(model="Dense")).json()
     assert dense["note"] == "Dense has no experts" and dense["num_experts"] is None and dense["pos"] is None
-    t.capture.routing = object()
-    assert c.get("/scope/api/experts/grid", params=dict(model="Dense")).json()["note"] == "no expert map for Dense yet: metalscope experts layout builds one"
+    t.routing = object()
+    assert c.get("/scope/api/experts/grid", params=dict(model="Dense")).json()["note"] == "no expert layout for Dense yet: metalscope experts layout builds one"
 
 
 def test_experts_layout_command_builds_where_there_is_none(tmp_path, monkeypatch, capsys):
@@ -155,7 +128,7 @@ def test_experts_layout_command_builds_where_there_is_none(tmp_path, monkeypatch
     cli.main(["experts", "layout", "Toy-MoE", "--rebuild"])
     assert capsys.readouterr().out.startswith("Toy-MoE: 40 tokens") and LY.usable_layout("Toy-MoE")
     cli.main(["experts", "layout", "Dense"])
-    assert capsys.readouterr().out == "Dense: no expert map (no traces with routing records)\n"
+    assert capsys.readouterr().out == "Dense: no expert layout (no traces with routing records)\n"
     monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path / "empty"))
     cli.main(["experts", "layout"])
     assert capsys.readouterr().out == "no routed reply saved yet: trace a chat on an MoE model first\n"
@@ -173,6 +146,17 @@ def test_expert_grid_reads_the_index_once_per_change(tmp_path, monkeypatch):
     (tmp_path / "index.jsonl").write_text("\n")                                  # a new reply saved: read again
     layout.expert_grid("Toy-MoE", 0)
     assert len(reads) == 2
+
+
+def test_without_a_map_the_expert_count_is_the_newest_saved_replys(tmp_path, monkeypatch):
+    monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path))
+    entries = []
+    for i, n in enumerate((64, 128)):
+        (tmp_path / f"t{i}").mkdir()
+        (tmp_path / f"t{i}" / "meta.json").write_text(json.dumps(dict(num_experts=n)))
+        entries.append(json.dumps(dict(id=f"t{i}", path=str(tmp_path / f"t{i}"), model="Toy-MoE", time=i, experts=True)))
+    (tmp_path / "index.jsonl").write_text("\n".join(entries) + "\n")
+    assert LY.expert_grid("Toy-MoE", 0)["num_experts"] == 128
 
 
 def test_expert_grid_names_each_models_checkpoint_once(tmp_path, monkeypatch):
@@ -218,7 +202,8 @@ def test_reply_routing_route_reads_the_router_arrays_alone(tmp_path, monkeypatch
     tail = c.get("/scope/api/traces/tr0/routing", params=dict(last=5)).json()
     assert (tail["start"], tail["n"]) == (25, 5)
     assert np.frombuffer(base64.b64decode(tail["ids"]), "<u2").reshape(5, 3, K)[0, 0].tolist() == ids[0, 35].tolist()
-    assert c.get("/scope/api/traces/tr1/routing").json() == dict(start=0, n=0, L=0, k=0, ids="", w="")
+    assert got["layers"] == [0, 1, 2]                                                 # each one's model layer
+    assert c.get("/scope/api/traces/tr1/routing").json() == dict(start=0, n=0, L=0, k=0, ids="", w="", layers=[])
     assert c.get("/scope/api/traces/nope/routing").status_code == 404
     assert c.get("/scope/api/traces/tr0/routing", params=dict(last=0)).status_code == 400
     (path / "arrays.npz").write_bytes(b"not a zip")                                   # corrupt: 404, not 500

@@ -1,0 +1,53 @@
+{
+ "model": "DeepSeek-V4.1-Flash-ds4-q2",
+ "engine": "ds4",
+ "when": "2026-11-29",
+ "note": "reconstructed: the numbers docs/measurements.md showed; the run's own file was not kept",
+ "speed": [
+  {
+   "traced": false,
+   "step": null,
+   "tps": 20
+  },
+  {
+   "traced": true,
+   "step": "off",
+   "layers": 0,
+   "tps": 20
+  },
+  {
+   "traced": true,
+   "step": "small",
+   "tps": 19
+  },
+  {
+   "traced": true,
+   "step": "medium",
+   "tps": 18
+  },
+  {
+   "traced": true,
+   "step": "large",
+   "tps": 18
+  }
+ ],
+ "edit": {
+  "first_s": 14
+ },
+ "lookup": {
+  "rows": [
+   {
+    "target": 1000,
+    "seconds": 41
+   },
+   {
+    "target": 4000,
+    "seconds": 44
+   },
+   {
+    "target": 16000,
+    "seconds": 120
+   }
+  ]
+ }
+}

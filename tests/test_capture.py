@@ -3,12 +3,11 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
-from metalscope.capture import CaptureSession
+from metalscope.capture import ATTN_ALL, CaptureSession
 from metalscope.config import CaptureConfig
 from metalscope.hooks import add_hook
-from metalscope.hooks import is_hooked
 from metalscope.adapters import install
-from tests.helpers import tiny_llama, tiny_moe
+from tests.helpers import is_hooked, tiny_llama, tiny_moe
 
 
 TOKENS = mx.array([[1, 5, 9, 2, 7]])
@@ -148,13 +147,13 @@ def test_row_selection_and_owners():
 
 def test_lens_layer_subset():
     model = tiny_llama()  # 3 layers
-    session = CaptureSession(CaptureConfig(residual_norm=False, logit_lens_topk=2, lens_every=2, lens_last=1))
+    session = CaptureSession(CaptureConfig(residual_norm=False, logit_lens_topk=2, logit_lens_layers=[0, 2]))
     install(session, model)
     model(TOKENS)
     mx.eval(session.pending_arrays())
     session.end_step()
     lens_layers = sorted({r.layer for r in session.drain() if r.kind == "lens_ids"})
-    assert lens_layers == [0, 2]  # every 2nd (0, 2) plus the last (2)
+    assert lens_layers == [0, 2]
 
 
 def test_batched_and_per_layer_paths_agree():
@@ -230,7 +229,7 @@ def test_batched_lens_reads_equal_one_layer_at_a_time(monkeypatch):
 
     def run(rows, tokens):
         monkeypatch.setattr(C, "LENS_BATCH_ROWS", rows)
-        s = CaptureSession(CaptureConfig(residual_norm=False, logit_lens_topk=10, lens_every=1, jlens=J, jlens_topk=7))
+        s = CaptureSession(CaptureConfig(residual_norm=False, logit_lens_topk=10, jlens=J, jlens_topk=7))
         install(s, model)
         model(tokens)
         mx.eval(s.pending_arrays())
@@ -253,14 +252,14 @@ def test_batched_lens_reads_equal_one_layer_at_a_time(monkeypatch):
 
 def test_with_a_lens_tail_a_prompt_chunk_reads_both_lenses_only_at_its_end(monkeypatch):
     """With lens_tail, a step longer than it reads both lenses on its last rows only (the rows before empty: ids -1,
-    log-p -inf), the logit lens alone too; without (the default: /jlens learn's scoring), every row."""
+    log-p -inf), the logit lens alone too; without (the default: jlens learn's scoring), every row."""
     import metalscope.capture as C
     monkeypatch.setattr(C, "BATCH_MAX_TOKENS", 2)                  # a 6-token prompt takes the per-layer path
     model = tiny_llama()
     eye = {l: mx.eye(64) for l in range(3)}
 
     def run(jlens, tail=3):
-        s = CaptureSession(CaptureConfig(residual_norm=False, logit_lens_topk=4, lens_every=1, jlens=jlens,
+        s = CaptureSession(CaptureConfig(residual_norm=False, logit_lens_topk=4, jlens=jlens,
                                          jlens_topk=4 if jlens else 0, lens_tail=tail))
         install(s, model)
         model(TOKENS)
@@ -291,7 +290,7 @@ def test_tailed_lens_reads_share_one_readout_call():
     def run(rows):
         C.LENS_BATCH_ROWS, saved = rows, C.LENS_BATCH_ROWS
         try:
-            s = CaptureSession(CaptureConfig(residual_norm=False, logit_lens_topk=4, lens_every=1, jlens=eye,
+            s = CaptureSession(CaptureConfig(residual_norm=False, logit_lens_topk=4, jlens=eye,
                                              jlens_topk=4, lens_tail=3))
             install(s, model)
             calls, readout = [], s.readout
@@ -481,7 +480,7 @@ def test_a_forward_stopped_part_way_leaves_nothing_of_its_streams_past_its_step(
         r = layer(h, mask="causal", write=write, defer_write=True)
         kept += [weakref.ref(x) for x in r]
         h, write = r[0], r[1:]
-    kept.append(weakref.ref(s.carry["streams"]))
+    kept.append(weakref.ref(s.carry["before"]))
     mx.eval(s.pending_arrays())
     s.end_step()
     s.drain()
@@ -540,7 +539,6 @@ def test_attention_records_are_the_softmax_of_the_models_own_queries_and_keys(mo
     (its keys dequantized: the reference's too)."""
     import metalscope.capture as C
     from mlx_lm.models.cache import QuantizedKVCache, make_prompt_cache
-    from metalscope.capture import ATTN_ALL
     from tests.helpers import projected_llama
     if how == "layer_by_layer":
         monkeypatch.setattr(C, "ATTN_STACK_MAX", 0)
@@ -577,7 +575,7 @@ def test_attention_records_are_the_softmax_of_the_models_own_queries_and_keys(mo
                 t = T - R + r
                 assert (src[t] <= S - R + r).all(), "no source past the row"
                 np.testing.assert_array_equal(src[t], np.argsort(-W[r], kind="stable")[:6])
-                np.testing.assert_allclose(w[t], W[r][src[t]], atol=1e-6)
+                np.testing.assert_allclose(w[t], W[r][src[t]], rtol=1e-3, atol=1e-6)    # float16
                 np.testing.assert_allclose(recs[("attn_ent", l)][0, t], ent[r], atol=1e-5)
         M = np.mean(Ws, axis=0)
         src_all, w_all = recs[("attn_all_src", -1)][0], recs[("attn_all_w", -1)][0]
@@ -585,7 +583,7 @@ def test_attention_records_are_the_softmax_of_the_models_own_queries_and_keys(mo
         for r in range(R):
             t, n = T - R + r, min(ATTN_ALL, S - R + r + 1)              # a row attends its keys up to itself
             np.testing.assert_array_equal(np.sort(src_all[t, :n]), np.sort(np.argsort(-M[r])[:n]))
-            np.testing.assert_allclose(w_all[t, :n], M[r][src_all[t, :n]], atol=1e-6)
+            np.testing.assert_allclose(w_all[t, :n], M[r][src_all[t, :n]], rtol=1e-3, atol=1e-6)    # float16
             assert (src_all[t, n:] == -1).all() and (w_all[t, n:] == 0).all()
             with np.errstate(divide="ignore", invalid="ignore"):
                 h = -np.where(M[r] > 0, M[r] * np.log(M[r]), 0).sum()
@@ -594,13 +592,13 @@ def test_attention_records_are_the_softmax_of_the_models_own_queries_and_keys(mo
     assert not any("_prepare_projected_qkv" in a.__dict__ for a in attns), "closing puts the methods back"
 
 
-@pytest.mark.parametrize("how", ["stacked", "layer_by_layer", "quantized"])
-def test_attention_keeps_to_the_keys_a_selection_lets_a_row_attend(monkeypatch, how):
+@pytest.mark.parametrize("how,bits", [("stacked", None), ("layer_by_layer", None), ("quantized", 4), ("quantized", 8)])
+def test_attention_keeps_to_the_keys_a_selection_lets_a_row_attend(monkeypatch, how, bits):
     """``select`` (Flash Next's QSA) narrows the keys beyond the causal ones, as a mask or as each row's positions
     (only those keys read; a filler it marks out, or a later key, is not attended): a key it drops gets no weight and
     is never a source; the rest are the softmax over the kept keys; the layers' mean row is over all positions, also
-    when one layer gives positions and another a mask. From a quantized cache a row's keys are gathered packed, then
-    dequantized: the same as the dequantized keys'."""
+    when one layer gives positions and another a mask. A quantized cache's keys (4 or 8 bits) are read packed, in
+    place: the same as the dequantized keys'."""
     import metalscope.capture as C
     from mlx_lm.models.cache import QuantizedKVCache, make_prompt_cache
     from metalscope.adapters import generic
@@ -631,7 +629,7 @@ def test_attention_keeps_to_the_keys_a_selection_lets_a_row_attend(monkeypatch, 
     generic.install_attention(session, model.model, select)
     session.hook(model, generic.output_hook(session, 100))
     session.set_rows([0])
-    cache = make_prompt_cache(model) if how != "quantized" else [QuantizedKVCache(group_size=32, bits=8) for _ in attns]
+    cache = [QuantizedKVCache(group_size=32, bits=bits) for _ in attns] if bits else make_prompt_cache(model)
     for ids, R in (([5, 6, 7, 8, 9, 10, 11], 7), ([12], 1)):          # a window's rows, then a decode row
         model(mx.array([ids]), cache=cache)
         mx.eval(session.pending_arrays())
@@ -650,18 +648,127 @@ def test_attention_keeps_to_the_keys_a_selection_lets_a_row_attend(monkeypatch, 
                 got = src[r][src[r] >= 0]
                 assert len(got) == min(1 + (t + 1) // 2, 4) and odd(S)[got].all() and (got <= t).all()
                 assert sorted(got.tolist()) == sorted(np.argsort(-W[r])[:len(got)].tolist())
-                np.testing.assert_allclose(w[r][:len(got)], W[r][got], atol=1e-6)
+                np.testing.assert_allclose(w[r][:len(got)], W[r][got], rtol=1e-3, atol=1e-6)    # float16
                 np.testing.assert_allclose(recs[("attn_ent", i)][0, r], ent[r], atol=1e-5)
         M = np.mean(Ws, axis=0)
         for r in range(R):
             sa, wa = recs[("attn_all_src", -1)][0, r], recs[("attn_all_w", -1)][0, r]
             ok = sa >= 0
             assert ok.sum() == (M[r] > 0).sum() and odd(S)[sa[ok]].all()
-            np.testing.assert_allclose(wa[ok], M[r][sa[ok]], atol=1e-6)
+            np.testing.assert_allclose(wa[ok], M[r][sa[ok]], rtol=1e-3, atol=1e-6)    # float16
             m = M[r][M[r] > 0]
             np.testing.assert_allclose(recs[("attn_all_ent", -1)][0, r], -(m * np.log(m)).sum(), atol=1e-5)
     assert seen == [(0, 7, 7, 7), (1, 7, 7, 7), (0, 1, 1, 8), (1, 1, 1, 8)] and not errors
     session.close()
+
+
+@pytest.mark.parametrize("how", ["dense", "select", "quantized"])
+def test_a_prefill_scores_its_prompts_last_rows_in_windows_each_against_the_keys_up_to_it(monkeypatch, how):
+    """A traced prefill (set_rows' prompt_len) scores the attention of its prompt's last PROMPT_ATTN_MAX rows, those
+    read in its forwards (here 15.. of 45, the cap inside the first chunk, the second chunk whole), PROMPT_WINDOW rows
+    at a time from the cap on: a window in the middle of a chunk of T rows over S keys reads the keys up to its own
+    last row (S_w = S - R + b, R the rows kept), as the selection is asked for it ((a, b) of the R rows); each row is the
+    float64 softmax of its own query against the keys up to it, and the rows before the cap are -1 / NaN, as are a
+    prompt chunk's without prompt_len. The records have a row for each of the chunk's rows."""
+    import metalscope.capture as C
+    from mlx_lm.models.cache import QuantizedKVCache, make_prompt_cache
+    from metalscope.adapters import generic
+    from tests.helpers import projected_llama
+    monkeypatch.setattr(C, "PROMPT_ATTN_MAX", 30)
+    monkeypatch.setattr(C, "PROMPT_WINDOW", 4)
+    kept = _kept_qk(monkeypatch)
+    model = projected_llama(layers=2, **(dict(heads=2, kv_heads=1) if how == "quantized" else {}))
+    attns = [l.self_attn for l in model.model.layers]
+    seen = []
+    odd = lambda S: (np.arange(S) % 2 == 1) | (np.arange(S) == 0)          # position 0 and the odd ones
+    widths, window = [], generic._window
+
+    def spy(q, K, S, keep, scale, a=0, b=None):          # each window's scores: the call's keys, its width, its count
+        out = window(q, K, S, keep, scale, a, b)
+        widths.append((S, a, out[0].shape[-1], out[2], out[1] is None))
+        return out
+    monkeypatch.setattr(generic, "_window", spy)
+
+    def select(module, x, cache, position_ids, R, S):    # at the call: each window's keys, its rows ending at S - R + b
+        def keep(a=0, b=R):
+            end = S - R + b
+            seen.append((x.shape[1], R, S, a, b))
+            k = np.nonzero(odd(end))[0]
+            return mx.array(np.broadcast_to(k, (b - a, len(k))), dtype=mx.int32), None
+        return keep
+    session = CaptureSession(CaptureConfig(logits_topk=5, attn=4))
+    errors = []
+    session.on_error = errors.append
+    if how == "select":
+        generic.install_attention(session, model.model, select)
+        session.hook(model, generic.output_hook(session, 100))
+    else:
+        install(session, model)
+    cache = make_prompt_cache(model) if how != "quantized" else [QuantizedKVCache(group_size=32, bits=8) for _ in attns]
+    rng = np.random.default_rng(2)
+    S = 0
+    for T, prompt_len in ((20, 45), (24, 45), (5, 0)):           # the cap at 15: inside the first chunk; no prompt_len
+        session.set_rows([0], prompt_len=prompt_len)
+        model.model(mx.array([rng.integers(0, 100, T).tolist()]), cache=cache)     # a prefill: no logits read
+        S += T
+        mx.eval(session.pending_arrays())
+        session.end_step()
+        recs = {(r.kind, r.layer): r.value for r in session.drain()}
+        assert not errors, errors
+        if not prompt_len:
+            assert not [k for k in recs if k[0].startswith("attn")], "a prompt chunk outside a traced prefill: none"
+            continue
+        r0 = max(0, 15 - (S - T))
+        assert recs[("attn_src", 0)].shape == (1, T, 4) and recs[("attn_all_src", -1)].shape == (1, T, ATTN_ALL)
+        assert (recs[("attn_src", 1)][0, :r0] == -1).all() and np.isnan(recs[("attn_all_ent", -1)][0, :r0]).all()
+        Ws = {}
+        for i, a in enumerate(attns):
+            q, K = kept[id(a)]
+            for r in range(r0, T):
+                p = S - T + r
+                keep = odd(p + 1)[None] if how == "select" else None
+                W, ent = _attn_reference(q[:, :, r:r + 1], K[:, :, :p + 1], a.scale, 1, keep)
+                Ws.setdefault(r, []).append(W[0])
+                src, w = recs[("attn_src", i)][0, r], recs[("attn_w", i)][0, r]
+                got = src[src >= 0]
+                assert (got <= p).all() and len(got) == min(4, (W[0] > 0).sum()), (how, p, got)
+                assert sorted(got.tolist()) == sorted(np.argsort(-W[0], kind="stable")[:len(got)].tolist())
+                np.testing.assert_allclose(w[:len(got)], W[0][got], rtol=1e-3, atol=1e-6)    # float16
+                np.testing.assert_allclose(recs[("attn_ent", i)][0, r], ent[0], atol=1e-5)
+        for r, ws in Ws.items():
+            M = np.mean(ws, axis=0)
+            sa, wa = recs[("attn_all_src", -1)][0, r], recs[("attn_all_w", -1)][0, r]
+            ok = sa >= 0
+            assert ok.sum() == min(ATTN_ALL, (M > 0).sum())
+            np.testing.assert_allclose(wa[ok], M[sa[ok]], rtol=1e-3, atol=1e-6)    # float16
+    if how == "select":     # chunk 1: 5 rows kept of 20 (keys 20), windows 0-4 and 4-5; chunk 2: 24 of 24 (keys 44)
+        want = [(5, 5, 20, 0, 4), (5, 5, 20, 4, 5)] + [(24, 24, 44, a, min(24, a + 4)) for a in range(0, 24, 4)]
+        assert sorted(set(seen)) == sorted(want)
+    else:
+        # Every window of a call is scored at one width, the call's keys rounded up (C.key_width; the later ones
+        # masked), not at its own last row's: buffers of growing widths are never reused, and oMLX keeps the freed ones
+        # pooled (14.5 GB over a 30k-key chunk on Qwen3.5 2B).
+        assert all(n == C.key_width(S) and count == S and dense for S, _, n, count, dense in widths), widths
+        assert {(S, a) for S, a, *_ in widths} >= {(20, 0), (20, 4)} | {(44, a) for a in range(0, 24, 4)}, widths
+    session.close()
+
+
+def test_attn_rows_kept_of_a_call_by_where_its_rows_lie():
+    """CaptureSession.attn_rows: a short step's every row, a long one's none; a traced prefill's from prompt_from on
+    (the prompt's last PROMPT_ATTN_MAX), whatever the call's length; a call wholly before it none."""
+    from metalscope.capture import PROMPT_ATTN_MAX
+    s = CaptureSession(CaptureConfig(attn=4))
+    s.set_rows([0])
+    assert s.prompt_from is None and s.attn_rows(100, 16) == 0 and s.attn_rows(100, 17) is None
+    s.set_rows([0], prompt_len=PROMPT_ATTN_MAX + 3000)
+    assert s.prompt_from == 3000
+    assert s.attn_rows(2936, 2936) is None                      # chunk 1: rows 0..2935
+    assert s.attn_rows(2936 + 5256, 5256) == 3000 - 2936         # chunk 2: rows 2936.., from 3000 on
+    assert s.attn_rows(8192 + 8192, 8192) == 0 and s.attn_rows(3001, 1) == 0
+    s.set_rows([0], prompt_len=50)
+    assert s.prompt_from == 0 and s.attn_rows(20, 20) == 0
+    s.set_rows([])
+    assert s.prompt_from is None
 
 
 def test_attention_is_recorded_only_where_a_step_reads_its_logits_and_rows_it_cannot_read_are_empty():
@@ -692,8 +799,37 @@ def test_attention_is_recorded_only_where_a_step_reads_its_logits_and_rows_it_ca
     recs = {(r.kind, r.layer): r.value for r in session.drain()}
     assert recs[("attn_src", 1)].shape == (2, 2, 4) and (recs[("attn_src", 1)] == -1).all()
     assert np.isnan(recs[("attn_w", 1)]).all() and np.isnan(recs[("attn_ent", 2)]).all()
-    assert recs[("attn_all_src", -1)].shape == (2, 2, 40) and np.isnan(recs[("attn_all_ent", -1)]).all()
+    assert recs[("attn_all_src", -1)].shape == (2, 2, ATTN_ALL) and np.isnan(recs[("attn_all_ent", -1)]).all()
     session.close()
+
+
+def test_qsa_kernel_observer_does_not_pin_a_closed_session(monkeypatch):
+    """The kernel wrappers live as long as oMLX: the last traced prefill's session (its tracer, the model) is not kept
+    alive by them once closed, and a call after it notes nothing."""
+    import gc
+    import weakref
+    from types import ModuleType
+
+    from metalscope.adapters import qsa_rows
+
+    qsa = ModuleType("qsa_fast")
+    for name in qsa_rows._KERNELS:
+        setattr(qsa, name, lambda **kw: "result")
+    monkeypatch.setattr(qsa_rows, "sibling", lambda ix, name: qsa)
+    monkeypatch.setattr(qsa_rows, "_taking", None)
+    session = CaptureSession(CaptureConfig(layers=[]))
+    ref = weakref.ref(session)
+    rows = session.carry["taken", 3] = []
+    qsa_rows.taking(session, 3, None)
+    kernel = getattr(qsa, qsa_rows._KERNELS[0])
+    assert kernel(q_offset=7, selected_blocks=["blocks"]) == "result"
+    assert rows == [(7, "blocks")]
+    session.close()
+    del session
+    gc.collect()
+    assert ref() is None
+    assert kernel(q_offset=8, selected_blocks=["later"]) == "result"
+    assert rows == [(7, "blocks")]
 
 
 def test_attention_hooks_are_on_only_while_attention_is_recorded():
@@ -831,7 +967,7 @@ def test_an_attention_reduction_that_cannot_be_built_leaves_its_rows_empty_and_s
     assert [str(e) for e in errors] == ["cannot reduce"]
     assert recs[("attn_src", 2)].shape == (1, 3, 4) and (recs[("attn_src", 2)] == -1).all()
     assert np.isnan(recs[("attn_w", 0)]).all() and np.isnan(recs[("attn_ent", 1)]).all()
-    assert recs[("attn_all_src", -1)].shape == (1, 3, 40) and np.isnan(recs[("attn_all_ent", -1)]).all()
+    assert recs[("attn_all_src", -1)].shape == (1, 3, ATTN_ALL) and np.isnan(recs[("attn_all_ent", -1)]).all()
     session.close()
 
 
@@ -852,3 +988,294 @@ def test_a_quantized_caches_keys_are_scored_packed_as_their_dequantized_copy_is(
             q = mx.random.normal((2, 3, D)).astype(getattr(mx, dtype))
             want = _key_scores(q, mx.dequantize(*view, group_size=gs, bits=bits))
             np.testing.assert_array_equal(np.array(_key_scores(q, read())), np.array(want), err_msg=f"{bits} {gs}")
+
+
+@pytest.mark.parametrize("T", [3, 24], ids=["stacked", "per-layer"])
+def test_a_route_the_engine_returned_is_recorded_as_it_is(T):
+    """record_route (Mistral 5's adapter: the engine's own picks) files ids and weights as given, in their order, for a
+    short step stacked at its end and for a long one at once."""
+    ids = mx.array(np.random.default_rng(0).integers(0, 16, (1, T, 4)))
+    w = mx.array(np.random.default_rng(1).random((1, T, 4)), dtype=mx.bfloat16)
+    session = CaptureSession(CaptureConfig(router=True))
+    for layer in (2, 5):
+        session.record_route(layer, ids, w * layer)
+    mx.eval(session.pending_arrays())
+    session.end_step()
+    recs = {(r.kind, r.layer): np.array(r.value) for r in session.drain()}
+    for layer in (2, 5):
+        assert recs[("router_ids", layer)].dtype == np.int32 and recs[("router_probs", layer)].dtype == np.float32
+        np.testing.assert_array_equal(recs[("router_ids", layer)], np.array(ids))
+        np.testing.assert_array_equal(recs[("router_probs", layer)], np.array((w * layer).astype(mx.float32)))
+
+
+def test_a_traced_prompt_read_naming_each_rows_keys_leaves_the_pool_flat(monkeypatch):
+    """A traced prompt read whose attention layers name each row's keys (the positions path: Mistral 5 Nano's indexer,
+    QSA's fallback), as oMLX reads it (MLX's pool never trimmed): 2,048 rows scored 64 at a time over a 4,096-key
+    chunk. Each window's layers' mean row is built key_width wide, so the windows' rows come in a few sizes (four
+    here, 2,560 to 4,096) and the pool grows only where the size changes (0.016 GB). Built at each window's own keys
+    (KEY_BUCKET 1, as before), each is a little wider than the last, never reused: the pool grows (0.17 GB here)."""
+    import metalscope.capture as C
+    from mlx_lm.models.cache import make_prompt_cache
+    from metalscope.adapters import generic
+    from tests.helpers import projected_llama
+    GB, chunk, n = 2 ** 30, 4096, 32
+    monkeypatch.setattr(C, "PROMPT_ATTN_MAX", 2048)
+    monkeypatch.setattr(C, "PROMPT_WINDOW", 64)
+    model = projected_llama(layers=2)
+    prompt = (mx.arange(chunk) * 7919 % 99 + 1)[None]
+
+    def select(module, x, cache, position_ids, R, S):     # each row's last n keys (Nano: its indexer's top k)
+        def keep(a=0, b=R):
+            return (S - R + mx.arange(a, b)[:, None] - mx.arange(n)[None]).astype(mx.int32), None
+        return keep
+
+    def read(bucket):
+        monkeypatch.setattr(C, "KEY_BUCKET", bucket, raising=False)
+        session = CaptureSession(CaptureConfig(attn=4))
+        generic.install_attention(session, model.model, select)
+        pools = []
+        settle = session._attn_records
+
+        def spy(*a, **kw):          # the pool after each window
+            out = settle(*a, **kw)
+            pools.append(mx.get_cache_memory() / GB)
+            return out
+        session._attn_records = spy
+        cache = make_prompt_cache(model)
+        session.set_rows([0], prompt_len=chunk)
+        model(prompt, cache=cache)
+        mx.eval(session.pending_arrays(), [c.state for c in cache])
+        session.end_step()
+        recs = {r.kind: np.array(r.value) for r in session.drain()}
+        session.close()
+        assert np.isfinite(recs["attn_all_ent"][0, -2048:]).all()
+        return pools[2], pools[-1]
+    limit = mx.set_cache_limit(100 * GB)
+    try:
+        mx.clear_cache()
+        first, last = read(getattr(C, "KEY_BUCKET", 1))
+        mx.clear_cache()
+        exact = read(1)
+    finally:
+        mx.set_cache_limit(limit)
+        mx.clear_cache()
+    grown = exact[1] - exact[0]
+    assert last - first < grown / 3 and grown > 0.05, \
+        f"the pool over the windows: {first:.3f} -> {last:.3f} GB ({exact[0]:.3f} -> {exact[1]:.3f} GB exact widths)"
+
+
+def test_key_width_pads_a_quarter_at_most_and_changes_a_few_times_an_octave(monkeypatch):
+    """The width attention is scored at: never under the keys, at most a quarter over them from 512 keys on (a short
+    prompt's rows are not scored thousands of masked keys wide), 64 at least, a multiple of KEY_BUCKET past 8 times
+    it, four widths as the keys double; KEY_BUCKET 1 is the keys' own count."""
+    import metalscope.capture as C
+    ns = range(1, 70000)
+    assert all(n <= C.key_width(n) <= C.key_width(n + 1) for n in ns)
+    assert all(C.key_width(n) <= 1.25 * n for n in ns if n >= 512)
+    assert [C.key_width(n) for n in (1, 64, 200, 1000, 4096, 4097, 32769)] == [64, 64, 256, 1024, 4096, 5120, 36864]
+    assert all(C.key_width(n) % C.KEY_BUCKET == 0 for n in ns if n >= 8 * C.KEY_BUCKET)
+    assert len({C.key_width(n) for n in range(1025, 2049)}) == 4
+    monkeypatch.setattr(C, "KEY_BUCKET", 1)
+    assert all(C.key_width(n) == n for n in ns)
+
+
+@pytest.mark.parametrize("how", ["dense", "layer_by_layer", "quantized", "select"])
+def test_attention_scored_at_key_width_records_what_the_keys_own_width_does(monkeypatch, how):
+    """Every attention record (each layer's sources, weights, entropy and heads' block, the mean row's three) of a
+    traced prefill's windows and of decode steps (1 and 4 rows) is bit-equal with the scores laid out key_width wide
+    (KEY_BUCKET 4,096; 8, the width changing during the run) and at the keys' own count (KEY_BUCKET 1, the scorers as
+    they were): the masked keys weigh exactly 0, and the entropies sum the real keys alone. Every key, layer by layer
+    (a decode step's queued: ATTN_STACK_MAX 0), from a quantized cache, and with a selection (positions; on a decode
+    step a mask at the second layer: the mixed records)."""
+    import metalscope.capture as C
+    from mlx_lm.models.cache import QuantizedKVCache, make_prompt_cache
+    from metalscope.adapters import generic
+    from tests.helpers import projected_llama
+    monkeypatch.setattr(C, "PROMPT_ATTN_MAX", 30)
+    monkeypatch.setattr(C, "PROMPT_WINDOW", 4)
+    if how == "layer_by_layer":
+        monkeypatch.setattr(C, "ATTN_STACK_MAX", 0)
+    odd = lambda S: (np.arange(S) % 2 == 1) | (np.arange(S) == 0)          # position 0 and the odd ones
+
+    def select(module, x, cache, position_ids, R, S):
+        def keep(a=0, b=R):
+            end = S - R + b
+            if module is model.model.layers[0].self_attn or R > 4:
+                return mx.array(np.broadcast_to(np.nonzero(odd(end))[0], (b - a, odd(end).sum())), dtype=mx.int32), None
+            return mx.array(np.broadcast_to(odd(end), (b - a, end)))
+        return keep
+
+    def run(bucket):
+        monkeypatch.setattr(C, "KEY_BUCKET", bucket)
+        session = CaptureSession(CaptureConfig(logits_topk=5, attn=4, attn_heads="prompt"))
+        errors = []
+        session.on_error = errors.append
+        generic.install_attention(session, model.model, select if how == "select" else None)
+        session.hook(model, generic.output_hook(session, 100))
+        cache = (make_prompt_cache(model) if how != "quantized" else
+                 [QuantizedKVCache(group_size=32, bits=8) for _ in model.model.layers])
+        rng, out = np.random.default_rng(5), []
+        for T, prompt_len in [(20, 45), (25, 45)] + [(1, 0)] * 3 + [(4, 0)] * 5:
+            session.set_rows([0], prompt_len=prompt_len)
+            model(mx.array([rng.integers(0, 100, T).tolist()]), cache=cache)
+            mx.eval(session.pending_arrays())
+            session.end_step()
+            out.append({(r.kind, r.layer): r.value for r in session.drain() if r.kind.startswith("attn")})
+        session.close()
+        assert not errors, errors
+        return out
+    model = projected_llama(layers=2, **(dict(heads=2, kv_heads=1) if how == "quantized" else {}))
+    exact = run(1)
+    assert len(exact[-1]) == 2 * 4 + 3 and np.isfinite(exact[-1][("attn_all_ent", -1)]).all()
+    for bucket in (8, 4096):
+        for step, (want, got) in enumerate(zip(exact, run(bucket))):
+            assert want.keys() == got.keys()
+            for key in want:
+                np.testing.assert_array_equal(got[key], want[key], err_msg=f"KEY_BUCKET {bucket}, step {step}, {key}")
+
+
+@pytest.mark.parametrize("mean", [None, [1], [0]], ids=["all-layers", "full-layers-only", "one-window-layer"])
+@pytest.mark.parametrize("window", [False, True], ids=["step", "prefill-window"])
+@pytest.mark.parametrize("stack", [True, False], ids=["stacked", "layer-by-layer"])
+def test_layers_reading_a_few_keys_beside_layers_reading_all_are_each_reduced_at_their_own_keys(monkeypatch, mean,
+                                                                                               window, stack):
+    """A step whose layers mix a window's slots (scores at their keys' positions, [1, H, R, n]) with every key ([1, H,
+    R, key_width(S)], -inf past S; Muse Glimmer's window and full layers, Flash Next's QSA positions beside a mask):
+    each layer's records are those of its scores put out over all S keys (-inf elsewhere) and reduced there (the
+    sources as positions, their weights, the entropy, each head's weight), without building that, layers of one shape
+    through one softmax or one at a time; the mean row is the layers' head means at their keys' positions, over
+    ``attn_mean``'s layers when the adapter names them (else all)."""
+    import metalscope.capture as C
+    if not stack:
+        monkeypatch.setattr(C, "ATTN_STACK_MAX", 0)
+    rng = np.random.default_rng(3)
+    Hh, R, S, n, A = 4, 3, 40, 6, 4
+    pos = np.stack([np.r_[(np.arange(n - 1) * 7 + 3 * r) % (S - R + r), S - R + r] for r in range(R)]).astype(np.int32)
+    z0 = rng.standard_normal((1, Hh, R, n)).astype(np.float32)
+    z0[0, :, 1, 2] = -np.inf                                        # a slot that row does not read
+    z1 = rng.standard_normal((1, Hh, R, S)).astype(np.float32)
+    z1[..., S - R + 1:] = -np.inf
+    z1w = np.full((1, Hh, R, C.key_width(S)), -np.inf, np.float32)           # as generic._scores lays them out
+    z1w[..., :S] = z1
+    z2 = z0[:, ::-1].copy()
+    got = {0: (mx.array(z0), mx.array(pos), S), 1: (mx.array(z1w), None, S), 2: (mx.array(z2), mx.array(pos), S)}
+    session = CaptureSession(CaptureConfig(attn=A))
+    session.attn_mean = mean
+    recs = [np.array(x) for x in session._mixed_records(dict(got), A, [0, 1, 2], True, window)]
+    wide = []
+    for z, p, _ in got.values():
+        if p is not None:
+            full = np.full((1, Hh, R, S), -np.inf, np.float32)
+            np.put_along_axis(full, np.broadcast_to(np.array(p), z.shape), np.array(z), axis=-1)
+            z = mx.array(full)
+        else:
+            z = z[..., :S]
+        wide.append([np.array(x) for x in C._softmax_stats(z, A, True)])          # W, ent, src, w, hw
+    for at, k, name in ((0, 2, "src"), (1, 3, "w"), (2, 1, "ent"), (6, 4, "hw")):
+        np.testing.assert_allclose(recs[at], np.stack([x[k] for x in wide]), rtol=1e-5, atol=1e-6, err_msg=name)
+    M = np.stack([x[0] for x in wide])[[0, 1, 2] if mean is None else mean].mean(0)
+    src, w = C._heaviest(mx.array(M), ATTN_ALL)
+    np.testing.assert_array_equal(recs[3], np.array(src))
+    np.testing.assert_allclose(recs[4], np.array(w), rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(recs[5], -np.where(M > 0, M * np.log(np.where(M > 0, M, 1)), 0).sum(-1), rtol=1e-5)
+
+
+def test_settling_a_long_forwards_records_layer_by_layer_changes_none_of_them(monkeypatch):
+    """A forward of more than BATCH_MAX_TOKENS tokens evaluates each layer's records as it goes (_settle): every record
+    (residual, write, router, streams, a route, a steer's norm) is what it is left lazy to the step's end."""
+    from tests.helpers import FlashNextLike
+    ids = mx.array([list(range(1, 25)), list(range(30, 54))])       # 24 tokens > BATCH_MAX_TOKENS
+    route = mx.array(np.random.default_rng(0).integers(0, 16, (2, 24, 4)))
+    w = mx.array(np.random.default_rng(1).random((2, 24, 4)), dtype=mx.bfloat16)
+
+    def run(model, rows):
+        s = CaptureSession(CaptureConfig(router=True, logits_topk=5))
+        install(s, model)
+        s.set_rows(rows)
+        model(ids)
+        for layer in (0, 1):
+            s.record_route(layer, s.select(route), s.select(w) * (layer + 1))
+            s.record_steered(layer, s.select(model.model.embed_tokens(ids)) * (layer + 1))
+        mx.eval(s.pending_arrays())
+        s.end_step()
+        recs = [(r.kind, r.layer, r.step, np.array(r.value)) for r in s.drain()]
+        s.close()
+        return recs
+    settle, settled = CaptureSession._settle, []
+
+    def counted(self):
+        settled.append(len(self._pending) - self._settled)
+        settle(self)
+    for model in (tiny_moe(), FlashNextLike(layers=3, hc=4)):
+        for rows in (None, [1]):
+            monkeypatch.setattr(CaptureSession, "_settle", counted)
+            got = run(model, rows)
+            assert settled and all(settled), "each layer's records settled as they came"
+            settled.clear()
+            monkeypatch.setattr(CaptureSession, "_settle", lambda self: None)
+            want = run(model, rows)
+            assert [r[:3] for r in got] == [r[:3] for r in want]
+            assert {"resid_write_norm", "router_ids", "router_probs", "steer_norm"} <= {r[0] for r in got}
+            for (kind, layer, _, a), (_, _, _, b) in zip(got, want):
+                assert a.dtype == b.dtype
+                np.testing.assert_array_equal(a, b, err_msg=f"{type(model).__name__} rows {rows} {kind} {layer}")
+    assert "hc_stream_norm" in {r[0] for r in got}
+
+
+def test_records_whose_settling_raised_are_not_evaluated_again_at_the_next_layer(monkeypatch):
+    """An evaluation that raises in _settle leaves its records to the step's end: the next layer's evaluates only its
+    own, and the step still files both layers' records."""
+    ids = mx.array(np.random.default_rng(0).integers(0, 16, (1, 24, 4)))
+    w = mx.array(np.random.default_rng(1).random((1, 24, 4)), dtype=mx.bfloat16)
+    session = CaptureSession(CaptureConfig(router=True))
+    evaluated, real = [], mx.eval
+
+    def eval_once_failing(arrays):
+        evaluated.append([id(a) for a in arrays])
+        if len(evaluated) == 1:
+            raise RuntimeError("the GPU ran out")
+        return real(arrays)
+    monkeypatch.setattr(mx, "eval", eval_once_failing)
+    with pytest.raises(RuntimeError):
+        session.record_route(2, ids, w * 2)
+    session.record_route(5, ids, w * 5)
+    assert len(evaluated) == 2 and evaluated[1] == [id(r.value) for r in session._pending[2:]] and len(evaluated[1]) == 2
+    monkeypatch.setattr(mx, "eval", real)
+    mx.eval(session.pending_arrays())
+    session.end_step()
+    recs = {(r.kind, r.layer): np.array(r.value) for r in session.drain()}
+    for layer in (2, 5):
+        np.testing.assert_array_equal(recs[("router_ids", layer)], np.array(ids))
+        np.testing.assert_array_equal(recs[("router_probs", layer)], np.array((w * layer).astype(mx.float32)))
+
+
+@pytest.mark.parametrize("failed,after", [(20, 3), (3, 20)])
+def test_a_forward_that_raises_leaves_none_of_its_records_to_the_next_forward(monkeypatch, failed, after):
+    """A forward that raised part way (out of memory) never reaches its step's end: the records its first layers emitted
+    (a prompt chunk's, reduced layer by layer) or stashed (a short step's) are not filed with the next forward, whose
+    owners may be another request's, at another length."""
+    model = tiny_llama()
+    session = CaptureSession(CaptureConfig(logits_topk=5))
+    install(session, model)
+    session.set_rows([0], ["failed"])
+
+    class Boom:
+        use_sliding = False
+
+        def __call__(self, *a, **k):
+            raise RuntimeError("out of memory")
+    layers = model.model.layers
+    last, layers[-1] = layers[-1], Boom()       # the last layer raises, after the first layers' records
+    with pytest.raises(RuntimeError):
+        model(mx.array([list(range(1, failed + 1))]))
+    layers[-1] = last
+    session.set_rows([])                    # the scheduler's clear_rows
+    session.set_rows([0], ["next"])
+    model(mx.array([list(range(1, after + 1))]))
+    mx.eval(session.pending_arrays())
+    session.end_step()
+    recs = session.drain()
+    session.close()
+    seen = [(r.kind, r.layer) for r in recs]
+    assert len(seen) == len(set(seen)), "a kind and layer filed twice in one step"
+    assert {r.value.shape for r in recs if r.kind == "resid_norm"} == {(1, after)}

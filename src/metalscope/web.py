@@ -1,27 +1,28 @@
 """HTTP routes under /scope, mounted on the backend's server: oMLX's FastAPI
-app (omlx/patches.py patch_server) or the ds4 proxy (hosted/proxy.py).
+app (omlx/patches.py patch_server) or a hosted engine's proxy (hosted/proxy.py: ds4, llama).
 
 The routes, in this order below: status, mode and the live stream; a saved reply's routing (/api/traces/{id}/routing),
-the newest saved replies and one's live events again (/api/replies, /api/traces/{id}/events) and its n-gram lookup's
+the newest saved replies, the chats by session and one reply's live events again (/api/replies, /api/sessions,
+/api/traces/{id}/events), its prompt rows' attention by range (/api/traces/{id}/attn) and its n-gram lookup's
 help (/api/lookup); the experts; concepts and steering; the GPU jobs and the J-lens (/api/jobs,
 /api/concept/learn|calibrate|delete, /api/lens/...). Each route's docstring says what it answers.
 
-Every route here is the same on both backends (the ds4 proxy adds /scope/api/ds4 of its own); what one cannot do it
-declares by capability (``Backend.caps``), and a route that needs a capability the backend lacks answers 409 saying
-what is missing (never by engine name).
+Every route here is the same on every backend (a hosted engine's proxy adds one of its own, Host.info_route); what
+one cannot do it declares by capability (``Backend.caps``), and a route that needs a capability the backend lacks
+answers 409 saying what is missing (never by engine name).
 
 Traces contain conversation text, so every route is loopback-only regardless
 of the address the server binds to. The client address alone is not enough:
 oMLX answers every origin (CORS ``*``), so a web page open in the user's
 browser could read traces or switch tracing on. Browser requests therefore
 also need loopback ``Host`` and, when present, ``Origin`` headers, and must
-not be marked cross-site; see ``middleware._local_only``. A route that reads a body
+not be marked cross-site; see ``middleware.local_only``. A route that reads a body
 takes it only as ``application/json`` (FastAPI refuses a text/plain one), so
-a page cannot send it without a CORS preflight. The ds4 proxy puts the same
+a page cannot send it without a CORS preflight. The hosted engines' proxy puts the same
 check in front of every route it serves (hosted/proxy.py ``LocalOnly``).
 
 After those checks, on oMLX with an API key set, every route also needs that key, as oMLX's own API does
-(``Backend.credential``). The ds4 proxy has no key: oMLX's is never sent to its port (client.omlx_key).
+(``Backend.credential``). A hosted engine's proxy has no key: oMLX's is never sent to its port (client.omlx_key).
 """
 
 from __future__ import annotations
@@ -30,21 +31,20 @@ import asyncio
 import threading
 import json
 import os
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import config, models, vectors
 from .store import read_index
 from .live import MANAGER
-from .middleware import _local_only
-
-
-NEEDS_KEY = "oMLX's API key required: send Authorization: Bearer <key>, the key in ~/.omlx/settings.json"
+from .livestream import FLUSH_EVENTS
+from .middleware import local_only
 
 
 async def _credential(request: Request) -> None:
@@ -57,7 +57,7 @@ async def _credential(request: Request) -> None:
 
 PREFIX = "/scope"
 # No prefix of its own: ``mount`` includes it under PREFIX.
-router = APIRouter(dependencies=[Depends(_local_only), Depends(_credential)], include_in_schema=False)
+router = APIRouter(dependencies=[Depends(local_only), Depends(_credential)], include_in_schema=False)
 
 
 @dataclass(frozen=True)
@@ -72,19 +72,20 @@ class Backend:
                        text prompt would be wrapped in the chat template (learn/calibrate.py sends its rendered
                        conversations so)
         edit_at        a streamed chat completion with X-Scope-Edit answers an earlier reply again from one token, the
-                       edit at that token only (edit.py; Pi's dock word edit)
+                       edit at that token only (edit.py; top's word edit)
         lookup         POST /api/lookup reads a saved reply again with and without the model's n-gram lookup
                        (lookup.py); listed while a served model has one and the backend can measure it (``lookup``)
 
     ``chat_formats()`` each served model's thinking controls and flags, ``{id: {reasoning, thinking_format, tested,
-    edit}}`` (Pi reads them): ``tested`` whether metalscope was run on its family here (models.TESTED), ``edit``
+    edit}}``: ``tested`` whether metalscope was run on its family here (models.TESTED), ``edit``
     whether the backend takes the edit for it (left out: not known yet; ``status`` adds the ``edit_at`` cap);
     ``gpu_lock_enforced()`` whether its model loads check the GPU lock (oMLX's, once patch_engine_pool
     ran: a GPU job refuses to unload without it); ``patches()`` which of the engine's patches took and which did not
     (oMLX: ``{applied, missing}``; doctor fails on a missing one); ``more_caps()`` caps that hold once something
     took (oMLX's ``edit_at``, patches.edit_caps); ``lookup(tracer, ids, start, on, job)`` its lookup.Measure, or None;
     ``credential(request)`` its key check in front of every route (oMLX's API key, backend.check_key; raises
-    HTTPException), or None; ``can()`` all of them."""
+    HTTPException), or None; ``resolve_model(name)`` the served copy's name for a name a client sends, the one its
+    middleware uses (middleware.served_model), or None; ``can()`` all of them."""
     engine: str
     caps: frozenset = frozenset()
     chat_formats: Callable[[], dict] = dict
@@ -93,6 +94,7 @@ class Backend:
     more_caps: Callable[[], frozenset] = frozenset
     lookup: Callable | None = None
     credential: Callable | None = None
+    resolve_model: Callable | None = None
 
     def can(self) -> frozenset:
         from .lookup import caps
@@ -143,6 +145,18 @@ def _pick_model(model: str | None, prefer=None) -> str | None:
     return config.short_name(model) if model else None
 
 
+def _model_or_404(model: str | None) -> str:
+    """``_pick_model``'s; 404 when nothing qualifies."""
+    name = _pick_model(model)
+    if not name:
+        raise HTTPException(status_code=404, detail="no model loaded or named")
+    return name
+
+
+# What reading a saved trace raises when its files are missing or corrupt: a 404, not a 500.
+UNREADABLE = (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile)
+
+
 def _find(trace_id: str) -> dict:
     for e in read_index():
         if e["id"] == trace_id:
@@ -154,7 +168,7 @@ def _find(trace_id: str) -> dict:
 
 
 # The package as this process imported it: oMLX through its hook's link (unresolved, so a link repointed by `metalscope
-# omlx install` is followed), the ds4 proxy from where it runs.
+# omlx install` is followed), a hosted engine's proxy from where it runs.
 IMPORTED_FROM = Path(__file__).parent
 
 
@@ -175,9 +189,10 @@ def code_stamp(root: Path = IMPORTED_FROM) -> int:
 
 
 _BOOT = code_stamp()
-# What loads the installed code into a running server, by its engine (status ``stale``).
+
+
 def restart(engine: str) -> str:
-    """How to restart the server of ``engine``, to run the metalscope code installed."""
+    """How to restart the server of ``engine``, to run the metalscope code installed (status ``stale``)."""
     return "metalscope omlx restart" if engine == "omlx" else f"metalscope {engine} stop, then metalscope {engine}"
 
 
@@ -185,8 +200,9 @@ def restart(engine: str) -> str:
 def status(request: Request) -> dict:
     """Mode, loaded models, active traces and what tracing costs a step; the backend: its engine, what it can do
     (``caps``, see Backend) and each served model's thinking controls and flags (``chat``; ``edit``: the server takes
-    the dock's one-token edit for it: False without ``edit_at``, left out while the backend does not know); ``stale``:
-    the restart that loads the installed code, when it changed since the server started (code_stamp); else None."""
+    top's one-token edit for it: False without ``edit_at``, left out while the backend does not know); ``stale``:
+    the restart that loads the installed code, when it changed since the server started (code_stamp); else None;
+    ``steers``: the standing steers by model (GET /api/steer); ``watchers``: the live feed's subscribers."""
     backend = _backend(request)
     try:
         chat = backend.chat_formats()
@@ -199,17 +215,20 @@ def status(request: Request) -> dict:
         chat={m: c if "edit_at" in can else dict(c, edit=False) for m, c in chat.items()},
         mode=MANAGER.mode(),
         models=[dict(name=t.name, installed=t.installed, adapter=t.adapter_name,
-                     **({"install_error": t.install_error} if getattr(t, "install_error", None) else {}))
+                     **({"install_error": t.install_error} if t.install_error else {}))
                 for t in MANAGER.loaded()],
         active=len(MANAGER.requests),
+        watchers=MANAGER.hub.watchers(),
         traced_steps=MANAGER.traced_steps,
         bookkeeping_ms_per_step=round(1000 * MANAGER.overhead_s / MANAGER.traced_steps, 3) if MANAGER.traced_steps else None,
+        bookkeeping_s=round(MANAGER.overhead_s, 6),       # the sum: bench reads a measurement's own by difference
         bookkeeping_ms_by_part={k: round(1000 * v / MANAGER.traced_steps, 3) for k, v in MANAGER.phase_s.items()}
         if MANAGER.traced_steps else {},
         traces_dir=str(config.traces_dir()),
         gpu_lock_enforced=bool(backend.gpu_lock_enforced()),
         patches=backend.patches(),
         stale=restart(backend.engine) if code_stamp() != _BOOT else None,
+        steers=MANAGER.standing_steers(),
     )
 
 
@@ -251,7 +270,10 @@ async def live(request: Request, client: str | None = None, experts: bool = Fals
                         yield ": ping\n\n"
                     continue
                 idle = 0
-                yield f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
+                frames = [event.frame()]
+                while not queue.empty() and len(frames) < FLUSH_EVENTS:
+                    frames.append(queue.get_nowait().frame())
+                yield "".join(frames)
         finally:
             MANAGER.hub.unsubscribe(queue)
 
@@ -265,7 +287,7 @@ async def live(request: Request, client: str | None = None, experts: bool = Fals
 @router.get("/api/traces/{trace_id}/routing")
 def reply_routing(trace_id: str, last: int | None = None) -> dict:
     """One saved reply's routing per reply token as the live stream sends it (layout.reply_routing), the last ``last``
-    tokens when given: Pi's dock's experts for a reply traced before the dock asked the stream for routing. Reads the
+    tokens when given: top's experts for a reply traced before it asked the stream for routing. Reads the
     router arrays alone."""
     from . import layout
     entry = _find(trace_id)
@@ -273,52 +295,139 @@ def reply_routing(trace_id: str, last: int | None = None) -> dict:
         raise HTTPException(status_code=400, detail="last must be 1 or more")
     try:
         return layout.reply_routing(entry["path"], last)
-    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:   # missing or corrupt: not a 500
+    except UNREADABLE as exc:
         raise HTTPException(status_code=404, detail=f"no routing saved for this reply: {exc}")
 
 
 REPLIES_MAX = 20
+SESSION_REPLIES_MAX = 100   # of one session (``conversation``): MAP's
+SESSIONS_MAX = 200
+
+
+def _opening(entries: list[dict]) -> set[str]:
+    """The short names of the entries' models whose saved replies open here: loaded here, or with a vocabulary table
+    (models.has_vocab)."""
+    loaded = {config.short_name(n) for n in _loaded()}
+    names = {config.short_name(e.get("model")) for e in entries} - loaded
+    return loaded | {m for m in names if m and models.has_vocab(m)}
+
+
+def _engine_entries(request: Request, engine: str | None) -> tuple[list[dict], set[str]]:
+    """The index's lines of ``engine``'s replies (default: this server's; store.engine_lookup) and _opening's names."""
+    from .store import engine_lookup
+    engine, of = engine or _backend(request).engine, engine_lookup()
+    entries = [e for e in read_index() if of(e) == engine]
+    return entries, _opening(entries)
 
 
 @router.get("/api/replies")
-def replies(last: int = 5) -> dict:
-    """The newest ``last`` saved replies (at most REPLIES_MAX) of the models loaded here whose live events can be
-    rebuilt (the index's ``replay``), automated runs' left out (store.is_automated), oldest first: ``{"replies": [{id,
-    rid, model, conversation, turn, started, n_tokens}]}``; each one's events at /api/traces/{id}/events."""
+def replies(request: Request, last: int = 5, client: str | None = None, conversation: str | None = None,
+            engine: str | None = None) -> dict:
+    """The newest ``last`` saved replies (at most REPLIES_MAX) of ``engine`` (default: this server's) that open here
+    (_engine_entries), or of one session, any engine's that open here (``client`` + ``conversation``, at most
+    SESSION_REPLIES_MAX, _opening), whose live events can be rebuilt (the index's ``replay``), automated runs' left out
+    (store.is_automated), oldest first: ``{"replies": [{id, rid, model, conversation, turn, started, n_tokens}]}``;
+    each one's events at /api/traces/{id}/events."""
     from .store import is_automated
-    if not 1 <= last <= REPLIES_MAX:
-        raise HTTPException(status_code=400, detail=f"last must be 1 to {REPLIES_MAX}")
-    here = {config.short_name(n) for n in _loaded()}
-    picked = [e for e in read_index() if e.get("replay") and config.short_name(e.get("model")) in here
+    most = SESSION_REPLIES_MAX if conversation else REPLIES_MAX
+    if not 1 <= last <= most:
+        raise HTTPException(status_code=400, detail=f"last must be 1 to {most}")
+    if conversation:
+        entries = [e for e in read_index() if (e.get("conversation"), e.get("client")) == (conversation, client)]
+        here = _opening(entries)
+    else:
+        entries, here = _engine_entries(request, engine)
+    picked = [e for e in entries if e.get("replay") and config.short_name(e.get("model")) in here
               and not is_automated(e.get("client"))][:last]
     return dict(replies=[dict(id=e["id"], rid=e.get("rid"), model=e.get("model"), conversation=e.get("conversation"),
                               turn=e.get("turn"), started=e.get("time"), n_tokens=e.get("generated_tokens"))
                          for e in reversed(picked)])
 
 
+@router.get("/api/sessions")
+def sessions(request: Request, last: int = 50, engine: str | None = None) -> dict:
+    """The newest ``last`` chats of ``engine`` (at most SESSIONS_MAX; default: this server's), one a session, from the
+    index alone (store.sessions), newest first: ``{"sessions": [{id, client, title, first, last, turns, replies,
+    written, context, model, live, trace}]}``; ``trace`` its newest reply /api/traces/{id}/events rebuilds here (None:
+    none, or none that opens here, _engine_entries)."""
+    from .store import sessions as by_session
+    if not 1 <= last <= SESSIONS_MAX:
+        raise HTTPException(status_code=400, detail=f"last must be 1 to {SESSIONS_MAX}")
+    running = {(rt.meta.get("client"), rt.meta.get("conversation")) for rt in list(MANAGER.requests.values())}
+    entries, loaded = _engine_entries(request, engine)
+    return dict(sessions=by_session(entries, time.time(), running, loaded)[:last])
+
+
 @router.get("/api/traces/{trace_id}/events")
 def reply_events(trace_id: str, experts: bool = False, lens: bool = False, writes: bool = False,
                  attn: bool = False) -> JSONResponse:
     """One saved reply as the live stream sent it, ``{"events": [start, token ..., end]}`` with the same fields and
-    the same asks as /api/live (livestream.replay; no prefill events): the dock's view of a reply from before it
-    connected. 409 when it cannot be rebuilt: saved without its read-outs, or its model not loaded here (its
-    tokenizer decodes the words). Built in the route's worker thread, its JSON too (returned as a response: nothing is
-    encoded on the event loop, and a long reply's events run to 100 MB and more), reading only the arrays the asks
-    need (store.Trace.opened)."""
+    the same asks as /api/live (livestream.replay; no prefill events): top's view of a reply from before it
+    connected. 409 when it cannot be rebuilt: saved without its read-outs, or its model neither loaded here nor with a
+    vocabulary table (models.saved_reader: the words, the depth). Built in the route's worker thread, its JSON too
+    (returned as a response: nothing is encoded on the event loop, and a long reply's events run to 100 MB and more),
+    reading only the arrays the asks need (store.Trace.opened)."""
     from .livestream import replay
     from .store import Trace
     entry = _find(trace_id)
     if not entry.get("replay"):
-        raise HTTPException(status_code=409, detail="this reply was saved without its read-outs")
-    tracer = _tracer_named(entry.get("model"))
+        raise HTTPException(status_code=409, detail="this reply was saved without its readings")
+    tracer = _tracer_named(entry.get("model")) or (models.saved_reader(entry["model"]) if entry.get("model") else None)
     if tracer is None:
         raise HTTPException(status_code=409, detail=f"that reply is {entry.get('model')}'s, not loaded here")
     try:
         with Trace.opened(entry["path"]) as trace:
             events = replay(trace, tracer, entry["id"], experts, lens, writes, attn)
-    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:   # missing or corrupt: not a 500
+    except UNREADABLE as exc:
         raise HTTPException(status_code=404, detail=f"the reply could not be read: {exc}")
     return JSONResponse(dict(events=events))
+
+
+@router.get("/api/traces/{trace_id}/attn")
+def reply_attn(trace_id: str, lo: int = Query(alias="from"), hi: int = Query(alias="to"), heads: bool = True) -> dict:
+    """Rows ``from``..``to``-1 of a saved reply's attention, at most livestream.ATTN_RANGE_MAX (fewer past its last),
+    each as the live stream's ``attn`` or null where the row holds none: ``{"at": from, "rows": [...]}``; row q is
+    position q's (it chose the token after it). top's prompt rows past the live prompt_attn event's, and an earlier
+    reply's for the text it read (placed). Its records kept inflated for the next range (store.read_rows); ``heads``
+    0 leaves each head's weights (``Hn``, ``Hb``) out. 409 for a reply lacking the conversation's first tokens
+    (``tokens_cut``: its sources are positions its tokens do not start at; replay and placed leave it out too)."""
+    from .livestream import attn_range
+    from .store import meta_fields
+    if lo < 0 or hi <= lo:
+        raise HTTPException(status_code=400, detail="from must be 0 or more and to past it")
+    entry = _find(trace_id)
+    meta = meta_fields(entry["path"], tokens=False)     # parsed once a version: /attn is asked a block at a time
+    if meta is None:
+        raise HTTPException(status_code=404, detail="the reply could not be read: no meta.json with its tokens")
+    if meta["tokens_cut"]:
+        raise HTTPException(status_code=409, detail="that reply lacks the conversation's first tokens")
+    try:
+        return attn_range(entry["path"], lo, hi, meta["heads_from"], heads, not meta["old_entropy"])
+    except UNREADABLE as exc:
+        raise HTTPException(status_code=404, detail=f"the reply could not be read: {exc}")
+
+
+@router.get("/api/traces/{trace_id}/placed")
+def reply_placed(trace_id: str) -> dict:
+    """The saved replies in that one's context (lookup.placed: its client's and conversation's, not ``tokens_cut``,
+    their fed token ids exactly its first ones), by where they start: ``{"replies": [{trace, start, n, read_from}],
+    "read_from"}``, ``read_from`` the first position each read (that one's own last); top's click on an earlier reply's
+    token in the session (one its template rendered again, its prompt's ids exact: ``exact: false`` and ``shift``).
+    ``lenders`` (lookup.lenders: ``[{trace, read_from, to}]``): the traces whose rows stand for the prompt rows before
+    that one's ``read_from`` (/api/traces/{id}/attn of theirs). ``heads_to``: the row from which
+    the trace cap dropped that one's heads (no ``Hb`` from there; meta attn_hw_to, or capped where the cap stopped the
+    whole trace), else null. 409 when it keeps no
+    token ids or lacks the conversation's first."""
+    from .lookup import lenders, placed
+    from .store import meta_fields
+    entry = _find(trace_id)
+    meta = meta_fields(entry["path"])        # each trace's parsed once a version (placed and lenders read the same)
+    if meta is None:
+        raise HTTPException(status_code=409, detail="that reply keeps no token ids")
+    if meta["tokens_cut"]:
+        raise HTTPException(status_code=409, detail="that reply lacks the conversation's first tokens")
+    return dict(replies=placed(entry, meta["tokens"]), read_from=meta["read_from"], lenders=lenders(entry, meta),
+                heads_to=meta["heads_to"])
 
 
 @router.post("/api/lookup")
@@ -327,12 +436,13 @@ async def reply_lookup(body: dict, request: Request) -> dict:
     the last sampled token is not fed, so it has none): ``ids``, ``lp_on``, ``lp_off`` and each pass's top choices
     (``top_ids_on`` …, ``vocab``), measured on the served model at the first ask, then kept beside the trace; where the
     passes are goes to the live feed's ``client`` (lookup.Run). The same ask again while it runs, or with ``again``
-    (Pi's, past its idle timeout), waits for that run and answers as it did, never starting one. ``{trace, ask, stop:
+    (a client's, past its idle timeout), waits for that run and answers as it did, never starting one. ``{trace, ask, stop:
     true}`` calls that ask off, waiting or under way (it is answered 409, nothing kept). 409 when the server cannot (no
     ``lookup``), the reply is another model's or not whole, or a reply, GPU job or lookup is under way (one called off
-    is waited for). The GPU lock is held for both passes."""
+    is waited for). The GPU lock is held for both passes. With ``session`` (top's g), the answer for the whole
+    conversation: the passes from its first token, kept apart (lookup.measure ``session``)."""
     from . import gpulock, lookup
-    trace, ask = str(body.get("trace") or ""), body.get("ask") or None
+    trace, ask, session = str(body.get("trace") or ""), body.get("ask") or None, bool(body.get("session"))
     if ask is not None and not isinstance(ask, str):
         raise HTTPException(status_code=400, detail="ask: text")
     if body.get("stop"):
@@ -343,7 +453,7 @@ async def reply_lookup(body: dict, request: Request) -> dict:
     if was is not None or body.get("again"):
         while was is not None and not was.ended.is_set() and not await request.is_disconnected():
             await asyncio.sleep(0.1)
-        got = await asyncio.to_thread(lookup.cached, entry)
+        got = await asyncio.to_thread(lookup.cached, entry, session)
         if got is not None:
             return got
         failed = was.failed if was is not None else None
@@ -355,14 +465,14 @@ async def reply_lookup(body: dict, request: Request) -> dict:
     try:
         lock = gpulock.GpuLock(gpulock.Holder(lookup.HOLDER))
         try:
-            got = await asyncio.to_thread(lookup.cached, entry)
+            got = await asyncio.to_thread(lookup.cached, entry, session)
             if got is not None:
                 return got
             _require(request, "lookup", "engram inspection needs a served model with an engram")
             tracer = _tracer_named(entry.get("model"))
             if tracer is None:
                 raise HTTPException(status_code=409, detail=f"that reply is {entry.get('model')}'s, not served here")
-            if not getattr(tracer, "lookup", False):
+            if not tracer.lookup:
                 raise HTTPException(status_code=409, detail=f"{tracer.name} has no engram")
             if not (held := await lookup.take(job)):
                 raise HTTPException(status_code=409,
@@ -374,7 +484,7 @@ async def reply_lookup(body: dict, request: Request) -> dict:
                 await lookup.whole(lock.acquire, 1.0)            # cancelled meanwhile, still taken, then let go below
             except gpulock.LockBusy as exc:
                 raise HTTPException(status_code=409, detail=str(exc))
-            return await lookup.measure(entry, tracer, _backend(request).lookup, job)
+            return await lookup.measure(entry, tracer, _backend(request).lookup, job, session)
         except lookup.Refused as exc:
             job.failed = HTTPException(status_code=exc.status, detail=str(exc))
         except lookup.Stopped as exc:
@@ -399,65 +509,65 @@ async def reply_lookup(body: dict, request: Request) -> dict:
 
 @router.get("/api/experts/grid")
 def expert_grid(model: str | None = None, layer: int = 0) -> dict:
-    """Pi's dock's EXPERTS grid for one MoE layer of ``model`` (default: the first loaded): each expert's cell, map
+    """top's EXPERTS grid for one MoE layer of ``model`` (default: the first loaded): each expert's cell, map
     neighbours near each other (layout.expert_grid). Without an expert map (or one
-    that does not read) ``pos`` is null and the dock draws the experts in number order (metalscope experts layout
+    that does not read) ``pos`` is null and top draws the experts in number order (metalscope experts layout
     builds one); a loaded model whose hooks found no MoE layers (its routing rule None) is said to have none."""
     from . import layout
-    name = _pick_model(model)
-    if not name:
-        raise HTTPException(status_code=404, detail="no model loaded or named")
+    name = _model_or_404(model)
     try:
         g = layout.expert_grid(name, layer)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     t = _tracer_named(name)
-    if g["pos"] is None and t is not None and t.installed and getattr(t.capture or t, "routing", None) is None:
+    if g["pos"] is None and t is not None and t.installed and t.routing is None:
         g["note"] = f"{g['model']} has no experts"
     return g
 
 
-def _tally_layer(model: str | None, layer: int, client: str | None):
-    """The tally's layer for the expert routes (tally.layer_view: ``all``, or ``client``'s session) and a token decoder
-    from the model's own tokenizer (a loaded copy of its checkpoint; ``<id>`` without one)."""
+def _tally_layer(model: str | None, layer: int, client: str | None, conversation: str | None = None):
+    """The tally's layer for the expert routes (tally.layer_view: ``all``, or the session of ``client`` and
+    ``conversation``; a client without a conversation: ``all``) and a token decoder from the model's own
+    tokenizer (a loaded copy of its checkpoint, else its vocabulary table: models.saved_reader; ``<id>`` without
+    either)."""
     from . import tally
-    name = _pick_model(model)
-    if not name:
-        raise HTTPException(status_code=404, detail="no model loaded or named")
+    name = _model_or_404(model)
     try:
-        view = tally.layer_view(name, layer, client or None)
+        view = tally.layer_view(name, layer, client or None, conversation or None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     tracer = _tracer_named(name) or next((t for t in MANAGER.loaded()
-                                          if models.checkpoint_of(t.name) == models.checkpoint_of(name)), None)
-    tok = getattr(tracer, "tokenizer", None)
+                                          if models.checkpoint_of(t.name) == models.checkpoint_of(name)), None) \
+        or models.saved_reader(name)
+    tok = tracer.tokenizer if tracer is not None else None
 
     def text(i: int) -> str:
         try:
             return tok.decode([int(i)]) if tok is not None else f"<{i}>"
         except Exception:
             return f"<{i}>"
-    head = dict(model=models.checkpoint_of(name), layer=layer, source="session" if client else "all",
-                tokens=view.N if view else 0, against=view.against if view else None)
+    head = dict(model=models.checkpoint_of(name), layer=layer, source="session" if conversation else "all",
+                tokens=view.N if view else 0, traces=view.traces if view else 0, against=view.against if view else None)
     return view, text, head
 
 
 @router.get("/api/experts/specialists")
-def expert_specialists(layer: int, model: str | None = None, client: str | None = None) -> dict:
-    """The dock's experts' tokens at one MoE layer, from the stored tally (``all``) or ``client``'s session: every
-    expert over the evidence floor (tally.py; one under it is left out), by number, each with its top 3 tokens by
-    lift. Empty without a tally or a session. About 18 KB for 400 experts."""
-    view, text, out = _tally_layer(model, layer, client)
+def expert_specialists(layer: int, model: str | None = None, client: str | None = None, conversation: str | None = None) -> dict:
+    """top's experts' tokens at one MoE layer, from the stored tally (``all``) or a session's (``client`` and
+    ``conversation``): every expert over the evidence floor (tally.py; one under it is
+    left out), by number, each with its top 3 tokens by lift; ``tokens`` and ``traces`` counted. Empty without a tally
+    or a session. About 18 KB for 400 experts."""
+    view, text, out = _tally_layer(model, layer, client, conversation)
     out["experts"] = [dict(e=x, top=[text(t) for t, _, _ in view.tops(x, 3)]) for x in sorted(view.order)] if view else []
     return out
 
 
 @router.get("/api/experts/expert")
-def expert_one(layer: int, e: int, model: str | None = None, client: str | None = None) -> dict:
-    """One expert at one MoE layer, from the tally (``all``) or ``client``'s session: its tokens counted (``n``) and
+def expert_one(layer: int, e: int, model: str | None = None, client: str | None = None, conversation: str | None = None) -> dict:
+    """One expert at one MoE layer, from the tally (``all``) or a session's (as expert_specialists): its tokens counted (``n``) and
     their share of the tokens, its rank of ``ranked`` (null under the evidence floor), its top tokens [text, lift, count] and its
     same-layer overlaps by co-fire lift (each with its top tokens)."""
-    view, text, out = _tally_layer(model, layer, client)
+    view, text, out = _tally_layer(model, layer, client, conversation)
     out["ranked"] = len(view.order) if view else 0
     if not view or not 0 <= e < view.E:
         return dict(out, e=e, n=0, share=0.0, rank=None, top=[], overlaps=[])
@@ -468,7 +578,33 @@ def expert_one(layer: int, e: int, model: str | None = None, client: str | None 
                           for b, lift, co in view.overlaps(e)[:8]])
 
 
-# -- concepts and steering: what Pi's /steer and /scope need
+@router.get("/api/experts/usage")
+def expert_usage(conversation: str | None = None, model: str | None = None, client: str | None = None) -> dict:
+    """top's ROUTING SPREAD AND USAGE over a session (``client`` and ``conversation``): its saved replies' router weight
+    (tally.usage), ``L`` MoE layers by ``E`` experts row-major, ``sum`` base64 of little-endian float32 (each reply
+    token's weights over their sum, summed: a layer's add up to the tokens routed there) and ``hits`` of int32 (the
+    tokens that chose each), over ``tokens`` reply tokens of the trace ``ids`` counted (``replies`` of them): top adds
+    a reply not among them itself. Without a conversation, all chats: the stored tally's (tally.py us .. un), over the
+    replies of the ``traces`` it counts (``replies``: the same number); no ``ids``."""
+    import base64
+    from . import tally
+    name = _model_or_404(model)
+    if conversation:
+        u = tally.usage(name, conversation, client or None)
+        said = dict(replies=len(u.ids), ids=u.ids)
+    else:
+        tally.catch_up(name)
+        st = tally.stored(name)
+        u = st.use if st is not None else tally.Usage()
+        n = len(st.ids) if st is not None else 0
+        said = dict(replies=n, traces=n)
+    L, E = u.sum.shape
+    return dict(model=models.checkpoint_of(name), conversation=conversation, client=client, **said,
+                tokens=u.n, L=L, E=E, sum=base64.b64encode(u.sum.astype("<f4").tobytes()).decode(),
+                hits=base64.b64encode(u.hits.astype("<i4").tobytes()).decode())
+
+
+# -- concepts and steering: what top's steer screen and `:` commands need
 
 
 def _tracer_named(model: str | None):
@@ -482,11 +618,11 @@ def _tracer_named(model: str | None):
 @router.get("/api/concepts")
 def concepts(model: str | None = None) -> dict:
     """Every profiled concept of ``model`` (default: the loaded model that
-    has profiles) with what Pi reads of it (concepts.summarize) and its chat calibration
+    has profiles) with what top reads of it (concepts.summarize) and its chat calibration
     (``calibration``: this served model's, None without one; its default dose is the ``steer`` dose) and who wrote its
     texts (``texts``, one line); also whether steering is
     enabled on the server and ``norms_note``, a warning when the dose units came from few or short traces
-    (steer.norms_note); ``library``: the concepts not learned on it yet (``_library``), what /concept offers to
+    (steer.norms_note); ``library``: the concepts not learned on it yet (``_library``), what concept learn offers to
     learn.
     The profiles are the checkpoint's, the norms and calibrations the served model's (models.py)."""
     from . import concepts as C
@@ -498,18 +634,19 @@ def concepts(model: str | None = None) -> dict:
     items = []
     for p in models.profile_paths(model or ""):
         try:
-            # This served model's chat calibration, if one was made (learn/calibrate.py): its default dose becomes /steer's.
+            # This served model's chat calibration, if one was made (learn/calibrate.py): its default dose becomes steer's.
             cal = C.calibration_of(model or "", p.parent.name)
             prof = json.loads(p.read_text())
             item = C.summarize(prof, cal)
             item["calibration"] = cal
-            where = C.texts_dir(model or "", p.parent.name)    # who wrote its texts, for /concept NAME (not the request)
+            where = C.texts_dir(model or "", p.parent.name)    # who wrote its texts, for concept NAME (not the request)
             item["texts"] = texts_line(where, request=False) if where is not None else None
         except Exception as exc:        # its files malformed (a pulled pack is not checked field by field): said on it
             item = dict(name=p.parent.name, error=str(exc) or type(exc).__name__)
         items.append(item)
     from .steer import norms_note
-    return dict(model=model or "", checkpoint=models.checkpoint_of(model or ""), loaded=[config.short_name(n) for n in loaded], steer_enabled=MANAGER.steer_enabled(),
+    return dict(model=model or "", checkpoint=models.checkpoint_of(model or ""),
+                loaded=[config.short_name(n) for n in loaded], steer_enabled=MANAGER.steer_enabled(),
                 norms_note=norms_note(table), concepts=items, library=_library(model or ""))
 
 
@@ -546,20 +683,6 @@ def _norm_table(tracer):
         return None
 
 
-@router.get("/api/concepts/{name}/replies")
-def concept_replies(name: str, model: str | None = None) -> dict:
-    """One user message answered plain and steered at the default dose, from the concept's last chat calibration
-    (calibrate.sample_replies), for Pi's /concept NAME overview; ``sample`` is None without a fitting calibration or a
-    turn where both answered."""
-    from . import concepts as C
-    from .learn import calibrate as K
-    name = _checked(name, "concept")
-    model = _pick_model(model, prefer=models.profile_paths)
-    cal = C.calibration_of(model or "", name)
-    # The served model's own calibration and its conversations (models.calibration_dir).
-    return dict(sample=K.sample_replies(model, name, cal["default_dose"]) if cal else None)
-
-
 def _served_for(model: str, served: str | None = None) -> str:
     """The served copy whose chat calibrations the steering routes answer for ``model``: ``served`` when it is one of the
     checkpoint's served names; ``model`` itself when it is one; else the first of them with calibrations, else the
@@ -572,7 +695,7 @@ def _served_for(model: str, served: str | None = None) -> str:
 
 
 def _chat(cal: dict | None, served: str, name: str) -> dict | None:
-    """A chat calibration as Pi's Steer page draws it (learn/calibrate.py's calibration.json, the parts it shows), each
+    """A chat calibration as top's steer screen draws it (learn/calibrate.py's calibration.json, the parts it shows), each
     strength and plain with its mean style over the turns graded at it (``style``, from the last grading, the one its
     good replies and mean coherence come from; None without grades). The file is only read."""
     from .learn import calibrate as K
@@ -587,7 +710,7 @@ def _chat(cal: dict | None, served: str, name: str) -> dict | None:
 
 @router.get("/api/steering")
 def steering(model: str | None = None, served: str | None = None) -> dict:
-    """Pi's Steer page: every learned concept of ``model``'s checkpoint (default: the loaded model with profiles) as
+    """top's steer screen: every learned concept of ``model``'s checkpoint (default: the loaded model with profiles) as
     its chat calibration on the served copy ``served`` (``_served_for``; ``chat``, None when it has none that fits
     its profile, ``chat_stale`` when it has one made before the profile changed; each strength with its mean style,
     ``_chat``), with its title and description; calibrated concepts first, by good replies at their dose, then the
@@ -615,7 +738,7 @@ def steering(model: str | None = None, served: str | None = None) -> dict:
 @router.get("/api/steering/{name}/chats")
 def steering_chats(name: str, model: str | None = None, dose: float | None = None) -> dict:
     """One concept's chat calibration conversations on the served copy ``model`` (``_served_for``), plain beside
-    ``dose`` (default: its default dose), with the last grading's grades (calibrate.conversations), for Pi's Steer
+    ``dose`` (default: its default dose), with the last grading's grades (calibrate.conversations), for top's steer
     page. 404 without a calibration that fits the profile, or at a dose it did not try."""
     from . import concepts as C
     from .learn import calibrate as K
@@ -632,10 +755,32 @@ def steering_chats(name: str, model: str | None = None, dose: float | None = Non
                 conversations=K.conversations(copy, name, dose))
 
 
+def _served(request: Request, model: str) -> str:
+    """The served copy a steering route's ``model`` names, as the middleware resolves a request's (``served_model``)."""
+    from .middleware import served_model
+    return served_model(model, _backend(request).resolve_model)
+
+
+@router.get("/api/steer")
+def get_steer(request: Request, model: str | None = None) -> dict:
+    """The switch and the standing steers, ``{enabled, steers: {model: steer}}``; with ``model`` also that model's
+    (``model``, ``steer``: None without one)."""
+    out = dict(enabled=MANAGER.steer_enabled(), steers=MANAGER.standing_steers())
+    if model:
+        name = _checked(config.short_name(_served(request, model)), "model")
+        out.update(model=name, steer=out["steers"].get(name))
+    return out
+
+
 @router.post("/api/steer")
-def set_steer(body: dict) -> dict:
-    """Enable or disable steering on the server (the X-Scope-Steer header is
-    refused while it is off), as `metalscope steering on|off` does."""
+def set_steer(request: Request, body: dict) -> dict:
+    """``{enabled}``: enable or disable steering on the server (the X-Scope-Steer header is refused while it is off),
+    as `metalscope steering on|off` does. ``{model, steer}``: set ``model``'s standing steer, the one its requests
+    without the header run under (the middleware), in memory until the server stops or (oMLX) the model unloads;
+    ``steer`` is the header's text, checked and given its defaults as the header would be (a 400 with the header's
+    refusal), and turns steering on; empty or null clears it."""
+    if "model" in body or "steer" in body:
+        return _set_standing(request, body)
     enabled = body.get("enabled")
     if not isinstance(enabled, bool):
         raise HTTPException(status_code=400, detail="enabled must be true or false")
@@ -643,14 +788,33 @@ def set_steer(body: dict) -> dict:
     return dict(steer_enabled=MANAGER.steer_enabled())
 
 
+def _set_standing(request: Request, body: dict) -> dict:
+    from .middleware import Refused, checked_steer
+    model, text = body.get("model"), body.get("steer")
+    if not isinstance(model, str) or not model or not (text is None or isinstance(text, str)):
+        raise HTTPException(status_code=400, detail="model and steer (the X-Scope-Steer header's text; empty clears it) are required")
+    served, text = _served(request, model), (text or "").strip()
+    if text:
+        try:
+            text = checked_steer(config.STEER_HEADER, text, served).header
+        except Refused as exc:      # no header here: the refusal without the header path's "bad ... header: "
+            raise HTTPException(status_code=400, detail=str(exc).removeprefix(f"bad {config.STEER_HEADER} header: "))
+        if not MANAGER.steer_enabled():
+            config.save_settings(steer=True)
+    name = _checked(config.short_name(served), "model")
+    steers = MANAGER.set_standing(name, text or None)
+    return dict(enabled=MANAGER.steer_enabled(), model=name, steer=text or None, steers=steers)
+
+
 @router.post("/api/steer/words")
 def steer_from_words(body: dict) -> dict:
-    """A word vector for the dock's one-token edit (the only steer a word takes:
+    """A word vector for top's one-token edit (the only steer a word takes:
     steer.WORD_EDIT_ONLY): the Jacobian-lens direction of the words' tokens
     (vectors.from_lens) on the loaded model, saved under ``name`` so the edit's
-    header can use it; ``ids`` (one a word): the tokens themselves, as the dock
+    header can use it; ``ids`` (one a word): the tokens themselves, as top
     shows them. The response gives the edit band (a removal's layers, a swap
-    pushing at its middle: ``_edit_band``) and the words cut to their first token. A plain
+    pushing at its middle: the tracer's ``edit_band``, the workspace band or Inkling 2's last block's
+    visits); a word of more than one token, a 400 (``cut``: always empty). A plain
     ``def``: FastAPI runs it in the threadpool, off the event loop that serves
     the live stream. The lens is the tracer's, never one loaded for the call
     (gigabytes): without one yet, the tracer installs as a steered request
@@ -671,7 +835,7 @@ def steer_from_words(body: dict) -> dict:
     if tracer is None:
         raise HTTPException(status_code=404, detail=f"model {body.get('model')!r} is not loaded")
     if C.shipped_dir(str(name)) or C.definition(str(name)) or C.texts_dir(tracer.name, str(name)):
-        raise HTTPException(status_code=409, detail=f"{name!r} is a concept: learn it (/concept learn {name} ...) and steer it by name")
+        raise HTTPException(status_code=409, detail=f"{name!r} is a concept: learn it (concept learn {name} ...) and steer it by name")
     if models.profile_path(tracer.name, str(name)).exists():
         raise HTTPException(status_code=409, detail=f"{name!r} has a stored profile: its vector is the profiled direction")
     if tracer.lens is None:
@@ -679,27 +843,18 @@ def steer_from_words(body: dict) -> dict:
             tracer.install(MANAGER)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
-    setup = tracer.lens                                             # once: /jlens use may swap it meanwhile
+    setup = tracer.lens                                             # once: jlens use may swap it meanwhile
     if setup is None:
-        raise HTTPException(status_code=400, detail=f"no Jacobian lens for {config.short_name(tracer.name)}")
+        raise HTTPException(status_code=400, detail=f"no J-lens for {config.short_name(tracer.name)}")
     try:
         vec = vectors.from_lens(tracer.unembed, tracer.tokenizer, tracer.name, str(name), [str(w) for w in words],
-                                lens=setup.lens, ids=ids, columns=getattr(tracer, "lens_columns", None))
+                                lens=setup.lens, ids=ids, columns=tracer.lens_columns)
     except (ValueError, OverflowError) as exc:                      # OverflowError: an id no tokenizer has
         raise HTTPException(status_code=400, detail=str(exc))
     vectors.save_vector(tracer.name, vec)
     layers = vec.layers
     return dict(name=vec.name, model=config.short_name(tracer.name), layers=layers, words=vec.meta.get("words"),
-                cut=vec.meta["cut"], band=_edit_band(tracer))
-
-
-def _edit_band(tracer) -> tuple[int, int]:
-    """The layers a word removal (the dock's edit) projects over on ``tracer``'s model (a swap pushes at
-    its middle: Pi's pushLayer): the words route's ``band``, the lens steps' ``edit_band``. The workspace band, or the
-    adapter's (ModelTracer.edit_band; Inkling 2: the last block's visits, 42-46 of 48)."""
-    from . import jlens
-    own = getattr(tracer, "edit_band", None)                        # HostedTracer has none: the workspace band
-    return own() if own else jlens.workspace_band(tracer.n_layers)
+                cut=vec.meta["cut"], band=tracer.edit_band())
 
 
 # -- the GPU jobs (learn/) and the J-lens
@@ -723,8 +878,8 @@ async def _off_loop(fn: Callable, *args, status: int = 409, errors=(ValueError,)
 
 
 def _served_here(request: Request, model: str) -> str:
-    """``model``, when this server serves it (its ``chat_formats``: oMLX's every model, loaded or not; the ds4
-    proxy's own); else 409 saying how to start it. A server that cannot list its models lets it through."""
+    """``model``, when this server serves it (its ``chat_formats``: oMLX's every model, loaded or not; a hosted
+    engine's proxy, its own); else 409 saying how to start it. A server that cannot list its models lets it through."""
     from . import client
     try:
         here = {config.short_name(m) for m in _backend(request).chat_formats()}
@@ -746,55 +901,19 @@ def _self_url(request: Request) -> str:
 
 
 def _needs_load_copy(request: Request, what: str) -> None:
-    """A job that loads its own MLX copy of the model and unloads the served one (the J-lens's learn) needs a backend that can unload it (``load_copy``)."""
+    """A job that loads its own MLX copy of the model and unloads the served one (the J-lens's learn) needs a backend
+    that can unload it (``load_copy``)."""
     _require(request, "load_copy", f"{what} unloads the served model and loads its own copy in a GPU job")
-
-
-def _job_calibration(j: dict) -> dict | None:
-    """A job's chat calibration in brief (its default dose, its good replies of how many), version 4; None without
-    one."""
-    cal = (j.get("result") or {}).get("calibration")
-    if not isinstance(cal, dict) or cal.get("error") or cal.get("version") != models.CALIBRATION_VERSION:
-        return None
-    return {k: cal.get(k) for k in ("default_dose", "good", "turns")}
-
-
-def _job_fit(j: dict) -> dict | None:
-    """A lens fit in brief: windows fitted and the last held-out hit@10, J-lens and logit lens; None for other jobs."""
-    if j.get("kind") != "lens-learn":
-        return None
-    r, w = j.get("result") or {}, j.get("fit") or {}
-    h = r.get("heldout") or {}
-    return dict(windows=r.get("windows", w.get("n")), hit10=h.get("hit10", w.get("hit10")),
-                logit_hit10=h.get("logit_hit10", w.get("logit_hit10")), lens=r.get("lens", w.get("lens")))
 
 
 @router.get("/api/jobs")
 def jobs() -> dict:
-    """Every GPU job Pi or the command line started (``learn/state.py``; ``kind``
-    tells them apart: learn, calibrate, lens-learn), for Pi's /scope jobs and its widget:
-    ``latest`` (the newest job's full state: kind, phase, progress, eta, log
-    tail, and when done its result), ``jobs`` (the last ten, briefly; a learn
-    job's ``steerable`` (False: it stopped early), a calibration's (a learn job's too) ``calibration``, a lens fit's ``fit``:
-    its windows and held-out hit@10; None for the other kinds) and ``gpu``
-    (who holds the GPU lock now, with its message; None when free)."""
-    from dataclasses import asdict
-    from . import gpulock
+    """For top's job widget: ``latest``, the state (``learn/state.py``) of the newest job top or the command line
+    started, None without one: its ``kind`` (learn, calibrate, lens-learn), phase, progress, eta, log tail, and when
+    done its result."""
     from .learn import state
     jobs = [j for j in state.list_jobs() if j.get("job") and j.get("kind")]     # a damaged state: that job left out
-    holder = gpulock.held()
-    brief = [dict(job=j["job"], kind=j["kind"], name=j.get("name"), phase=j.get("phase"), outcome=j.get("outcome"),
-                  started=j.get("started"), steerable=(j.get("result") or {}).get("steerable"),
-                  calibration=_job_calibration(j), fit=_job_fit(j)) for j in jobs[-10:]]
-    return dict(latest=jobs[-1] if jobs else None, jobs=brief,
-                gpu=dict(asdict(holder), message=holder.message()) if holder else None)
-
-
-@router.post("/api/jobs/{job}/seen")
-async def job_seen(job: str) -> dict:
-    """Its result was shown."""
-    from .learn import state
-    return dict(seen=await _off_loop(state.mark_seen, job, status=400))
+    return dict(latest=jobs[-1] if jobs else None)
 
 
 @router.post("/api/jobs/{job}/cancel")
@@ -806,20 +925,17 @@ async def job_cancel(job: str) -> dict:
 
 @router.get("/api/lens")
 def lens_status(model: str | None = None) -> dict:
-    """Pi's /jlens: the model's Jacobian lens from its files (``jlens.status``): installed or not and where, its
+    """The model's Jacobian lens from its files (``jlens.status``; top's ``:jlens``): installed or not and where, its
     source, the other lenses ranked. ``model``: default the loaded model. 404 with no model loaded or named."""
     from . import jlens
-    model = _pick_model(model)
-    if not model:
-        raise HTTPException(status_code=404, detail="no model loaded or named")
-    return jlens.status(model)
+    return jlens.status(_model_or_404(model))
 
 
 LENS_SPEED_REPLIES = 5     # a lens step's speed: the mean of this model's last replies read at it
 
 
 def _lens_tracer(model: str | None):
-    """The tracer the lens steps are for: 409 without it, as /api/steer/words answers without a model loaded (Pi reads
+    """The tracer the lens steps are for: 409 without it, as /api/steer/words answers without a model loaded (top reads
     a 404 here as a server without this route), and 409 with the install error on a model the hooks cannot read."""
     tracer = _tracer_named(_pick_model(model))
     if tracer is None:
@@ -831,35 +947,32 @@ def _lens_tracer(model: str | None):
     return tracer
 
 
-def _lens_layers(model: str | None) -> dict:
-    """LENS's - + in the dock: the step the next traced reply reads the lenses at (``at``; -1 none, the lenses off)
+@router.get("/api/lens/layers")
+def lens_layers(model: str | None = None) -> dict:
+    """LENS's - + in top: the step the next traced reply reads the lenses at (``at``; -1 none, the lenses off)
     and, a step each, fewest first: its name (``name``: small, medium, large), how many layers it reads (``n``, the
     J-lens's where there is one), every layer either lens reads (``layers``), and the decode speed of this model's last
     unsteered replies read at it on this server (``tps``, tok/s, over ``replies``; None without one): at its name and as
-    many layers (a reply saved without the count, or read at the sizes before, is not this size's). With a J-lens (Inkling 2's too), ``edit_band``: where the
-    dock's word edit acts (``_edit_band``), shown before it is sent."""
+    many layers (a reply saved without the count, or read at the sizes before, is not this size's). With a J-lens
+    (Inkling 2's too), ``edit_band``: where top's word edit acts (the tracer's), shown before it is sent."""
     tracer = _lens_tracer(model)
     short = config.short_name(tracer.name)
     seen = [e for e in read_index() if e.get("model") == short and not e.get("steer") and e.get("decode_tps")]   # newest first
     out = []
     for i, (jl, logit) in enumerate(tracer.lens_steps()):
         n = len(jl or logit)
-        last = [e["decode_tps"] for e in seen if e.get("lens_step") == config.lens_name(i) and e.get("lens_layers") == n][:LENS_SPEED_REPLIES]
+        last = [e["decode_tps"] for e in seen
+                if e.get("lens_step") == config.lens_name(i) and e.get("lens_layers") == n][:LENS_SPEED_REPLIES]
         out.append(dict(name=config.lens_name(i), n=n, layers=sorted({*jl, *logit}),
                         tps=round(sum(last) / len(last), 1) if last else None, replies=len(last)))
     return dict(model=short, at=MANAGER.lens_step(), steps=out,
-                **({"edit_band": list(_edit_band(tracer))} if tracer.lens is not None else {}))
-
-
-@router.get("/api/lens/layers")
-def lens_layers(model: str | None = None) -> dict:
-    return _lens_layers(model)
+                **({"edit_band": list(tracer.edit_band())} if tracer.lens is not None else {}))
 
 
 @router.post("/api/lens/layers")
 def set_lens_layers(body: dict) -> dict:
     """Read the lenses at step ``{step}`` (0 the fewest layers; -1 none, the lenses off) from the next traced reply on:
-    settings' lens_step, for every model; LENS's - + in the dock. What GET answers then; 409 without the model loaded,
+    settings' lens_step, for every model; LENS's - + in top. What GET answers then; 409 without the model loaded,
     nothing saved."""
     _lens_tracer(body.get("model"))
     if not config.lens_step_ok(step := body.get("step")):
@@ -868,18 +981,19 @@ def set_lens_layers(body: dict) -> dict:
         config.save_settings(lens_step=config.lens_name(step))
     except ValueError as exc:                     # another setting invalid (edited by hand): said, not a 500
         raise HTTPException(status_code=400, detail=str(exc))
-    return _lens_layers(body.get("model"))
+    return lens_layers(body.get("model"))
 
 
 @router.get("/api/lens/learn")
 async def lens_learn_plan(request: Request, model: str | None = None, until: str | None = None,
                           windows: int | None = None, path: str | None = None) -> dict:
-    """What ``/jlens learn`` would do, for Pi's confirm text (``lens_learn_plan``): the deadline, the memory it waits
-    for, the estimated minutes a window and windows by the deadline (from the served checkpoint's config), the corpus,
-    whether an earlier fit resumes, the lens directory. 400 for a bad time, count or path; 409 with no model."""
+    """What ``jlens learn`` would do, for a client's confirm text (``lens_learn_plan``; top's ``:jlens learn``): the
+    deadline, the memory it waits for, the estimated minutes a window and windows by the deadline (from the served
+    checkpoint's config), the corpus, whether an earlier fit resumes, the lens directory. 400 for a bad time, count or
+    path; 409 with no model."""
     from .learn import command, spawn
     name = _served_here(request, _job_model(model, "learn a lens for"))
-    _needs_load_copy(request, "/jlens learn")
+    _needs_load_copy(request, "jlens learn")
     path_ = await asyncio.to_thread(command.model_path_for, name)
     return await _off_loop(spawn.lens_learn_plan, name, path_, until, windows, path, status=400)
 
@@ -887,11 +1001,12 @@ async def lens_learn_plan(request: Request, model: str | None = None, until: str
 @router.post("/api/lens/learn")
 async def lens_learn(body: dict, request: Request) -> dict:
     """Start a lens-learn job for ``{model?, path?, until?, windows?, fresh?}`` (model: default the loaded model): it
-    unloads the model until the deadline, so Pi asks first. 409 with the reason when it cannot start."""
+    unloads the model until the deadline, so a client asks first (``jlens learn`` starts the job itself). 409 with the
+    reason when it cannot start."""
     from .learn import spawn
     model = _served_here(request, _job_model(body.get("model"), "learn a lens for"))
     windows = body.get("windows")
-    _needs_load_copy(request, "/jlens learn")
+    _needs_load_copy(request, "jlens learn")
     # A bad window count is a 409 too: it is read in the thread.
     return await _off_loop(lambda: spawn.lens_learn(model, body.get("path") or None, body.get("until") or None,
                                                     int(windows) if windows else None, bool(body.get("fresh"))),
@@ -901,10 +1016,10 @@ async def lens_learn(body: dict, request: Request) -> dict:
 @router.post("/api/lens/use")
 async def lens_use(body: dict) -> dict:
     """Make lens ``{name}`` the J-lens of the model's checkpoint (``jlens.use``: checkpoint.json records it, for every
-    served name of the checkpoint; ``logit``: the logit lens); what changed. A loaded model with its hooks installed reads the new lens from its next forward
-    (``ModelTracer.refresh_lens``); ``live`` is the lens it now reads, which differs from ``lens`` only when that one
-    failed to load (the server log says why); None when the hooks are not installed (they read it when tracing
-    starts). 409 for an unknown lens or no model."""
+    served name of the checkpoint; ``logit``: the logit lens); what changed. A loaded model with its hooks installed
+    reads the new lens from its next forward (``ModelTracer.refresh_lens``); ``live`` is the lens it now reads, which
+    differs from ``lens`` only when that one failed to load (the server log says why); None when the hooks are not
+    installed (they read it when tracing starts). 409 for an unknown lens or no model."""
     from . import jlens
     model = _job_model(body.get("model"), "give a lens")
     out = await _off_loop(jlens.use, str(body.get("name") or ""), model)
@@ -926,14 +1041,14 @@ async def _relens(model: str) -> str | None:
 
 @router.get("/api/model/link")
 def model_link_offer(request: Request, model: str | None = None) -> dict:
-    """The dock's link offer for ``model`` (default the loaded model; one this server serves): models.link_offer,
+    """top's link offer for ``model`` (default the loaded model; one this server serves): models.link_offer,
     the same-shape models with data it could be a copy of. 409 with no model."""
     return models.link_offer(_served_here(request, _job_model(model, "link")))
 
 
 @router.post("/api/model/link")
 async def model_link(body: dict, request: Request) -> dict:
-    """``model link`` for ``{model?, checkpoint}`` from the dock: only one of the offer's candidates (the command
+    """``model link`` for ``{model?, checkpoint}`` from top: only one of the offer's candidates (the command
     line links anything else). Once linked it answers 200 with what the model's checkpoint now holds and the J-lens
     it reads (``lens``, None for the logit lens): a loaded model reads it again now (``_relens``), its vectors and
     concepts at the next request. When that re-read raises, or reads no lens though the checkpoint has one, ``lens``
@@ -960,9 +1075,9 @@ async def model_link(body: dict, request: Request) -> dict:
         why = f"{type(exc).__name__}: {exc}"
         raise HTTPException(status_code=500, detail=f"the link may have stopped part way: {why}; run it again to finish it"
                             if started else f"nothing was linked: {why}")
-    out = dict(model=model, checkpoint=ckpt, concepts=models.concept_count(model), lenses=len(jlens.lens_dirs(model)),
-               lens=None, note=None)
-    later = "J-lens loads at the next model load"     # under Pi's "linked to ...", on two lines of its narrowest column
+    out = dict(model=model, checkpoint=ckpt, concepts=len(models.profile_paths(model)),
+               lenses=len(jlens.lens_dirs(model)), lens=None, note=None)
+    later = "J-lens loads at the next model load"     # under top's "linked to ...", on two lines of its narrowest column
     try:
         live, lens = await _relens(model), jlens.find_for(model)
         if live == jlens.LOGIT and lens is not None:
@@ -977,7 +1092,7 @@ async def model_link(body: dict, request: Request) -> dict:
 @router.get("/api/concept/learn")
 def concept_learn_plan(request: Request, name: str, model: str | None = None, corpus: str | None = None,
                        description: str | None = None) -> dict:
-    """What ``/concept learn NAME [--corpus DIR]`` would do (learn.plan.learn_plan, the start's own checks), for Pi's
+    """What ``concept learn NAME [--corpus DIR]`` would do (learn.plan.learn_plan, the start's own checks), for top's
     confirm text: where NAME's texts come from (``source``) and who wrote existing ones, or why
     it cannot be learned here (with ``corpus``, also why DIR's texts cannot be used; with ``description``, also a
     blank one; on a server that cannot learn, the start's 409), and its notes. The texts themselves stay out."""
@@ -990,7 +1105,7 @@ def concept_learn_plan(request: Request, name: str, model: str | None = None, co
     return plan
 
 
-NO_LEARN = "/concept learn measures the model on its own copy or where it is served; not available on this server"
+NO_LEARN = "concept learn measures the model on its own copy or where it is served; not available on this server"
 
 
 def _learn_engine(backend) -> str | None:
@@ -1007,7 +1122,7 @@ async def concept_learn(body: dict, request: Request) -> dict:
     needed for a library concept, or with corpus,
     a directory of texts written elsewhere). On a ``load_copy`` server
     it unloads that model for the GPU part; on a ``measure_served`` one (a hosted engine: ds4, llama) it
-    measures the served model and chat is refused meanwhile; so Pi asks before
+    measures the served model and chat is refused meanwhile; so top asks before
     calling this. 409 with the reason when it cannot start."""
     from .learn import spawn
     model = _served_here(request, _job_model(body.get("model"), "learn with", prefer=models.profile_paths))
@@ -1030,7 +1145,7 @@ async def concept_calibrate(body: dict, request: Request) -> dict:
     if not str(body.get("name") or "").strip():
         raise HTTPException(status_code=400, detail="name the concept to calibrate")
     _served_here(request, model)
-    # The job asks this server (oMLX's or the ds4 proxy's), whichever started it.
+    # The job asks this server (oMLX's or a hosted engine's proxy), whichever started it.
     return await _off_loop(spawn.calibrate, str(body["name"]), model, _self_url(request))
 
 

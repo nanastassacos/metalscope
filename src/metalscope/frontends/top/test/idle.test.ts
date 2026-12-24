@@ -49,7 +49,7 @@ const ev = (i: number): TokenEvent => ({ i, id: 1, text: " Hi", p: 0.9, entropy:
 
 function idleDock(rows: number, live: Partial<Live> = {}) {
 	const tui = { terminal: { rows }, renders: 0, requestRender() { tui.renders++; } };
-	const host = { live: { base: "http://h", clientId: "me", level: "on", connected: true, ...live } as Live, captions: false, close() {}, unfocus() {} };
+	const host = { live: { base: "http://h", clientId: "me", level: "on", connected: true, ...live } as Live, captions: false };
 	return { d: new Dock(tui, piTheme, host), tui, live: host.live };
 }
 
@@ -60,7 +60,7 @@ test("idle: the scene at 104x75 and 104x51, centred under the header and its rul
 		assert.equal(out.length, rows);
 		for (const l of out) assert.equal(visibleWidth(l), 104, `${rows}: ${plain(l)}`);
 		const t = text(out);
-		assert.equal(t[0], "◆ trace", "the header alone: the status is under the scene");
+		assert.equal(t[0], "◆ metalscope", "the header alone: the status is under the scene");
 		assert.match(t[1], /^─{101}$/);
 		// Frame 0, centred across; the caption right under its 11 lines; as many lines above (under the rule) as below
 		// the caption (over the key line), give or take one.
@@ -72,7 +72,7 @@ test("idle: the scene at 104x75 and 104x51, centred under the header and its rul
 		assert.ok(Math.abs(top - bottom) <= 1, `${rows}: ${top} above, ${bottom} below`);
 		assert.ok(t.slice(2, capAt - IDLE_LINES).every((l) => l === ""), "blank above the scene");
 		assert.equal(t.filter((l) => /waiting for a reply/.test(l)).length, 1, "the status once");
-		assert.match(t[rows - 1], /ctrl\+\\ steps in: 6 steer · \/scope help dock/);
+		assert.equal(t[rows - 1].trim(), "m mini", "the key line");
 		// Horizontally: the caption's centre and the scene's within a column of the middle.
 		const lead = (l: string) => l.length - l.trimStart().length;
 		assert.ok(Math.abs(lead(t[capAt]) * 2 + "waiting for a reply".length - 101) <= 1);
@@ -97,7 +97,7 @@ test("idle: while the prompt is read (no token yet) the scene stays, saying so; 
 });
 
 test("idle: not when the dock is too small (its one line, or the mini dock, instead), the server not answering or tracing off: what it says today", () => {
-	const small = /dock too small: needs/;
+	const small = /board too small: needs/;
 	for (const [rows, width, shown, line] of [[23, 44, true, false], [22, 44, false, false], [23, 43, false, true]] as const) {
 		const { d } = idleDock(rows);
 		const out = d.render(width);
@@ -114,7 +114,7 @@ test("idle: not when the dock is too small (its one line, or the mini dock, inst
 	assert.equal(gone.d["idle"], undefined);
 	const off = idleDock(75, { level: "off" });
 	assert.ok(!scene(off.d.render(104)));
-	assert.match(text(off.d.render(104))[0], /◆ trace {2}off · waiting for a reply/);
+	assert.match(text(off.d.render(104))[0], /◆ metalscope {2}tracing off · waiting for a reply/);
 	assert.equal(off.d["idle"], undefined);
 	// The mini dock keeps its own line.
 	const mini = idleDock(75);
@@ -134,7 +134,7 @@ test("idle: a frame every IDLE_MS from frame 0, looping; stopped by the first to
 			assert.equal(d["idle"]!.i, k % IDLE_FRAMES);
 			assert.ok(shows(k % IDLE_FRAMES), `frame ${k % IDLE_FRAMES}`);
 		}
-		// Not drawn for a tick (Pi hides the dock): the next tick stops it; drawn again, from frame 0.
+		// Not drawn for a tick (the dock hidden): the next tick stops it; drawn again, from frame 0.
 		mock.timers.tick(IDLE_MS);
 		const asked = tui.renders;
 		mock.timers.tick(IDLE_MS * 3);

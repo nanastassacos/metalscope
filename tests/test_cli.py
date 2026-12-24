@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from metalscope import cli, config, doctor as D
+from metalscope import cli, config, doctor as D, hosted
 from metalscope.engines import mlx
 from metalscope.omlx import install as omlx_install
 from tests.helpers import fake_profile
@@ -27,7 +27,7 @@ def home(tmp_path, monkeypatch):
 def test_an_empty_metalscope_home_counts_as_unset(home, monkeypatch):
     from metalscope import config
     assert config.home() == home
-    monkeypatch.setenv("METALSCOPE_HOME", "")                    # as Pi reads it (backends.ts metalscopeHome)
+    monkeypatch.setenv("METALSCOPE_HOME", "")
     assert config.home() == Path.home() / ".metalscope"
 
 
@@ -68,16 +68,16 @@ def test_concept_list_shows_shipped_concepts(home, capsys):
     assert lines[i + 1].strip() == "texts: hand-written by Claude Fable 5.1 (2026-10-05)"
 
 
-def test_concept_list_ignores_an_old_status_block(home, capsys):
+def test_concept_list_shows_a_models_own_texts_on_that_model_only(home, capsys):
     import json
     from metalscope import models
     d = models.concept_dir("tiny", "toy")               # the model's own texts
     d.mkdir(parents=True)
     (d / "pos.txt").write_text("a\nb")
     (d / "neg.txt").write_text("c\nd")
-    (d / "concept.json").write_text(json.dumps(dict(title="Toy", description="t", status=dict(decision="drop", reason="no", date="2026-10-06"))))
+    (d / "concept.json").write_text(json.dumps(dict(title="Toy", description="t")))
     rows = {line.split()[0]: line for line in run(capsys, "concept", "list", "tiny").splitlines()[1:]}
-    assert "toy" in rows and " drop " not in rows["toy"]
+    assert "toy" in rows
     assert "toy" not in run(capsys, "concept", "list")          # another model's texts are not the library's
 
 
@@ -86,7 +86,7 @@ def test_concept_show_prints_the_stored_profile(home, capsys):
     out = run(capsys, "concept", "show", "toy", "tiny")
     assert out.startswith("Toy on tiny: 3 vs 3 texts, mean position")
     assert "writer: first layer that is significant (p < 0.01) L0" in out
-    assert "reader: L1 at strength 0.5" in out
+    assert "reader: L1 at dose 0.5" in out
     assert f"  folder {home / 'models' / 'tiny' / 'concepts' / 'toy'}" in out
     assert "  texts: none on this model\n" in out
     assert "bar" not in out and "hold" not in out
@@ -111,11 +111,11 @@ def test_concept_delete_moves_the_checkpoints_folder_to_the_trash(home, capsys, 
     # The prompt names the checkpoint and every served copy whose calibration goes.
     assert asked == ["y deletes toy on tiny (its texts, vector, profile, calibrations on tiny, tiny-ds4)? [y/N] "]
     assert where.is_dir()
-    monkeypatch.setattr(state, "busy_with", lambda c: "a job is running: calibrating toy (/scope jobs)")
+    monkeypatch.setattr(state, "busy_with", lambda c: "a job is running: calibrating toy (metalscope jobs)")
     with pytest.raises(SystemExit, match="calibrating toy"):
         cli.main(["concept", "delete", "toy", "tiny", "--yes"])
     # A job that starts while it asks: checked again after the answer, nothing moved.
-    jobs = iter([None, "a job is running: learning toy (/scope jobs)"])
+    jobs = iter([None, "a job is running: learning toy (metalscope jobs)"])
     monkeypatch.setattr(state, "busy_with", lambda c: next(jobs))
     monkeypatch.setattr("builtins.input", lambda q: "y")
     with pytest.raises(SystemExit, match="learning toy"):
@@ -213,7 +213,7 @@ def test_concept_delete_refuses_a_name_that_is_not_one_folder(home):
 
 
 def test_a_bare_name_in_the_steer_header_takes_the_calibrated_dose(home):
-    # X-Scope-Steer: toy steers at what /steer toy would: the calibration's dose at its layer; none calibrated is a 400.
+    # X-Scope-Steer: toy steers at what steer toy would: the calibration's dose at its layer; none calibrated is a 400.
     import json
     import pytest
     from metalscope import models, steer
@@ -221,7 +221,7 @@ def test_a_bare_name_in_the_steer_header_takes_the_calibrated_dose(home):
     with pytest.raises(ValueError, match="no calibrated dose on tiny"):
         steer.with_defaults(steer.parse_header("toy"), "tiny")
     prof = models.profile_path("tiny", "toy")
-    cal = dict(version=4, default_dose=0.3, good=15, turns=18, layer=1, profile_mtime=prof.stat().st_mtime)
+    cal = dict(version=4, default_dose=0.3, good=15, turns=18, layer=1, norms=None, profile_mtime=prof.stat().st_mtime)
     models.calibration_path("tiny", "toy").parent.mkdir(parents=True)
     models.calibration_path("tiny", "toy").write_text(json.dumps(cal))
     spec = steer.with_defaults(steer.parse_header("toy;positions=decode"), "tiny")
@@ -237,7 +237,7 @@ def test_concept_show_and_list_give_the_served_names_calibration(home, capsys):
     fake_profile(home)
     models.link("tiny-ds4", "tiny")
     prof = models.profile_path("tiny", "toy")
-    cal = dict(version=4, default_dose=0.3, good=6, turns=18, layer=1, profile_mtime=prof.stat().st_mtime)
+    cal = dict(version=4, default_dose=0.3, good=6, turns=18, layer=1, norms=None, profile_mtime=prof.stat().st_mtime)
     models.calibration_path("tiny-ds4", "toy").parent.mkdir(parents=True)
     models.calibration_path("tiny-ds4", "toy").write_text(json.dumps(cal))
     said = "6/18 good @0.3"
@@ -247,9 +247,7 @@ def test_concept_show_and_list_give_the_served_names_calibration(home, capsys):
     out = run(capsys, "concept", "show", "toy", "tiny-ds4")
     assert f"in chat on tiny-ds4: {said} (" in out and "in chat on tiny:" not in out
     models.calibration_path("tiny-ds4", "toy").write_text(json.dumps(dict(cal, profile_mtime=1.0)))
-    assert "in chat on tiny-ds4: out of date (the profile or the dose units changed after it)" in run(capsys, "concept", "show", "toy", "tiny-ds4")
-    models.calibration_path("tiny-ds4", "toy").write_text(json.dumps(dict(cal, version=3)))     # an older one: none
-    assert "in chat on tiny-ds4: not calibrated (" in run(capsys, "concept", "show", "toy", "tiny-ds4")
+    assert "in chat on tiny-ds4: out of date (the profile or the norms changed after it)" in run(capsys, "concept", "show", "toy", "tiny-ds4")
     models.calibration_path("tiny-ds4", "toy").write_text(json.dumps(cal))
     d = models.concept_dir("tiny", "toy")                          # its texts, on the model
     (d / "concept.json").write_text(json.dumps(dict(title="Toy", description="t")))
@@ -385,11 +383,8 @@ def run_doctor(capsys) -> str:
 
 
 def test_doctor_says_where_the_startup_hook_points(home, tmp_path, monkeypatch, capsys):
-    site = tmp_path / "site"
-    site.mkdir()
-    monkeypatch.setattr(omlx_install, "user_site", lambda app: site)
     monkeypatch.setattr(D.client, "candidates", lambda: ["http://127.0.0.1:1"])
-    def no_process(*a, **k):                                       # no oMLX app, no Pi
+    def no_process(*a, **k):                                       # no oMLX app, no pi
         raise OSError("not here")
     monkeypatch.setattr(D.subprocess, "run", no_process)
     monkeypatch.setattr(D.client.urllib.request, "urlopen", no_process)
@@ -397,7 +392,7 @@ def test_doctor_says_where_the_startup_hook_points(home, tmp_path, monkeypatch, 
     hook = omlx_install.hook_dir()
     hook.mkdir(parents=True)
     (hook / "metalscope").symlink_to(omlx_install.PACKAGE)
-    (site / omlx_install.PTH_NAME).write_text(omlx_install.pth_text(omlx_install.DEFAULT_APP))
+    (hook / omlx_install.SITE_NAME).write_text(omlx_install.site_text(omlx_install.DEFAULT_APP))
     out = run_doctor(capsys)
     assert f"  · imports   {omlx_install.PACKAGE}\n" in out and "not this metalscope" not in out
     assert "does not run" not in out and "✗" not in out.replace("✗ app", "")
@@ -408,9 +403,9 @@ def test_doctor_says_where_the_startup_hook_points(home, tmp_path, monkeypatch, 
     out = run_doctor(capsys)
     assert f"· imports   {other}\n" in out and f"  ! {'':<10}not this metalscope ({omlx_install.PACKAGE})" in out
     assert "does not run" not in out
-    (site / omlx_install.PTH_NAME).write_text("# something else\n")
+    (hook / omlx_install.SITE_NAME).write_text("# something else\n")
     out = run_doctor(capsys)
-    assert f"  ✗ hook      {site / omlx_install.PTH_NAME} · does not run `{omlx_install.PTH_IMPORT}`" in out
+    assert f"  ✗ hook      ~/.local/share/metalscope/omlx/{omlx_install.SITE_NAME} · does not run `{omlx_install.BOOT_IMPORT}`" in out
     assert "· imports" not in out
 
 
@@ -491,14 +486,14 @@ def test_omlx_install_on_an_untested_omlx_says_it_will_run_untraced(tmp_path, mo
 
 @pytest.fixture
 def uninstall(home, monkeypatch):
-    """`metalscope uninstall` with ds4, the oMLX hook and server, and Pi faked as installed and running (``state``); a
-    test changes one. Returns a function running it: its output lines, exit code and the steps called in order."""
+    """`metalscope uninstall` with ds4, the oMLX hook and server, and an old Pi extension faked as installed and running
+    (``state``; ``pi``: the leftovers `pi list` lists); a test changes one. Returns a function running it: its output lines, exit code and the steps called in order."""
     import subprocess
     import types
 
     from metalscope import backends
     from metalscope.omlx import admin as omlx_admin
-    state = dict(ds4=True, hook=True, omlx_up=True, loaded=True, restart=None, pi=True)
+    state = dict(ds4=True, hook=True, omlx_up=True, loaded=True, restart=None, pi=[OLD_PI])
     calls = []
 
     def stop(engine, log=print):
@@ -523,7 +518,7 @@ def uninstall(home, monkeypatch):
     monkeypatch.setattr(omlx_admin, "Admin", lambda **kw: types.SimpleNamespace(
         listening=lambda: state["omlx_up"], trace_status=lambda: {} if state["loaded"] else None))
     monkeypatch.setattr(omlx_admin, "restart", restart)
-    monkeypatch.setattr(D, "pi_listed", lambda: state["pi"])
+    monkeypatch.setattr(D, "pi_leftovers", lambda: state["pi"])
     real_run = subprocess.run
 
     def run(cmd, *a, **k):
@@ -545,20 +540,26 @@ def uninstall(home, monkeypatch):
     return go
 
 
+OLD_PI = "/opt/venv/lib/python3.12/site-packages/metalscope/frontends/pi"   # `metalscope pi install`'s (0.1.x)
+
+
 def _kept() -> list[str]:
-    from metalscope.ds4 import build
-    from metalscope.llama import build as llama
+    from metalscope.ds4.build import BUILD as build
+    from metalscope.llama.build import BUILD as llama
     return [f"kept: your data in {D.tilde(str(config.home()))}, the builds and their models (ds4 in "
             f"{D.tilde(str(build.build_dir()))} and llama in {D.tilde(str(llama.build_dir()))})",
             "last step: uv tool uninstall metalscope"]
 
 
-def test_uninstall_stops_ds4_removes_the_hook_restarts_omlx_and_removes_the_pi_package(uninstall, capsys):
+def test_uninstall_stops_ds4_removes_the_hook_restarts_omlx_and_removes_an_old_pi_extension(uninstall, capsys):
+    for name in D.PI_FILES:                                     # what the extension kept in the data home
+        (config.home() / name).write_text("{}")
+    (config.home() / "kept.json").write_text("{}")
     out, code, calls = uninstall(capsys)
-    assert code == 0 and calls == ["ds4 stop", "llama stop", "omlx uninstall", "omlx restart",
-                                   f"pi remove {config.PI_PACKAGE}"]
+    assert code == 0 and calls == ["ds4 stop", "llama stop", "omlx uninstall", "omlx restart", f"pi remove {OLD_PI}"]
     assert out == ["ds4 stopped", "metalscope's llama: not running", "oMLX hook removed", "restarting oMLX without metalscope", "oMLX restarted",
-                   f"removed the Pi package {config.PI_PACKAGE}", *_kept()]
+                   f"removed the old Pi extension {OLD_PI}", *_kept()]
+    assert not any((config.home() / name).exists() for name in D.PI_FILES) and (config.home() / "kept.json").exists()
 
 
 def test_uninstall_refuses_while_a_job_runs_and_touches_nothing(uninstall, capsys, monkeypatch):
@@ -576,24 +577,20 @@ def test_uninstall_refuses_while_a_job_runs_and_touches_nothing(uninstall, capsy
 
 
 def test_uninstall_with_nothing_installed_says_so_for_each_step_and_exits_0(uninstall, capsys):
-    uninstall.state.update(ds4=False, hook=SystemExit("no oMLX.app at /Applications/oMLX.app"), loaded=False, pi=None)
+    uninstall.state.update(ds4=False, hook=SystemExit("no oMLX.app at /Applications/oMLX.app"), loaded=False, pi=[])
     out, code, calls = uninstall(capsys)
     assert code == 0 and calls == ["ds4 stop", "llama stop", "omlx uninstall"]
-    assert out == ["metalscope's ds4: not running", "metalscope's llama: not running", "oMLX hook: not installed",
-                   "Pi: not on PATH", *_kept()]
-    uninstall.state.update(hook=False, pi=False)
-    out, code, calls = uninstall(capsys)
-    assert code == 0 and out[2:4] == ["oMLX hook: not installed", "Pi package: not in `pi list`"]
+    assert out == ["metalscope's ds4: not running", "metalscope's llama: not running", "oMLX hook: not installed", *_kept()]
 
 
-def test_uninstall_whose_omlx_restart_fails_still_removes_the_pi_package_and_exits_1(uninstall, capsys):
+def test_uninstall_whose_omlx_restart_fails_still_removes_the_old_pi_extension_and_exits_1(uninstall, capsys):
     from metalscope.omlx import admin as omlx_admin
     uninstall.state["restart"] = omlx_admin.ServerError("server not answering at http://127.0.0.1:8008 after 180s")
     out, code, calls = uninstall(capsys)
-    assert code == 1 and calls[-1] == f"pi remove {config.PI_PACKAGE}"
+    assert code == 1 and calls[-1] == f"pi remove {OLD_PI}"
     assert out[4] == ("oMLX restart failed (server not answering at http://127.0.0.1:8008 after 180s): restart oMLX "
                       "by hand to finish")
-    assert out[5:] == [f"removed the Pi package {config.PI_PACKAGE}", *_kept()]
+    assert out[5:] == [f"removed the old Pi extension {OLD_PI}", *_kept()]
 
 
 def test_uninstall_restarts_omlx_only_when_a_running_server_still_has_metalscope(uninstall, capsys):
@@ -611,7 +608,7 @@ def test_uninstall_restarts_omlx_only_when_a_running_server_still_has_metalscope
     uninstall.state["hook"] = subprocess.CalledProcessError(1, "python3")      # a damaged app: said, the rest still runs
     out, code, calls = uninstall(capsys)
     assert code == 1 and "omlx restart" not in calls and out[2].startswith("oMLX hook: could not remove it")
-    assert calls[-1] == f"pi remove {config.PI_PACKAGE}"
+    assert calls[-1] == f"pi remove {OLD_PI}"
 
 
 def test_help_uninstall_prints_its_description(capsys):
@@ -622,7 +619,7 @@ def test_help_uninstall_prints_its_description(capsys):
 
 @pytest.fixture
 def doctor(tmp_path, monkeypatch):
-    """`metalscope doctor` with every piece faked as wired up (no oMLX.app, server, settings file or Pi is touched);
+    """`metalscope doctor` with every piece faked as wired up (no oMLX.app, server, settings file or pi is touched);
     a test breaks one. Returns a function running it: its output and exit code."""
     import subprocess
     import types
@@ -630,11 +627,11 @@ def doctor(tmp_path, monkeypatch):
     from metalscope import client
     from metalscope.omlx import admin as omlx_admin
     state = dict(version=max(omlx_install.TESTED_OMLX),
-                 hook=dict(pth=tmp_path / "metalscope.pth", exists=True, loads=omlx_install.PACKAGE, current=True),
-                 pi_list=f"{config.PI_PACKAGE}\n")
+                 hook=dict(path=tmp_path / "sitecustomize.py", exists=True, loads=omlx_install.PACKAGE, current=True),
+                 pi_list="User packages:\n  npm:some-package\n")
     monkeypatch.setattr(omlx_install, "omlx_version", lambda app: state["version"])
 
-    def hook_state(app):
+    def hook_state():
         if isinstance(state["hook"], Exception):
             raise state["hook"]
         return state["hook"]
@@ -671,23 +668,27 @@ def test_doctor_exits_0_when_nothing_fails_and_1_on_a_fail_line(doctor, capsys):
     doctor.state["hook"] = dict(doctor.state["hook"], exists=True, current=False)
     out, code = doctor(capsys)
     assert code == 1 and "  ✗ hook      " in out and " · does not run `" in out
-    doctor.state["hook"] = OSError("no such file")
+    doctor.state.update(version=max(omlx_install.TESTED_OMLX), hook=OSError("no such file"))
     out, code = doctor(capsys)
-    assert code == 1 and "  ✗ hook      could not run oMLX's bundled Python" in out
+    assert code == 1 and "  ✗ hook      could not read " in out and ": no such file\n" in out
 
 
-def test_doctor_warns_without_failing_when_pi_lacks_the_package(doctor, capsys):
-    """Pi is optional: `pi list` without this package is a warning, exit 0."""
-    doctor.state["pi_list"] = ""
+def test_doctor_names_an_old_pi_extension_pi_still_lists_as_a_warning(doctor, capsys):
+    """The extension an earlier metalscope installed, still in `pi list` (its source, then its path): a Pi section with
+    a warning naming the command that removes it, exit 0. Without one, no Pi section."""
     out, code = doctor(capsys)
-    assert code == 0 and "  ! package   not installed in Pi: metalscope pi install\n" in out and "✗" not in out
+    assert code == 0 and "\nPi\n" not in out
+    doctor.state["pi_list"] = f"User packages:\n  npm:some-package\n  {OLD_PI}\n    {OLD_PI}\n"
+    out, code = doctor(capsys)
+    assert code == 0 and "✗" not in out and "\n\nPi\n" in out
+    assert out.count(OLD_PI) == 2 and f"  ! leftover  metalscope's old extension, {OLD_PI}: pi remove {OLD_PI}\n" in out
 
 
 def test_doctor_lists_each_backends_models_as_information_only(doctor, capsys, monkeypatch):
     from metalscope import backends
     monkeypatch.setattr(backends, "omlx_models", lambda: dict(up=False, models=[dict(name="Gemma-4", tested=False, edit=False)]))
     out, code = doctor(capsys)
-    assert code == 0 and "\n  oMLX     Gemma-4  no      no      0         no\n" in out
+    assert code == 0 and "\n  oMLX     Gemma-4  no      no      ?        ?       0         no         ?\n" in out
     monkeypatch.setattr(backends, "omlx_models", lambda: (_ for _ in ()).throw(ValueError("not JSON")))
     out, code = doctor(capsys)
     assert code == 0 and "\n  the models could not be listed: ValueError: not JSON\n" in out
@@ -779,7 +780,7 @@ def test_doctor_on_an_untested_omlx_warns_that_it_runs_untraced_and_exits_0(doct
 
 
 def test_doctor_on_a_ds4_only_mac_does_not_fail_for_the_missing_omlx_app(home, monkeypatch, capsys):
-    from metalscope.ds4 import build as B
+    from metalscope.ds4.build import BUILD as B
     def no_process(*a, **k):
         raise OSError("not here")
     monkeypatch.setattr(D.subprocess, "run", no_process)
@@ -799,9 +800,9 @@ def healthy(monkeypatch) -> dict:
     """Both servers up and tracing (ds4 serving a model) and the ds4 build current, for the `doctor` fixture: every
     check passes. Returns the servers' status by URL."""
     from metalscope import client
-    from metalscope.ds4 import build as B
+    from metalscope.ds4.build import BUILD as B
     status = {"http://127.0.0.1:8008": dict(engine="omlx", mode="on", models=[]),
-              client.DS4_URL: dict(engine="ds4", mode="on", models=[dict(name="Q-ds4")])}
+              hosted.host("ds4").url(): dict(engine="ds4", mode="on", models=[dict(name="Q-ds4")])}
     monkeypatch.setattr(client, "candidates", lambda: list(status))
     monkeypatch.setattr(client.Client, "status", lambda self, timeout=None: status[self.url])
     monkeypatch.setattr(B, "built", lambda d: True)
@@ -813,33 +814,33 @@ def test_doctor_on_a_healthy_setup_prints_each_section_in_order_and_ends_all_goo
     status = healthy(monkeypatch)
     out, code = doctor(capsys)
     heads = [line for line in out.splitlines() if line and not line.startswith(" ")]
-    assert code == 0 and heads == ["oMLX", "ds4", "llama", "Pi", "Models", "Traces", "all good"], out
+    assert code == 0 and heads == ["oMLX", "ds4", "llama", "Models", "Traces", "all good"], out
     assert "\n\nds4\n" in out and out.endswith("\n\nall good\n") and "✗" not in out and "  ! " not in out
     assert out.startswith("oMLX\n")
-    omlx, ds4, pi = (out.index(f"{h}\n") for h in ("oMLX", "\nds4", "\nPi"))
+    omlx, ds4, models = (out.index(f"{h}\n") for h in ("oMLX", "\nds4", "\nModels"))
     assert omlx < out.index("  ✓ server    http://127.0.0.1:8008 · tracing on · no model loaded\n") < ds4
-    assert ds4 < out.index("  ✓ build     ") < out.index("  ✓ server    http://127.0.0.1:8009 · tracing on · Q-ds4\n") < pi
+    assert ds4 < out.index("  ✓ build     ") < out.index("  ✓ server    http://127.0.0.1:8009 · tracing on · Q-ds4\n") < models
     llama = out.index("\nllama\n")
-    assert ds4 < llama < out.index("  · build     not built: metalscope llama install builds llama.cpp 59b7165 + ") < pi
+    assert ds4 < llama < out.index("  · build     not built: metalscope llama install builds llama.cpp 3ea58b1 + ") < models
     status["http://127.0.0.1:8008"]["engine"] = "ds4"         # a server goes under the engine it reports
     out, code = doctor(capsys)
-    assert out.index("\nds4\n") < out.index("  ✓ server    http://127.0.0.1:8008") < out.index("\nPi\n")
+    assert out.index("\nds4\n") < out.index("  ✓ server    http://127.0.0.1:8008") < out.index("\nModels\n")
 
 
 def test_doctor_marks_and_counts_a_failed_check_and_a_warning_and_exits_1(doctor, capsys, monkeypatch):
     healthy(monkeypatch)
     doctor.state["hook"] = dict(doctor.state["hook"], exists=False)
-    doctor.state["pi_list"] = ""
+    doctor.state["pi_list"] = f"  {OLD_PI}\n"
     out, code = doctor(capsys)
     assert code == 1 and out.endswith("\n\n1 failed · 1 warning\n")
-    assert "  ✗ hook      " in out and "  ! package   not installed in Pi: metalscope pi install\n" in out
+    assert "  ✗ hook      " in out and f"  ! leftover  metalscope's old extension, {OLD_PI}: pi remove {OLD_PI}\n" in out
     assert [line[2] for line in out.splitlines() if line[2:3] in ("✗", "!")] == ["✗", "!"]
 
 
 def test_doctor_prints_paths_under_the_home_folder_with_a_tilde(doctor, capsys, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     out, code = doctor(capsys)
-    assert code == 0 and "  ✓ app       ~/oMLX.app · " in out and "  ✓ hook      ~/metalscope.pth\n" in out
+    assert code == 0 and "  ✓ app       ~/oMLX.app · " in out and "  ✓ hook      ~/sitecustomize.py\n" in out
     assert f"{tmp_path}/" not in out
 
 

@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { expertKeys, expertsLayers, layerKeys, topsOf } from "../board.ts";
-import { EXPERT_HELP, EXPLAIN, LABELS } from "../draw.ts";
-import { EXPERT_LINES, contextPicks, layerPage, placesOf, whereStrip } from "../expert.ts";
-import { palette } from "../lights.ts";
+import { LABELS, RECIPE } from "../draw.ts";
+import { EXPERT_LINES, contextPicks, expertPage, layerPage, placesOf, replyCount, replyInfo, replySpecialists, routedLayers, whereStrip } from "../expert.ts";
+import { palette, strongest, tokenExperts } from "../lights.ts";
 import { Dock } from "../dock.ts";
 import { type Live, onEvent } from "../state.ts";
 
 // The full-size EXPERTS' three screens: the grids with EXPERTS FOR under them, one layer, one expert. A 48-layer model
-// of 512 experts mixing 10, the tally's answers from a fixture (fetchJson), the reply's routing for IN THIS REPLY.
+// of 512 experts mixing 10, the tally's answers from a fixture (fetchJson), the reply's routing for IN THIS REPLY and
+// the reply scope. The dock starts on all chats (the scope's own tests start where the user does: the session).
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 const text = (lines: string[]) => lines.map((l) => plain(l).replace(/^  /, "").trimEnd());
@@ -36,25 +37,26 @@ function tok(i: number): any {
 }
 
 const SPEC = (source: string, against: string | null = source === "session" ? "tally" : null) => ({ model: "M", layer: LAYER, source, tokens: source === "all" ? 215_000 : 8_200,
-	against, experts: [3, 9, 12, 77, 385].map((e) => ({ e, top: source === "session" ? [` s${e}a`, ` s${e}b`] : [` t${e}a`, ` t${e}b`, "\n"] })) });
+	traces: source === "all" ? 900 : 3, against, experts: [3, 9, 12, 77, 385].map((e) => ({ e, top: source === "session" ? [` s${e}a`, ` s${e}b`] : [` t${e}a`, ` t${e}b`, "\n"] })) });
 const INFO = (e: number, source: string) => ({ model: "M", layer: LAYER, source, tokens: source === "all" ? 215_000 : 8_200,
 	against: source === "session" ? "tally" : null, ranked: 336, e, n: 1204, share: 1204 / 215_000, rank: e === 385 ? 7 : null,
 	top: Array.from({ length: 12 }, (_, j) => [` tok${j}`, 30 - j * 2, 40 - j]),
 	overlaps: [12, 3, 9, 41, 42, 43, 44, 45, 46].map((b, j) => ({ e: b, lift: 9 - j, co: 50, top: [` o${b}`] })) });
 const NONE = { model: "M", layer: LAYER, source: "all", tokens: 0, against: null, experts: [] };
 
-function dock(rows: number, opts: { tally?: boolean; dense?: boolean; held?: (source: string) => Promise<void> | undefined; fail?: "all" | "session"; streaming?: boolean } = {}) {
+function dock(rows: number, opts: { tally?: boolean; dense?: boolean; held?: (source: string) => Promise<void> | undefined; fail?: "all" | "session"; streaming?: boolean;
+	scope?: "reply" | "session" | "all" | null } = {}) {
 	const live: Live = { base: "http://h", clientId: "", level: "on", connected: true };
-	onEvent(live, { type: "start", rid: "r", model: "M", client: "pi-me" });   // top: no client of its own, the reply's
+	onEvent(live, { type: "start", rid: "r", model: "M", client: "pi-me", conversation: "c" });   // top: no client of its own, the reply's
 	for (let i = 0; i < 120; i++) onEvent(live, opts.dense ? { ...tok(i), experts: undefined, expert_w: undefined, expert_k: undefined } : tok(i));
 	if (!opts.streaming) onEvent(live, { type: "end", rid: "r", n_tokens: 120, trace_id: "T" });
 	if (opts.dense) live.dense = "M";
 	const urls: string[] = [];
 	const grid = { cols: 32, rows: 16, pos: Array.from({ length: E }, (_, e) => e), num_experts: E, n_layers: L };
-	const host: any = { live, captions: false, close() {}, unfocus() {}, panel: "EXPERTS", expertLayer: LAYER,
+	const host: any = { live, captions: false, panel: "EXPERTS", expertLayer: LAYER, expertScope: opts.scope === null ? undefined : opts.scope ?? "all",
 		fetchJson: async (url: string) => {
 			urls.push(url);
-			const q = new URL(url).searchParams, source = q.get("client") ? "session" : "all";
+			const q = new URL(url).searchParams, source = q.get("conversation") ? "session" : "all";
 			if (url.includes("/experts/grid")) return grid;
 			if (source === opts.fail) throw new Error("no answer");
 			if (opts.tally === false) return url.includes("/specialists") ? NONE : { ...NONE, e: Number(q.get("e")), n: 0, share: 0, rank: null, top: [], overlaps: [] };
@@ -83,127 +85,144 @@ test("the grids: ←/→ the token, ↑/↓ the focus layer, EXPERTS FOR under t
 	const { d, host, urls } = dock(78);
 	d.full = true;
 	let lines = await settle(d, 104);
-	assert.match(lines.find((l) => /^layers \d+-\d+ of 48 · /.test(l))!, /^layers \d+-\d+ of 48 · 512 experts · 10 mixed for each token +token #50 " zebra"$/);
-	assert.ok(lines.some((l) => /▸ layer 39( |$)/.test(l)) && !lines.some((l) => /layer 39 +#\d/.test(l)), "the focus layer, no cursor's number");
+	assert.match(lines.find((l) => /^MoE \d+-\d+ of 48 · /.test(l))!, /^MoE \d+-\d+ of 48 · 512 experts · 10 mixed for each token +token #50 " zebra"$/);
+	assert.ok(lines.some((l) => /▸ MoE 39( |$)/.test(l)) && !lines.some((l) => /MoE 39 +#\d/.test(l)), "the focus layer, no cursor's number");
 	const band = lines.findIndex((l) => l.startsWith(LABELS.forToken('" zebra"')));
-	assert.match(lines[band], new RegExp(`^${LABELS.forToken('" zebra"')} +${LABELS.source.all} +${LABELS.source.session}$`), "both sources: wide enough");
-	assert.match(lines[band + 1], /^ {2}#385 +█+ +\d+% {2}" t385a" " t385b" "↵" +" s385a" " s385b"$/, "its share and its tokens (the tally's), by each source");
-	assert.match(lines[band + 2], /^ {2}#\d+ +█+[▏▎▍▌▋▊▉]? +\d+% {2}- +-$/, "an expert the tally has nothing for: a dash, not the map's words");
+	assert.match(lines[band], new RegExp(`^${LABELS.forToken('" zebra"')} +${LABELS.its} · ${LABELS.scope.all}$`), "the scope in the heading");
+	assert.match(lines[band + 1], /^ {2}#385 +█+ +\d+% {2}" t385a" " t385b" "↵"$/, "its share and its tokens (the tally's)");
+	assert.match(lines[band + 2], /^ {2}#\d+ +█+[▏▎▍▌▋▊▉]? +\d+% {2}-$/, "an expert the tally has nothing for: a dash, not the map's words");
 	assert.equal(lines.slice(band + 1, band + 11).filter((l) => /^ {2}#\d+ /.test(l)).length, 10, "the token's ten experts");
-	assert.ok(!lines.some((l) => l.includes(LABELS.layer(39))), "the layer's list is on the layer page");
+	assert.ok(!lines.some((l) => l.includes(LABELS.layer(LABELS.layerName(38)))), "the layer's list is on the layer page");
 	const asked = () => urls.filter((u) => u.includes("/specialists"));
-	assert.deepEqual(asked(), ["http://h/scope/api/experts/specialists?layer=38&model=M", "http://h/scope/api/experts/specialists?layer=38&model=M&client=pi-me"],
-		"one request for the focus layer and each source");
-	assert.match(lines.at(-1)!, /←\/→ token · f live · ↑\/↓ layer · enter open/);
+	assert.deepEqual(asked(), ["http://h/scope/api/experts/specialists?layer=38&model=M"], "one request for the focus layer");
+	assert.match(lines.at(-1)!, /←\/→ token · f live · ↑\/↓ layer · enter open · a reply/);
 	d.handleInput(KEY.right);
 	assert.equal(d.sel, 51, "→ the next token");
 	assert.ok((await settle(d, 104)).some((l) => l.startsWith(LABELS.forToken('" w51"'))));
 	d.handleInput(KEY.left);
 	assert.equal(d.sel, 50);
 	await settle(d, 104);
-	assert.equal(asked().length, 2, "none for another token");
+	assert.equal(asked().length, 1, "none for another token");
 	d.handleInput(KEY.down);
 	assert.equal(host.expertLayer, LAYER + 1, "↓ the next layer");
 	await settle(d, 104);
-	assert.ok(asked()[2].includes("layer=39") && asked().length === 4, "one for the new layer and each source");
+	assert.ok(asked()[1].includes("layer=39") && asked().length === 2, "one for the new layer");
 	d.handleInput(KEY.up);
 	d.handleInput(KEY.up);
 	assert.equal(host.expertLayer, LAYER - 1, "↑ the one before");
 	d.handleInput(KEY.down);
-	for (const k of ["s", "S", "a"]) d.handleInput(k);
-	assert.equal(host.expertSource, undefined, "a does nothing here: both shown");
+	for (const k of ["s", "S"]) d.handleInput(k);
 	d.handleInput(KEY.enter);
 	lines = await settle(d, 104);
-	assert.match(lines.find((l) => l.startsWith("EXPERTS › "))!, /^EXPERTS › layer 39 · all chats +token #50 " zebra"$/);
+	assert.match(lines.find((l) => l.startsWith("EXPERTS › "))!, /^EXPERTS › MoE 39 · all chats +token #50 " zebra"$/);
 	d.handleInput(KEY.esc);
-	assert.ok(text(d.render(104)).some((l) => l.startsWith(`${LABELS.forToken('" zebra"')}`) && l.endsWith(LABELS.source.session)), "esc: the grids");
+	assert.ok(text(d.render(104)).some((l) => l.startsWith(`${LABELS.forToken('" zebra"')}`) && l.endsWith(LABELS.scope.all)), "esc: the grids");
 	assert.equal(d.full, true);
 	d.handleInput(KEY.esc);
 	assert.deepEqual([d.full, d.sel], [true, -1], "esc again, on the grids: the keyboard back, EXPERTS still full size");
 });
 
-test("both sources side by side where wide enough: the grids at the board's width, the layer page from 149 columns; no a there", async () => {
-	const { d, host } = dock(78);
+test("the scope: the session where none is picked, a steps reply · session · all on the grids, the layer page and the expert page, the key line naming the next", async () => {
+	const { d, host, urls } = dock(78, { scope: null });
 	d.full = true;
 	let lines = await settle(d, 104);
-	const band = lines.findIndex((l) => l.startsWith(LABELS.forToken('" zebra"')));
-	const col = lines[band].indexOf(LABELS.source.session);
-	assert.ok(col > lines[band].indexOf(LABELS.source.all), "all chats, then this session");
-	assert.equal(lines[band + 1].indexOf('" s385a"'), col, "each source's tokens under its name");
-	assert.ok(!/ a (all chats|this session)/.test(lines.at(-1)!), "no a in the key line");
-	d.handleInput(KEY.enter);
-	lines = await settle(d, 152);
-	assert.match(lines.find((l) => l.startsWith("EXPERTS › "))!, /^EXPERTS › layer 39 +token #50 " zebra"$/, "no source in the breadcrumb: both shown");
-	const head = lines.findIndex((l) => l.startsWith(LABELS.forToken('" zebra"')));
-	assert.match(lines[head], new RegExp(`^${LABELS.forToken('" zebra"')} +${LABELS.source.all} +${LABELS.source.session} +│ ${LABELS.layer(39)}  386 of 512 +${LABELS.source.session}$`));
-	const right = (l: string) => l.slice(l.indexOf("│") + 2);
-	assert.match(right(lines[head + 8]), /^▸ #385 +" t385a" " t385b" "↵" +" s385a" " s385b"$/, "the layer's list: all chats, then this session");
-	assert.equal(right(lines[head + 8]).indexOf('" s385a"'), right(lines[head]).indexOf(LABELS.source.session), "this session's under its name");
-	assert.match(right(lines[head + 1]), /^ {2}#378 +- +-$/, "none in either: two dashes");
-	assert.equal(lines.at(-1), layerKeys("", 385), "no a");
+	const band = () => lines.find((l) => l.startsWith(LABELS.forToken('" zebra"')))!;
+	assert.match(band(), new RegExp(`${LABELS.its} · session · 3 replies · 8,200 tok$`), "the session's replies and tokens, as the server counted them");
+	assert.ok(lines.some((l) => /^ {2}#385 +█+ +\d+% {2}" s385a" " s385b"$/.test(l)), "the session's tokens");
+	assert.deepEqual(urls.filter((u) => u.includes("/specialists")), ["http://h/scope/api/experts/specialists?layer=38&model=M&conversation=c&client=pi-me"],
+		"the session: the reply's conversation and client");
+	assert.match(lines.at(-1)!, / · enter open · a all chats · /);
 	d.handleInput("a");
-	assert.equal(host.expertSource, undefined, "a does nothing with both shown");
+	assert.equal(host.expertScope, "all");
+	lines = await settle(d, 104);
+	assert.match(band(), new RegExp(`${LABELS.its} · all chats$`));
+	assert.match(lines.at(-1)!, / · a reply · /);
+	const asked = urls.length;
+	d.handleInput("a");
+	assert.equal(host.expertScope, "reply");
+	lines = await settle(d, 104);
+	assert.match(band(), new RegExp(`${LABELS.its} · reply · 120 tok$`), "the reply's own: its tokens routed at the layer");
+	assert.ok(lines.some((l) => /^ {2}#385 +█+ +\d+% {2}" zebra" "<\/think>"$/.test(l)), "#385's tokens in this reply, most frequent first");
+	assert.equal(urls.length, asked, "the reply's own: no request");
+	assert.match(lines.at(-1)!, / · a session · /);
 	d.handleInput(KEY.enter);
-	lines = await settle(d, 152);
-	assert.equal(lines.at(-1), expertKeys(LABELS.source.session), "the expert page keeps a");
-	d.handleInput(KEY.esc);
-	lines = await settle(d, 148);
-	assert.match(lines.find((l) => l.startsWith("EXPERTS › "))!, /^EXPERTS › layer 39 · all chats /, "148: one source, named in the breadcrumb");
-	assert.match(lines[head], new RegExp(`^${LABELS.forToken('" zebra"')} +${LABELS.its} +│ ${LABELS.layer(39)}  386 of 512$`));
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.session, 385), "a back");
+	lines = await settle(d, 104);
+	assert.match(lines.find((l) => l.startsWith("EXPERTS › "))!, /^EXPERTS › MoE 39 · reply · 120 tok +token #50 " zebra"$/, "the layer page: the scope in the breadcrumb");
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.session, 385));
+	d.handleInput("a");
+	lines = await settle(d, 104);
+	assert.match(lines.find((l) => l.startsWith("EXPERTS › "))!, /^EXPERTS › MoE 39 · session · 3 replies · 8,200 tok +token #50 " zebra"$/);
+	d.handleInput(KEY.enter);
+	lines = await settle(d, 104);
+	assert.ok(urls.includes("http://h/scope/api/experts/expert?layer=38&model=M&conversation=c&client=pi-me&e=385"));
+	assert.ok(lines.includes(`takes 1,204 of 8.2k tokens (0.6%) · 7th ${LABELS.rank.session} of 336 · session`));
+	assert.equal(lines.at(-1), expertKeys(LABELS.scope.all));
+	d.handleInput("a");
+	d.handleInput("a");
+	lines = await settle(d, 104);
+	assert.equal(host.expertScope, "reply");
+	assert.ok(lines.includes("takes 24 of 120 tokens (20%) · reply"), "the expert page at the reply: its own count, no rank");
+	assert.ok(!lines.some((l) => l.startsWith("×")), "no × legend");
+	assert.ok(lines.some((l) => /^" zebra" +█+ +23 │/.test(l)) && lines.some((l) => /^"<\/think>" +█* +1 │/.test(l)), "its tokens by count");
+	assert.equal(lines.at(-1), expertKeys(LABELS.scope.session));
 });
 
-test("EXPERTS on the one-panel board: one source named in the heading, a switches it and the key line says so", async () => {
-	const { d, host, urls } = dock(78);
+test("EXPERTS on the one-panel board: the scope's name alone in the heading where its counts do not fit, a steps it", async () => {
+	const { d, host } = dock(78, { scope: null });
 	let lines = await settle(d, 60);
 	const heading = () => lines.find((l) => l.includes(LABELS.forToken('" zebra"')))!;
-	assert.ok(heading().endsWith(`${LABELS.its} · ${LABELS.source.all}`));
-	assert.match(lines.slice(-2).join(" · "), / · enter open · a this session · /, "on the one-panel board's two key lines");
-	assert.ok(!urls.some((u) => u.includes("client=")), "one source: one request");
+	assert.ok(heading().endsWith("  session"), "narrow: the scope's name alone");
+	assert.match(lines.slice(-2).join(" · "), / · enter open · a all chats · /, "on the one-panel board's two key lines");
 	d.handleInput("a");
-	assert.equal(host.expertSource, "session");
+	assert.equal(host.expertScope, "all");
 	lines = await settle(d, 60);
-	assert.ok(heading().endsWith(`${LABELS.its} · ${LABELS.source.session}`));
-	assert.ok(lines.some((l) => /#385 +█+ +\d+% {2}" s385a" " s385b"$/.test(l)), "the session's tokens");
-	assert.ok(urls.some((u) => u.includes("/specialists") && u.includes("client=pi-me")));
-	assert.match(lines.slice(-2).join(" · "), / · a all chats · /);
+	assert.ok(heading().endsWith(`${LABELS.its} · ${LABELS.scope.all}`));
+	assert.match(lines.slice(-2).join(" · "), / · a reply · /);
 });
 
-test("one source's answer missing or still asked for: the other's column and the layer's list stay", async () => {
-	const ALL = '" t385a" " t385b" "↵"', SESSION = '" s385a" " s385b"';
-	for (const [how, source] of [["failed", "session"], ["failed", "all"], ["pending", "session"], ["pending", "all"]] as const) {
+test("the reply scope's count: each expert's tokens in the reply under the top-3 rule, most frequent first; the expert page's answer from it", () => {
+	const toks = Array.from({ length: 120 }, (_, i) => tok(i));
+	const c = replyCount(toks, LAYER);
+	assert.equal(c.n, 120, "every token routed at the layer");
+	assert.deepEqual([...c.tok.get(385)!], [[" zebra", 23], ["</think>", 1]], "#385: the strongest on every fifth token");
+	assert.equal(c.ne.get(385), 24);
+	assert.equal([...c.ne.values()].reduce((a, b) => a + b, 0), 3 * 120, "three experts a token");
+	const sp = replySpecialists(c);
+	assert.deepEqual(sp.experts.find((x) => x.e === 385)?.top, [" zebra", "</think>"]);
+	assert.ok(sp.experts.every((x, i, all) => !i || all[i - 1].e < x.e) && sp.tokens === 120, "by number; the tokens counted");
+	const info = replyInfo(c, 385, E);
+	assert.deepEqual([info.n, info.tokens, info.rank, info.share], [24, 120, null, 0.2]);
+	assert.deepEqual(info.top, [[" zebra", 23, 23], ["</think>", 1, 1]]);
+	for (const o of info.overlaps) {
+		assert.ok(o.co >= 3 && o.co === c.co.get(385)!.get(o.e), "at least the tally's least co-fires");
+		assert.equal(o.lift, (o.co * 120) / (24 * c.ne.get(o.e)!), "co·N over n_a·n_b");
+	}
+	assert.ok(info.overlaps.every((o, i, all) => !i || all[i - 1].lift >= o.lift), "by lift");
+	assert.deepEqual(replyInfo(replyCount([], LAYER), 3, E), { tokens: 0, against: null, ranked: 0, e: 3, n: 0, share: 0, rank: null, top: [], overlaps: [] });
+});
+
+test("the K_TOP rule is the tally's (tally.py strongest): shares largest first, ties in the router's order; fewer than K_TOP above 0, those", () => {
+	const t = (w: number[]) => ({ experts: Uint16Array.from([7, 3, 9, 1]), expert_w: Uint8Array.from(w), expert_k: 4 });
+	assert.deepEqual(strongest(t([85, 85, 85, 0]), 0).map(([e]) => e), [7, 3, 9]);
+	assert.deepEqual(strongest(t([10, 200, 45, 0]), 0).map(([e]) => e), [3, 9, 7]);
+	assert.deepEqual(strongest(t([200, 55, 0, 0]), 0).map(([e]) => e), [7, 3]);
+	assert.deepEqual(strongest(t([0, 0, 0, 0]), 0), []);
+	assert.deepEqual(replyCount([{ text: "a", ...t([200, 55, 0, 0]) }], 0).n, 1);
+});
+
+test("the session's or all chats' answer missing or still asked for: a dash or blank, the layer's list kept", async () => {
+	for (const scope of ["session", "all"] as const) for (const how of ["failed", "pending"] as const) {
 		const never = new Promise<void>(() => {});
-		const { d } = dock(78, how === "failed" ? { fail: source } : { held: (s) => (s === source ? never : undefined) });
-		const gone = how === "failed" ? "-" : "";   // failed: a dash; asked for: blank
-		const want = (lead: string) => new RegExp(`${lead}${source === "session" ? `${ALL} *${gone}` : `${gone} +${SESSION}`}$`);
+		const { d } = dock(78, how === "failed" ? { fail: scope, scope } : { held: () => never, scope });
 		d.full = true;
 		let lines = await settle(d, 104);
 		const band = lines.findIndex((l) => l.startsWith(LABELS.forToken('" zebra"')));
-		assert.match(lines[band + 1], want("% {2}"), `${source} ${how}: the grids`);
+		assert.match(lines[band + 1], how === "failed" ? /% {2}-$/ : /%$/, `${scope} ${how}: the grids`);
+		assert.match(lines[band], new RegExp(`${LABELS.its} · ${scope === "all" ? "all chats" : "session"}$`), `${scope} ${how}: the scope, no counts`);
 		d.handleInput(KEY.enter);
-		lines = await settle(d, 152);
+		lines = await settle(d, 104);
 		const head = lines.findIndex((l) => l.startsWith(LABELS.forToken('" zebra"')));
-		assert.match(lines[head], /  386 of 512 +this session$/, `${source} ${how}: the layer's list kept`);
-		assert.match(lines[head + 8], want("│ ▸ #385 +"), `${source} ${how}: the layer's list`);
-	}
-});
-
-test("one source or both: the same lines, the rows the same up to the tokens", () => {
-	const th = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
-	const sp: any = SPEC("all"), mine: [number, number][] = [[385, 0.5], [12, 0.3], [600, 0.1]];
-	const grid = { layer: LAYER, cols: 32, rows: 16, cells: new Array(E).fill(0) }, v: any = { layer: LAYER, L, E, k: K };
-	const at = (lines: string[]) => lines.map((l) => plain(l).replace(/(EXPERTS FOR \S+|#\d+ +[█▏▎▍▌▋▊▉]* *[\d.]*%?|│ +(▸ )?#\d+|│ LAYER).*/g, "$1"));
-	for (const w of [101, 149, 167]) {
-		const one = expertsLayers(th, v, [grid], palette(th), w, mine, 7, " zebra", true, 40, [topsOf(sp)]);
-		const two = expertsLayers(th, v, [grid], palette(th), w, mine, 7, " zebra", true, 40, [topsOf(sp), topsOf(sp)]);
-		assert.equal(one.length, two.length);
-		assert.deepEqual(at(one), at(two), `the grids ${w}`);
-		const page = (sps: any[]) => layerPage(th, { layer: LAYER, sel: 7, text: " zebra", grid, held: true, mine, sps, source: "all", row: 0,
-			n: E, first: 0, at: 0, right: false }, palette(th), w, 60);
-		const p1 = page([sp]), p2 = page([sp, sp]);
-		assert.equal(p1.length, p2.length);
-		assert.deepEqual(at(p1).slice(1), at(p2).slice(1), `the layer page ${w}`);
-		assert.ok([...p1, ...p2, ...one, ...two].every((l) => visibleWidth(l) === w));
+		assert.match(lines[head], /│ MOE 39'S EXPERTS$/, `${scope} ${how}: no list without an answer`);
 	}
 });
 
@@ -213,53 +232,56 @@ test("the grids' tally request: none while a reply streams, one once it is saved
 	d.sel = -1;   // following the newest
 	await settle(d, 104);
 	const asked = () => urls.filter((u) => u.includes("/specialists")).length;
-	assert.equal(asked(), 2, "one a source");
-	onEvent(live, { type: "start", rid: "r2", model: "M", client: "pi-me" });
+	assert.equal(asked(), 1);
+	onEvent(live, { type: "start", rid: "r2", model: "M", client: "pi-me", conversation: "c" });
 	for (let i = 0; i < 30; i++) {
 		onEvent(live, { ...tok(i), rid: "r2" });
 		await settle(d, 104);
 	}
-	assert.equal(asked(), 2, "the same tally while it streams");
+	assert.equal(asked(), 1, "the same tally while it streams");
 	onEvent(live, { type: "end", rid: "r2", n_tokens: 30, trace_id: "T2" });
 	await settle(d, 104);
-	assert.equal(asked(), 4, "a newer reply saved: asked again");
+	assert.equal(asked(), 2, "a newer reply saved: asked again");
 });
 
-test("top: this session is the shown reply's client's; a reply without one, all chats only and no a", async () => {
-	const { d, host, live, urls } = dock(78);
+test("top: the session is the shown reply's conversation and client; a reply of no conversation: its own, and a passes the session by", async () => {
+	const { d, host, live, urls } = dock(78, { scope: null });
 	d.full = true;
 	d.sel = -1;   // following the newest
 	await settle(d, 104);
-	const session = () => urls.filter((u) => u.includes("/specialists") && u.includes("client="));
-	assert.deepEqual(session(), ["http://h/scope/api/experts/specialists?layer=38&model=M&client=pi-me"]);
-	const reply = (rid: string, client?: string) => {
-		const c = client ? { client } : {};
-		onEvent(live, { type: "start", rid, model: "M", ...c });
-		for (let i = 0; i < 60; i++) onEvent(live, { ...tok(i), rid, ...c });
-		onEvent(live, { type: "end", rid, n_tokens: 60, trace_id: `T${rid}`, ...c });
+	const session = () => urls.filter((u) => u.includes("/specialists") && u.includes("conversation="));
+	assert.deepEqual(session(), ["http://h/scope/api/experts/specialists?layer=38&model=M&conversation=c&client=pi-me"]);
+	const reply = (rid: string, extra: Record<string, string>) => {
+		onEvent(live, { type: "start", rid, model: "M", ...extra });
+		for (let i = 0; i < 60; i++) onEvent(live, { ...tok(i), rid });
+		onEvent(live, { type: "end", rid, n_tokens: 60, trace_id: `T${rid}` });
 	};
-	reply("r2", "pi-other");
+	reply("r2", { client: "pi-other", conversation: "d" });
+	await settle(d, 104);
+	assert.equal(session().at(-1), "http://h/scope/api/experts/specialists?layer=38&model=M&conversation=d&client=pi-other", "another session's reply: its session");
+	reply("r3", { conversation: "e" });
+	await settle(d, 104);
+	assert.equal(session().at(-1), "http://h/scope/api/experts/specialists?layer=38&model=M&conversation=e", "no client: the conversation alone");
+	reply("r4", {});
 	let lines = await settle(d, 104);
-	assert.equal(session().at(-1), "http://h/scope/api/experts/specialists?layer=38&model=M&client=pi-other", "another client's reply: its session");
-	assert.ok(lines.some((l) => l.startsWith(LABELS.forToken('" w59"')) && l.endsWith(LABELS.source.session)), "both sources");
-	reply("r3");
-	lines = await settle(d, 104);
-	assert.equal(session().length, 2, "no client: no session asked");
-	assert.ok(!lines.some((l) => l.includes(LABELS.source.session)), "all chats only");
-	d.handleInput(KEY.enter);
-	lines = await settle(d, 148);
-	assert.ok(!/ a (all chats|this session)/.test(lines.at(-1)!), "no a in the key line");
+	assert.equal(session().length, 3, "no conversation: no session asked");
+	assert.ok(lines.some((l) => l.startsWith(LABELS.forToken('" w59"')) && l.endsWith(`${LABELS.its} · reply · 60 tok`)), "its own tokens");
+	assert.match(lines.at(-1)!, / · a all chats · /, "a passes the session by");
 	d.handleInput("a");
-	assert.equal(host.expertSource, undefined, "a does nothing");
+	assert.equal(host.expertScope, "all");
+	lines = await settle(d, 104);
+	assert.match(lines.at(-1)!, / · a reply · /);
+	d.handleInput("a");
+	assert.equal(host.expertScope, "reply");
 });
 
 test("following, EXPERTS keeps the glow as the reply ends; a token stepped to its own experts; f the glow again", async () => {
 	const { d, live } = dock(78, { streaming: true }), dk: any = d;
-	d.stepIn(-1);
+	d.sel = -1;
 	d.full = true;
 	// The full-size grids, from the naming line to the legend, coloured; the board's stack (its cells, layer by layer).
 	const grids = async () => {
-		const ls = await settle(d, 104), a = ls.findIndex((l) => /^layers \d+-\d+ of 48 · /.test(l));
+		const ls = await settle(d, 104), a = ls.findIndex((l) => /^MoE \d+-\d+ of 48 · /.test(l));
 		return d.render(104).slice(a, ls.findIndex((l, i) => i > a && /bright: just used|lit: the experts mixed/.test(l)) + 1);
 	};
 	const stack = () => {
@@ -285,48 +307,48 @@ test("following, EXPERTS keeps the glow as the reply ends; a token stepped to it
 	assert.deepEqual(stack(), board);
 });
 
-test("the layer page: its grid large, EXPERTS FOR (a cursor list) beside the layer's experts; ←/→ the token, ↑/↓ pick, [ ] the layer, a the source", async () => {
+test("the layer page: its grid large, EXPERTS FOR (a cursor list) beside the layer's experts; ←/→ the token, ↑/↓ pick, [ ] the layer, a the scope", async () => {
 	const { d, host, urls } = dock(78);
 	d.full = true;
 	await settle(d, 104);
 	d.handleInput(KEY.enter);
 	let lines = await settle(d, 104);
-	const top = lines.findIndex((l) => l.startsWith("EXPERTS › layer 39"));
+	const top = lines.findIndex((l) => l.startsWith("EXPERTS › MoE 39"));
 	assert.equal(lines[top + 1], "");
 	assert.match(lines[top + 2], /^ {2}▀{64} {3}lit: the experts mixed$/, "the grid two cells a light, the legend beside it");
 	assert.match(lines[top + 3], /^ {2}▀{64} {3}for #50$/);
 	const head = lines.findIndex((l) => l.startsWith(LABELS.forToken('" zebra"')));
 	assert.equal(head, top + 2 + 16 + 1, "the grid's 16 lines, a blank, the lists");
-	assert.match(lines[head], new RegExp(`^${LABELS.forToken('" zebra"')} +${LABELS.its} +│ ${LABELS.layer(39)}  386 of 512$`), "by number: #385 the 386th");
+	assert.match(lines[head], new RegExp(`^${LABELS.forToken('" zebra"')} +${LABELS.its} +│ ${LABELS.layer(LABELS.layerName(38))}  386 of 512$`), "by number: #385 the 386th");
 	assert.match(lines[head + 1], /^▸ #385 +█+ +\d+% {2}" t385a" " t385b" "↵" +│ {3}#378 +-$/, "the window from #378, two rows under #385");
 	assert.match(lines[head + 2], /^ {2}#\d+ .*- +│ {3}#379 /);
 	assert.match(lines[head + 8], /│ ▸ #385 +" t385a" " t385b" "↵"$/, "the pick marked on the right too");
 	assert.ok(urls.some((u) => u.includes("/experts/specialists?layer=38&model=M")));
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.session, 385));
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.reply, 385));
 	d.handleInput(KEY.down);
 	lines = text(d.render(104));
 	const second = /^▸ #(\d+) /.exec(lines[head + 2])![1];
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.session, Number(second)), "↓ the next; enter names it");
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.reply, Number(second)), "↓ the next; enter names it");
 	d.handleInput(KEY.up);
 	d.handleInput(KEY.up);
 	assert.match(text(d.render(104))[head + 10], /^▸ #/, "↑ from the first: wraps to the last");
 	d.handleInput(KEY.right);
 	assert.equal(d.sel, 51, "→ the next token, still here");
 	lines = text(d.render(104));
-	assert.match(lines[top], /^EXPERTS › layer 39 · all chats +token #51 " w51"$/);
+	assert.match(lines[top], /^EXPERTS › MoE 39 · all chats +token #51 " w51"$/);
 	assert.match(lines[head + 10], /^▸ #/, "the pick kept on its row");
 	d.handleInput(KEY.left);
 	d.handleInput("]");
 	assert.equal(host.expertLayer, LAYER + 1);
-	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › layer 40 /.test(l)));
+	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › MoE 40 /.test(l)));
 	d.handleInput("[");
 	d.handleInput("a");
 	lines = await settle(d, 104);
-	assert.equal(host.expertSource, "session");
-	assert.ok(urls.some((u) => u.includes("client=pi-me")), "the session: this Pi's client");
-	assert.ok(lines.some((l) => new RegExp(`│ ${LABELS.layer(39)}  \\d+ of 512$`).test(l)), "no order named, the place");
-	assert.ok(lines.some((l) => l.startsWith(`EXPERTS › layer 39 · ${LABELS.source.session} `)), "the source in the breadcrumb");
-	assert.match(lines.at(-1)!, new RegExp(`  a ${LABELS.source.all}  esc back$`), "a names where it goes");
+	assert.equal(host.expertScope, "reply");
+	assert.ok(lines.some((l) => new RegExp(`│ ${LABELS.layer(LABELS.layerName(38))}  \\d+ of 512$`).test(l)), "no order named, the place");
+	assert.ok(lines.some((l) => l.startsWith("EXPERTS › MoE 39 · reply · 120 tok ")), "the scope in the breadcrumb");
+	assert.ok(lines.some((l) => /^(▸ |  )#385 +█+ +\d+% {2}" zebra" "<\/think>" +│/.test(l)), "EXPERTS FOR: the reply's own tokens");
+	assert.match(lines.at(-1)!, new RegExp(`  a ${LABELS.scope.session}  esc back$`), "a names where it goes");
 	assert.equal(d.full, true);
 });
 
@@ -334,7 +356,7 @@ test("the layer page: an expert of the layer's that is also the token's in accen
 	const th = { fg: (c: string, s: string) => `<${c}>${s}`, bold: (s: string) => s };
 	const grid = { layer: LAYER, cols: 4, rows: 2, cells: new Array(8).fill(0) };
 	const sp: any = SPEC("all");
-	const out = layerPage(th, { layer: LAYER, sel: 5, text: " x", grid, held: true, mine: [[12, 0.5], [500, 0.3]], sps: [sp], source: "all", row: 0,
+	const out = layerPage(th, { layer: LAYER, sel: 5, text: " x", grid, held: true, mine: [[12, 0.5], [500, 0.3]], sp, scope: "all chats", row: 0,
 		n: E, first: 3, at: 12, right: false }, palette(th), 101, 40);
 	const rows = out.filter((l) => l.includes("│"));
 	assert.deepEqual(rows.slice(1).map((l) => Number(/│ .*#(\d+) /.exec(l)![1])), [3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "by number from #3");
@@ -366,7 +388,7 @@ test("the layer page's whole list: tab into it, ↑/↓ scroll every expert, ent
 	// tab: the keys in the layer's list, from that place; ↑/↓ move through every expert; enter opens it.
 	d.handleInput("\t");
 	lines = text(d.render(104));
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.session, second), "enter names the right list's expert");
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.reply, second), "enter names the right list's expert");
 	assert.equal(host.panel, "EXPERTS", "tab stayed on the page");
 	for (let k = 0; k < 8; k++) d.handleInput(KEY.down);
 	lines = text(d.render(104));
@@ -374,7 +396,7 @@ test("the layer page's whole list: tab into it, ↑/↓ scroll every expert, ent
 	assert.equal(rows().findIndex((l) => l.startsWith("▸ ")), 7, "the window scrolls with it");
 	assert.match(lines[head + 2], /^▸ #/, "the token's list keeps its pick, marked");
 	d.handleInput(KEY.enter);
-	assert.ok(text(d.render(104)).includes(`EXPERTS › layer 39 › #${i + 8}`), "enter: an expert the token does not use");
+	assert.ok(text(d.render(104)).includes(`EXPERTS › MoE 39 › #${i + 8}`), "enter: an expert the token does not use");
 	d.handleInput(KEY.esc);
 	for (let k = 0; k < i + 8; k++) d.handleInput(KEY.up);
 	lines = text(d.render(104));
@@ -389,8 +411,8 @@ test("the layer page's whole list: tab into it, ↑/↓ scroll every expert, ent
 	d.handleInput("\t");
 	d.handleInput("a");
 	lines = await settle(d, 104);
-	assert.match(right(lines[head]), new RegExp(`^${LABELS.layer(39)}  ${i + 1} of 512$`), "a: the session's tokens, the same place");
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.all, i), "the same expert");
+	assert.match(right(lines[head]), new RegExp(`^${LABELS.layer(LABELS.layerName(38))}  ${i + 1} of 512$`), "a: the reply's own tokens, the same place");
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.session, i), "the same expert");
 });
 
 test("the layer page with no tally: tab does not go into the empty list, the token's list keeps the keys", async () => {
@@ -405,7 +427,7 @@ test("the layer page with no tally: tab does not go into the empty list, the tok
 	lines = text(d.render(104));
 	assert.equal(host.panel, "EXPERTS", "tab stayed on the page");
 	assert.match(lines[head + 2], /^▸ #/, "↓ moved the token's list");
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.session, Number(/^▸ #(\d+) /.exec(lines[head + 2])![1])), "enter names its pick");
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.reply, Number(/^▸ #(\d+) /.exec(lines[head + 2])![1])), "enter names its pick");
 	assert.ok(!lines.slice(head, head + 11).some((l) => /│ ▸/.test(l)), "no cursor in the empty list");
 });
 
@@ -452,7 +474,7 @@ test("back from the expert page the layer's list is on the expert last shown (MI
 	let lines = await settle(d, 104);
 	const head = lines.findIndex((l) => l.startsWith("EXPERTS FOR "));
 	assert.match(lines[head], /  4 of 512$/, "#3");
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.session, 3));
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.reply, 3));
 	d.handleInput(KEY.enter);
 	await settle(d, 104);
 	d.handleInput("]");
@@ -464,8 +486,8 @@ test("back from the expert page the layer's list is on the expert last shown (MI
 	d.handleInput("b");                             // back to #3
 	d.handleInput(KEY.esc);
 	lines = await settle(d, 104);
-	assert.ok(lines.some((l) => l.startsWith("EXPERTS › layer 40 ")));
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.session, 3), "#3 at layer 40");
+	assert.ok(lines.some((l) => l.startsWith("EXPERTS › MoE 40 ")));
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.reply, 3), "#3 at layer 40");
 });
 
 test("its tokens: the heading over the words column, on the grids and the layer page, at every width", () => {
@@ -484,9 +506,9 @@ test("its tokens: the heading over the words column, on the grids and the layer 
 			}
 		};
 		for (const w of [50, ...Array.from({ length: 104 }, (_, j) => 97 + j)]) {
-			check(expertsLayers(th, v, layers, palette(th), w, mine, 7, word, true, 40, [tops]), w, `the grids ${w}`);
+			check(expertsLayers(th, v, layers, palette(th), w, mine, 7, word, true, 40, tops), w, `the grids ${w}`);
 			if (w < 97) continue;
-			const page = layerPage(th, { layer: LAYER, sel: 7, text: word, grid: layers[0], held: true, mine, sps: [sp], source: "all", row: 0,
+			const page = layerPage(th, { layer: LAYER, sel: 7, text: word, grid: layers[0], held: true, mine, sp, scope: "all chats", row: 0,
 				n: E, first: 0, at: 0, right: false }, palette(th), w, 60);
 			check(page, Math.floor((w - 3) / 2), `the layer page ${w}`);
 		}
@@ -501,9 +523,9 @@ test("the expert page: a sentence, the legend, ITS TOKENS beside MIXED WITH, IN 
 	await settle(d, 104);
 	d.handleInput(KEY.enter);
 	const lines = await settle(d, 104);
-	const top = lines.indexOf("EXPERTS › layer 39 › #385");
+	const top = lines.indexOf("EXPERTS › MoE 39 › #385");
 	assert.ok(top > 0);
-	assert.equal(lines[top + 1], `takes 1,204 of 215k tokens (0.6%) · 7th ${LABELS.rank.all} of 336 · ${LABELS.source.all}`);
+	assert.equal(lines[top + 1], `takes 1,204 of 215k tokens (0.6%) · 7th ${LABELS.rank.all} of 336 · ${LABELS.scope.all}`);
 	assert.equal(lines[top + 2], LABELS.times("30"));
 	assert.equal(lines[top + 3], "");
 	assert.match(lines[top + 4], new RegExp(`^${LABELS.tokens} +│ ${LABELS.mixed} {2}${LABELS.mixedTag}$`));
@@ -515,11 +537,20 @@ test("the expert page: a sentence, the legend, ITS TOKENS beside MIXED WITH, IN 
 	assert.equal([...lines[top + 23]].length, 101, "the strip the dock's width, under the places");
 	assert.match(lines[top + 24], /^thinking +answer$/);
 	assert.ok(!lines.some((l) => /^group|NEXT LAYER|WHERE/.test(l)), "no group, no next layer, no WHERE heading");
-	assert.equal(lines.at(-1), expertKeys(LABELS.source.session));
+	assert.equal(lines.at(-1), expertKeys(LABELS.scope.reply));
 });
 
-test("the expert page's keys: ↑↓ pick, enter goes, b back, [ ] the same number a layer over, a the source, ←/→ the token, esc the layer page", async () => {
-	const { d, host, urls } = dock(78);
+test("the expert page: IN THIS REPLY's token at its fixed column in wide text too (CJK before it)", () => {
+	const toks = Array.from({ length: 60 }, (_, i) => ({ ...tok(i), text: i % 5 === 0 ? `猫${i}` : i % 2 ? "中文字" : "中文字中文字中文" }));
+	const page = expertPage(piTheme, { layer: LAYER, e: 385, scope: "reply", info: replyInfo(replyCount(toks, LAYER), 385, E), toks, think: -1, pick: 0 }, 104);
+	const at = page.filter((l) => l.includes("\x1b[7m")).map((l) => visibleWidth(plain(l.slice(0, l.indexOf("\x1b[7m")))));
+	assert.ok(at.length >= 3, "rows with a token");
+	assert.deepEqual(at, at.map(() => 44), "the token at one column on every row");
+	assert.ok(page.every((l) => visibleWidth(l) === 104));
+});
+
+test("the expert page's keys: ↑↓ pick, enter goes, b back, [ ] the same number a layer over, a the scope, ←/→ the token, esc the layer page", async () => {
+	const { d, host, urls } = dock(78, { scope: "all" });
 	d.full = true;
 	await settle(d, 104);
 	d.handleInput(KEY.enter);
@@ -528,54 +559,50 @@ test("the expert page's keys: ↑↓ pick, enter goes, b back, [ ] the same numb
 	d.handleInput(KEY.down);
 	d.handleInput(KEY.enter);
 	let lines = await settle(d, 104);
-	assert.ok(lines.some((l) => /^EXPERTS › layer 39 › #3 +b #385$/.test(l)), "enter: the second mixed with; b says where back goes");
+	assert.ok(lines.some((l) => /^EXPERTS › MoE 39 › #3 +b #385$/.test(l)), "enter: the second mixed with; b says where back goes");
 	d.handleInput("b");
-	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › layer 39 › #385$/.test(l)));
+	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › MoE 39 › #385$/.test(l)));
 	d.handleInput("]");
 	assert.equal(host.expertLayer, LAYER + 1);
-	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › layer 40 › #385 +b #385$/.test(l)), "] the same number a layer deeper");
+	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › MoE 40 › #385 +b #385$/.test(l)), "] the same number a layer deeper");
 	d.handleInput("b");
 	assert.equal(host.expertLayer, LAYER);
 	d.handleInput(KEY.right);
 	assert.equal(d.sel, 51, "→ the token");
-	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › layer 39 › #385$/.test(l)), "the page stays");
+	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › MoE 39 › #385$/.test(l)), "the page stays");
+	d.handleInput("a");
 	d.handleInput("a");
 	lines = await settle(d, 104);
-	assert.equal(host.expertSource, "session");
-	assert.ok(urls.some((u) => u.includes("/experts/expert") && u.includes("client=pi-me")));
-	assert.ok(lines.some((l) => l === `takes 1,204 of 8.2k tokens (0.6%) · 7th ${LABELS.rank.session} of 336 · ${LABELS.source.session}`));
+	assert.equal(host.expertScope, "session");
+	assert.ok(urls.some((u) => u.includes("/experts/expert") && u.includes("conversation=c&client=pi-me")));
+	assert.ok(lines.some((l) => l === `takes 1,204 of 8.2k tokens (0.6%) · 7th ${LABELS.rank.session} of 336 · ${LABELS.scope.session}`));
 	d.handleInput(KEY.esc);
-	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › layer 39 · .* +token #51 /.test(l)), "esc: the layer page");
+	assert.ok(text(d.render(104)).some((l) => /^EXPERTS › MoE 39 · .* +token #51 /.test(l)), "esc: the layer page");
 	d.handleInput(KEY.esc);
-	assert.ok(text(d.render(104)).some((l) => l.startsWith(LABELS.forToken('" w51"')) && l.endsWith(LABELS.source.session)), "esc again: the grids");
+	assert.ok((await settle(d, 104)).some((l) => l.startsWith(LABELS.forToken('" w51"')) && l.endsWith("session · 3 replies · 8,200 tok")), "esc again: the grids");
 });
 
-test("the ? text: the grids their explanation; the layer page the rule and both ranks; the expert page the rule and its source's", async () => {
+test("the ? text full size: the grids and the layer page EXPERTS' recipe, the expert page its own, at 140 whole", async () => {
 	const { d, host } = dock(78);
 	host.captions = true;
 	d.full = true;
-	await settle(d, 104);
-	const footer = () => text(d.render(104)).slice(-4).join(" ");
-	assert.ok(footer().includes(EXPLAIN.EXPERTS_WINDOW.slice(0, 40)) && !footer().includes(EXPERT_HELP.rank.all), "the grids: no ranked list, no rank help");
+	await settle(d, 140);
+	const shows = (want: string) => { const all = text(d.render(140)).map((l) => l.trim()).join(" ").replace(/ +/g, " "); return all.includes(want.replace(/\n/g, " ")); };
+	assert.ok(shows(RECIPE.EXPERTS) && !shows(RECIPE.EXPERT), "the grids: EXPERTS'");
 	d.handleInput(KEY.enter);
-	await settle(d, 104);
-	let lines = text(d.render(104));
-	assert.ok(lines.includes(EXPERT_HELP.rule) && !lines.some((l) => l.includes(EXPERT_HELP.rank.all)), "the layer page: the rule, no ranks");
+	await settle(d, 140);
+	assert.ok(shows(RECIPE.EXPERTS), "the layer page: EXPERTS'");
 	d.handleInput(KEY.enter);
-	await settle(d, 104);
-	lines = text(d.render(104));
-	assert.ok(lines.includes(EXPERT_HELP.rule) && lines.includes(EXPERT_HELP.rank.all) && !lines.some((l) => l.includes(EXPERT_HELP.rank.session)), "the expert page");
-	host.expertSource = "session";
-	assert.ok(text(d.render(104)).includes(EXPERT_HELP.rank.session), "its source's");
-	for (const l of [EXPERT_HELP.rule, EXPERT_HELP.rank.all, EXPERT_HELP.rank.session]) assert.ok(!l.includes("—") && l.length <= 97);
+	await settle(d, 140);
+	assert.ok(shows(RECIPE.EXPERT) && !shows(RECIPE.EXPERTS), "the expert page: its own");
 });
 
 test("the layer page's grid the same size following or paused: room kept for the wider legend", () => {
 	const th = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
 	const grid = { layer: LAYER, cols: 32, rows: 16, cells: new Array(512).fill(0) };
 	for (let w = 97; w <= 160; w++) {
-		const at = (held: boolean) => layerPage(th, { layer: LAYER, sel: 5, text: " x", grid, held, mine: [[12, 0.5]], sps: [undefined],
-			source: "all", row: 0, n: 0, first: 0, at: -1, right: false }, palette(th), w, 50).findIndex((l) => plain(l).startsWith("EXPERTS FOR"));
+		const at = (held: boolean) => layerPage(th, { layer: LAYER, sel: 5, text: " x", grid, held, mine: [[12, 0.5]], sp: undefined,
+			scope: "all chats", row: 0, n: 0, first: 0, at: -1, right: false }, palette(th), w, 50).findIndex((l) => plain(l).startsWith("EXPERTS FOR"));
 		assert.equal(at(true), at(false), `w=${w}`);
 	}
 });
@@ -593,9 +620,9 @@ test("the layer page's cursor past a shorter list: the cursor, the key line and 
 	const lines = text(d.render(104)), head = lines.findIndex((l) => l.startsWith("EXPERTS FOR "));
 	const e = Number(/^▸ #(\d+) /.exec(lines[head + 3])![1]);
 	assert.equal(lines.slice(head + 1).filter((l) => /^▸ #/.test(l)).length, 1, "on the last of three");
-	assert.equal(lines.at(-1), layerKeys(LABELS.source.session, e), "the key line names it");
+	assert.equal(lines.at(-1), layerKeys(LABELS.scope.reply, e), "the key line names it");
 	d.handleInput(KEY.enter);
-	assert.ok(text(d.render(104)).some((l) => l === `EXPERTS › layer 39 › #${e}`), "enter opens it");
+	assert.ok(text(d.render(104)).some((l) => l === `EXPERTS › MoE 39 › #${e}`), "enter opens it");
 	d.handleInput(KEY.esc);
 	d.handleInput(KEY.up);
 	assert.match(text(d.render(104))[head + 2], /^▸ #/, "↑ from the last of three: the second");
@@ -615,19 +642,18 @@ test("s and S on the layer and expert pages: nothing (the lens under them stays)
 	}
 });
 
-test("the pages' geometry: the same lines at every size, for every token, expert, layer and source; with no tally a dash", async () => {
+test("the pages' geometry: the same lines at every size, for every token, expert, layer and scope; with no tally a dash", async () => {
 	const where = (lines: string[]) => {
-		const top = lines.findIndex((l) => /^EXPERTS › layer \d+ › #\d+/.test(l));
+		const top = lines.findIndex((l) => /^EXPERTS › MoE \d+ › #\d+/.test(l));
 		const at = (re: RegExp) => lines.findIndex((l) => re.test(l)) - top;
 		return [top, at(new RegExp(`^${LABELS.tokens} `)), at(new RegExp(`│ ${LABELS.mixed}`)), at(new RegExp(`^${LABELS.reply}$`)), at(/^thinking/)];
 	};
-	const layerAt = (lines: string[]) => [lines.findIndex((l) => /^EXPERTS › layer \d+ /.test(l)), lines.findIndex((l) => l.startsWith("EXPERTS FOR "))];
+	const layerAt = (lines: string[]) => [lines.findIndex((l) => /^EXPERTS › MoE \d+ /.test(l)), lines.findIndex((l) => l.startsWith("EXPERTS FOR "))];
 	let first: number[] | undefined;
 	for (const [width, rows] of [[100, 51], [104, 78], [130, 125]]) {
 		let here: number[] | undefined, lp: number[] | undefined;
-		for (const tally of [true, false]) for (const source of ["all", "session"]) for (const move of [0, 1]) {
-			const { d, host } = dock(rows, { tally });
-			host.expertSource = source;
+		for (const tally of [true, false]) for (const source of ["all", "session", "reply"] as const) for (const move of [0, 1]) {
+			const { d } = dock(rows, { tally, scope: source });
 			d.full = true;
 			await settle(d, width);
 			d.handleInput(KEY.enter);
@@ -651,8 +677,8 @@ test("the pages' geometry: the same lines at every size, for every token, expert
 			const w = where(lines);
 			here ??= w;
 			assert.deepEqual(w, here, `${width}x${rows} ${tally} ${source} ${move}: ${w} vs ${here}`);
-			if (!tally) {
-				assert.equal(lines[w[0] + 1], `- · ${LABELS.source[source as "all" | "session"]}`);
+			if (!tally && source !== "reply") {
+				assert.equal(lines[w[0] + 1], `- · ${LABELS.scope[source]}`);
 				assert.equal(lines[w[0] + 5].slice(0, 1), "-");
 			}
 		}
@@ -661,4 +687,23 @@ test("the pages' geometry: the same lines at every size, for every token, expert
 		assert.deepEqual(rel, first, "the page's own lines the same at every size");
 		assert.ok(here![0] + EXPERT_LINES <= rows);
 	}
+});
+
+test("a live token with no routing at some layers (their shares 0): every layer keeps its place, those empty as a saved reply's: no experts, no lights, no count", async () => {
+	const { live, d, urls } = dock(63, { streaming: true });
+	const blank = (i: number) => { const t = tok(i); for (let j = LAYER * K; j < (LAYER + 1) * K; j++) (t.experts[j] = 0), (t.expert_w[j] = 0); return t; };
+	for (let i = 120; i < 130; i++) onEvent(live, blank(i));
+	const toks = live.reply!.tokens, x = (d as any).experts;
+	assert.equal(routedLayers(toks), L);
+	assert.deepEqual(tokenExperts(toks[125], LAYER), []);
+	assert.deepEqual(tokenExperts(toks[125], LAYER + 1), tokenExperts(tok(125), LAYER + 1), "the next layer its own");
+	assert.equal(replyCount(toks, LAYER).n, 120, "not counted there");
+	assert.equal(replyCount(toks, LAYER + 1).n, 130);
+	d.sel = 125;
+	d.render(255);
+	await new Promise((r) => setTimeout(r, 5));
+	const page = x.xpLayer(live.reply, 125);
+	assert.deepEqual([page.layer, page.mine], [LAYER, []]);
+	assert.ok(page.grid.cells.every((c: number | null) => !c), "no light");
+	assert.ok(urls.filter((u) => u.includes("layer=")).some((u) => u.includes(`layer=${LAYER}`)), "asked for the same layer");
 });

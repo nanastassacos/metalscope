@@ -155,7 +155,7 @@ def differentiable(model, sources: list[int], hyper: bool):
         restore_rope()
 
 
-def _make_cache(model):
+def make_cache(model):
     if hasattr(model, "make_cache"):
         return model.make_cache()
     from mlx_lm.models.cache import make_prompt_cache
@@ -169,8 +169,8 @@ def _fresh(st):
     return type(st)(_fresh(x) for x in st) if isinstance(st, (list, tuple)) else st
 
 
-def _arrays(st) -> list:
-    return [a for x in st for a in _arrays(x)] if isinstance(st, (list, tuple)) else \
+def cache_arrays(st) -> list:
+    return [a for x in st for a in cache_arrays(x)] if isinstance(st, (list, tuple)) else \
         [st] if isinstance(st, mx.array) else []
 
 
@@ -178,14 +178,14 @@ def prefix_cache(model, prefix: list[int], b: int, chunk: int = PREFIX_CHUNK):
     """Run the prefix once (no gradients, no probes set) replicated ``b``
     times; return the cache and a snapshot to ``restore`` before each pass."""
     inner = text_model(model)
-    cache = _make_cache(model)
-    # Inkling 2's text model takes its embeddings and draft captures with no default (oMLX 0.8.4 on).
+    cache = make_cache(model)
+    # Inkling 2's text model takes its embeddings and draft captures with no default.
     extra = dict(input_embeddings=None, capture={}) if adapters.find_adapter(model).NAME == "inkling2" else {}
     for a in range(0, len(prefix), chunk):  # bounded attention temporaries
         inner(mx.array([prefix[a:a + chunk]] * b), cache=cache, **extra)
-        mx.eval(_arrays([c.state for c in cache]))
+        mx.eval(cache_arrays([c.state for c in cache]))
     snap = [_fresh(c.state) for c in cache]
-    mx.eval(_arrays(snap))
+    mx.eval(cache_arrays(snap))
     return cache, snap
 
 
@@ -247,7 +247,7 @@ def fit(model, tokenizer, prompts: list, *, dim_batch: int = 64, max_seq_len: in
             all_ids, w0 = _prompt_ids(tokenizer, prompt, max_seq_len)
             prefix, ids = all_ids[:w0], all_ids[w0:]
             T = len(ids)
-            first = 0 if prefix else skip_first  # deep windows have no attention-sink positions
+            first = max(0, skip_first - w0)      # the sink positions are the sequence's first, a shallow window's too
             if T < first + 2:
                 continue
             t0 = time.perf_counter()

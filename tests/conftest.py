@@ -2,6 +2,8 @@ import pytest
 
 # The process-wide data home is set in tests/__init__.py, before this file is imported (as tests.conftest).
 
+pytest.register_assert_rewrite("tests.hosted_helpers")     # its asserts say their values, as a test's do
+
 
 @pytest.fixture(autouse=True)
 def _no_leaked_methods():
@@ -13,6 +15,34 @@ def _no_leaked_methods():
         for name, value in list(vars(obj).items()):
             if getattr(value, "__self__", None) is obj and hasattr(type(obj), name):
                 delattr(obj, name)
+
+
+@pytest.fixture(autouse=True)
+def _no_standing_steers():
+    """The standing steers live on MANAGER, a process-wide object: each test starts without any."""
+    from metalscope.live import MANAGER
+    MANAGER.standing.clear()
+
+
+@pytest.fixture(autouse=True)
+def _manager_restored():
+    """What a test puts on MANAGER (tracers, strength tables, requests) goes with it, and the shutdown flag is down
+    again: a table put there by hand has no stamp, so it would be read in place of a later test's norms.json."""
+    from metalscope import web
+    from metalscope.live import MANAGER
+    held = [(d, dict(d)) for d in (MANAGER.tracers, MANAGER.norm_tables, MANAGER._norm_stamps, MANAGER.requests)]
+    yield
+    for d, before in held:
+        d.clear()
+        d.update(before)
+    web.SHUTTING_DOWN.clear()
+
+
+@pytest.fixture(autouse=True)
+def _events_at_once(monkeypatch):
+    """The live hub hands events to a loop at its next turn, not FLUSH_S later: a test runs its loop a turn and reads."""
+    from metalscope import livestream
+    monkeypatch.setattr(livestream, "FLUSH_S", 0)
 
 
 @pytest.fixture(autouse=True)
@@ -92,9 +122,10 @@ def window(tmp_path, monkeypatch):
     process signalled. ``(home, the memory waits asked for, the process groups signalled)``."""
     from metalscope import gpulock
     from metalscope.learn import job as J
+    from metalscope.omlx import admin as omlx_admin
     monkeypatch.setenv("METALSCOPE_HOME", str(tmp_path))
     waits = []
-    monkeypatch.setattr(gpulock, "wait_no_loading", lambda admin, **k: True)
+    monkeypatch.setattr(omlx_admin, "wait_no_loading", lambda admin, **k: True)
     monkeypatch.setattr(gpulock, "wait_available", lambda need, **k: waits.append(need) or True)
     monkeypatch.setattr(gpulock, "available", lambda: 100 * gpulock.GB)
     killed = []
@@ -102,8 +133,25 @@ def window(tmp_path, monkeypatch):
     return tmp_path, waits, killed
 
 
+@pytest.fixture
+def all_served(monkeypatch):
+    """Every model these tests name counts as served, and no real server is asked (test_cli has the refusal). The
+    learn tests' (their pytestmark)."""
+    from metalscope import backends
+    monkeypatch.setattr(backends, "require_served", lambda name: None)
+
+
+@pytest.fixture
+def dose_units(monkeypatch):
+    """Every model these tests name has dose units (a strength table), but in the test of the check itself. The learn
+    tests' (their pytestmark)."""
+    from metalscope.learn import plan as P
+    monkeypatch.setattr(P, "no_dose_units", lambda model_name: None)
+
+
 @pytest.fixture(autouse=True)
 def omlx_app_left_alone(monkeypatch):
-    """No test opens the real oMLX.app: `omlx start`'s helper (omlx/admin.cli_start) finds no app to open."""
+    """No test opens the real oMLX.app: `omlx start`'s helper (omlx/admin.cli_start) finds no app to open, restart none to quit."""
     from metalscope.omlx import admin
     monkeypatch.setattr(admin, "_app_to_open", lambda: None)
+    monkeypatch.setattr(admin, "_reopen", lambda admin_, cli: None)     # nor quits it (omlx/admin.restart)

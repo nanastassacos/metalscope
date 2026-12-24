@@ -1,6 +1,6 @@
 /**
  * The Steer page (6 on the board): the served model's concepts, the cursor's dose curve, its test chats, the link offer
- * and the page's note; its keys, its requests through the host (widget.ts) and its drawing. The Dock (dock.ts) holds one
+ * and the page's note; its keys, its requests through the host (steering.ts) and its drawing. The Dock (dock.ts) holds one
  * and hands it the keys and the room while the page is shown; the data and its shapes are steerpage.ts'.
  */
 
@@ -37,15 +37,16 @@ export class SteerPage {
 	// The Steer page, for the served model `model` (another model clears it all: resetSteer): its concepts (asked for
 	// when the dock opens, when the page is entered and for another model), the cursor's concept, each concept's dose
 	// under the cursor (the dose itself, so a refetch with other doses cannot leave an index past them), the test
-	// chats' turn per concept and scroll; the last apply's note, one apply at a time and the one queued after it. The
+	// chats' turn per concept and scroll; whether it was drawn since it was opened (`seen`);
+	// the last apply's note, one apply at a time and the one queued after it. The
 	// model's link offer (undefined: not answered; null: none), a link under way, and a refused link's note (`refused`:
 	// "reload" until the reload it asked for answers, then "shown": cleared by the next l, leaving the page or the offer
 	// asked for again).
 	steer: { model?: string; list?: SteerList; error?: string; loading?: boolean; cur: number; dose: Record<string, number>;
 		turn: Record<string, number>; scroll: number; maxScroll: number; note?: Note; busy?: boolean;
-		pending?: { args: string; name?: string }; seen: "" | "out" | "in"; del?: string; deleting?: string; offer?: LinkOffer | null; linking?: boolean;
-		refused?: "reload" | "shown" } =
-		{ cur: 0, dose: {}, turn: {}, scroll: 0, maxScroll: 0, seen: "" };
+		pending?: { args: string; name?: string }; seen: boolean; del?: string; deleting?: string; offer?: LinkOffer | null; linking?: boolean;
+		refused?: "reload" | "shown"; linkPick?: number } =
+		{ cur: 0, dose: {}, turn: {}, scroll: 0, maxScroll: 0, seen: false };
 	private steerSeq = 0;   // the newest concept request: an older answer is dropped
 	private chats = new Map<string, Examples | { error: string } | "loading">();   // by served model and name
 	private mdCache = new Map<string, string[]>();
@@ -116,7 +117,7 @@ export class SteerPage {
 		const st = this.steer;
 		if (st.refused) st.note = st.refused = undefined;
 	}
-	/** l on the Steer page, with the offer shown: Pi's pick list (host.link). Linked: the model's concepts, the offer and
+	/** l on the Steer page, with the offer shown: the candidate picked (host.link). Linked: the model's concepts, the offer and
 	 * the lens steps (LENS) asked for again, the EXPERTS grids and tallies dropped (they move to the model linked to).
 	 * Refused, or no answer: the page asked for again all the same (the link may have gone through; loadOffer). What
 	 * came of it is the page's note; nothing once the model changed or the dock closed. One at a time. */
@@ -151,7 +152,7 @@ export class SteerPage {
 		const v = this.steer.dose[c.name], k = v === undefined ? -1 : c.doses.findIndex((d) => d.dose === v);
 		return k >= 0 ? k : Math.max(0, Math.min(c.doses.length - 1, pickIndex(c)));
 	}
-	private chatKey = (name: string, dose?: number) => `${this.steer.model ?? ""}\u0000${name}\u0000${dose === undefined ? "" : fmt(dose)}`;
+	private chatKey = (name: string, dose: number) => `${this.steer.model ?? ""}\u0000${name}\u0000${fmt(dose)}`;
 	/** The dose the Steer page shows `c`'s test chats at: the one under the cursor (no steering: the picked one's
 	 * chats, their unsteered side alone). */
 	private chatDose(c: SteerConcept): number {
@@ -176,11 +177,10 @@ export class SteerPage {
 		st.scroll = 0;
 		st.maxScroll = Infinity;
 	}
-	/** Ask for `c`'s test chats at `dose` (undefined: the picked one) unless they are here or on their way (`retry`:
-	 * again after a failure). */
-	private loadChats(c: SteerConcept, retry: boolean, dose?: number) {
-		const key = this.chatKey(c.name, dose), have = this.chats.get(key);
-		if (!c.chat || !this.host.steerChats || !(!have || (retry && have !== "loading" && "error" in have))) return;
+	/** Ask for `c`'s test chats at `dose` unless they were asked for already (a failure is not asked again). */
+	private loadChats(c: SteerConcept, dose: number) {
+		const key = this.chatKey(c.name, dose);
+		if (!c.chat || !this.host.steerChats || this.chats.has(key)) return;
 		this.chats.set(key, "loading");
 		const settle = (res: Examples | { error: string }) => {
 			if (this.chats.get(key) === "loading") this.chats.set(key, res);   // not after another model cleared it
@@ -188,11 +188,37 @@ export class SteerPage {
 		};
 		this.host.steerChats(c.name, dose).then(settle, (e: any) => settle({ error: String(e?.message ?? e) }));
 	}
-	/** The delete asked for (d) is called off: any key but y does it (handleInput, before the key does its own). */
-	disarm() {
+	/** What y would do (d's delete, l's link) is called off by key `data`: any key but y does it, l again (the next
+	 * candidate) aside (handleInput, before the key does its own). */
+	disarm(data: string) {
 		const st = this.steer;
-		st.del = undefined;
+		if (data === "y" || (st.del === undefined && st.linkPick === undefined) || (data === "l" && st.linkPick !== undefined)) return;
+		st.del = st.linkPick = undefined;
 		if (st.note?.level === "busy" && !st.busy) st.note = undefined;
+	}
+	/** The standing steer's concept parts with `name` at `dose` (0: without it), as :steer's args (each other part at its
+	 * own dose, in its place); "off" when none is left; undefined when a dose 0 takes nothing out. */
+	private combined(name: string, dose: number): string | undefined {
+		const on = (this.host.live.steer?.parts ?? []).filter((p) => !p.band && !p.control && Number.isFinite(p.strength));
+		const arg = (n: string, d: number) => `${n} ${fmt(d)}`;
+		if (dose === 0 && !on.some((p) => p.name === name)) return undefined;
+		const all = dose === 0 ? on.filter((p) => p.name !== name).map((p) => arg(p.name, p.strength))
+			: on.some((p) => p.name === name) ? on.map((p) => arg(p.name, p.name === name ? dose : p.strength)) : [...on.map((p) => arg(p.name, p.strength)), arg(name, dose)];
+		return all.length ? all.join(" + ") : "off";
+	}
+	/** What the host said (`said`: the `:` line's command) as the page's note, busy meanwhile; nothing said (a job
+	 * started: its block says it), no note. */
+	private async say(busy: string, said: Promise<{ text: string; level: string }>) {
+		const st = this.steer;
+		st.note = { text: busy, level: "busy" };
+		this.tui.requestRender();
+		try {
+			const n = noteOf([await said]);
+			st.note = n?.text ? n : undefined;
+		} catch (e: any) {
+			st.note = { text: String(e?.message ?? e), level: "error" };
+		}
+		this.tui.requestRender();
 	}
 	/** d on the Steer page asks; y then deletes the concept on the checkpoint
 	 * (host.deleteConcept): it leaves the list at once, the cursor on a neighbour, and the list is asked for again.
@@ -246,7 +272,7 @@ export class SteerPage {
 		const st = this.steer, model = this.dock.served();
 		return !!st.list && st.model === model && st.list.model === model && st.list.concepts.some((c) => c.name === name);
 	}
-	/** /steer ARGS through the host (/steer's own handler): a steer set, what is on (steeringText) is the page's note; else
+	/** steer ARGS through the host (the steer command's handler): a steer set, what is on (steeringText) is the page's note; else
 	 * its last error, or the first line of what it said. One at a time: one asked for meanwhile runs after it (the last asked for wins). `name`: the concept
 	 * it steers with, sent only while it is in the list shown for the model served then. */
 	apply(args: string, name?: string) {
@@ -286,18 +312,18 @@ export class SteerPage {
 	 * columns (as many rows as the concepts need, 8 to 16, while the test chats keep their room), the cursor's concept
 	 * with its dose curve, then its test chats (the prompt, no steering beside steered); the key line,
 	 * or (?) what it shows. No reply yet (`r`): the same, the layer count unknown. */
-	renderSteerPage(out: string[], width: number, w: number, height: number, r: Reply | undefined, inspecting: boolean): string[] {
+	renderSteerPage(out: string[], width: number, w: number, height: number, r: Reply | undefined): string[] {
 		const th = this.theme, h = this.host, st = this.steer, offer = !!this.offerShown();
-		const footer = h.captions && inspecting ? [...wrapTextWithAnsi(th.fg("dim", offer ? EXPLAIN.STEER_LINK : `${EXPLAIN.STEER} ${EXPLAIN.STEER_EXAMPLES}`), w).slice(0, 4),
+		const footer = h.captions ? [...wrapTextWithAnsi(th.fg("dim", offer ? EXPLAIN.STEER_LINK : `${EXPLAIN.STEER} ${EXPLAIN.STEER_EXAMPLES}`), w).slice(0, 4),
 			th.fg("faint", fit("? the keys again", w))]
 			: padAbove(this.dock.one ? 2 : 1, this.dock.boardNote ? noteLines(th, this.dock.boardNote, w, this.dock.one ? 2 : 1)
-				: wrapKeys(steerKeys(w, this.dock.one ? 2 : 1, st.list?.concepts[st.cur]?.chat ?? true, !!h.live.steer?.parts.length, inspecting, offer), w).map((l) => th.fg("dim", fit(l, w))));
+				: wrapKeys(steerKeys(w, this.dock.one ? 2 : 1, st.list?.concepts[st.cur]?.chat ?? true, this.onNames().includes(st.list?.concepts[st.cur]?.name ?? "\u0000"), offer, !!h.command), w).map((l) => th.fg("dim", fit(l, w))));
 		const rows = height - out.length - 1 - footer.length;
-		const view = this.steerView(r, inspecting, true);
+		const view = this.steerView(r);
 		const n = view.list?.concepts.length ?? 0, { stacked, across } = steerColumns(w);
 		// Stacked (narrow): the list over the detail (about 12 lines), its rows leaving the test chats some.
 		const listRows = stacked ? Math.max(3, Math.min(STEER_ROWS, Math.ceil(n / across), rows - 20)) : Math.max(STEER_ROWS, Math.min(16, Math.ceil(n / 2), rows - 30));
-		const body = steerPanel(th, view, w, true, listRows).map((l) => fit(l, w));
+		const body = steerPanel(th, view, w, listRows).map((l) => fit(l, w));
 		const c = st.list?.concepts[st.cur];
 		if (c) {
 			body.push(ruleLine(th, w));
@@ -305,7 +331,7 @@ export class SteerPage {
 			else {
 				// The chats at the dose under the cursor (no steering: the unsteered replies alone).
 				const at = this.chatDose(c), plainOnly = c.doses[this.doseIndex(c)]?.dose === 0;
-				this.loadChats(c, false, at);
+				this.loadChats(c, at);
 				const ex = this.chats.get(this.chatKey(c.name, at));
 				if (!ex || ex === "loading") body.push(th.fg("dim", `asking for the test chats at ${fmt(at)}…`));
 				else if ("error" in ex) body.push(th.fg("dim", cut(`no saved chat at ${fmt(at)}`, w)));
@@ -320,23 +346,25 @@ export class SteerPage {
 		}
 		const lines = body.slice(0, rows).map((l) => fit(l, w));
 		while (lines.length < rows) lines.push(fit("", w));
-		return this.dock.frame([...out, ...lines, ruleLine(th, w), ...footer], width, height, []);
+		return this.dock.frame([...out, ...lines], width, height, [ruleLine(th, w), ...footer]);
 	}
-	/** The Steer page's data: the served model's concepts (asked for again on stepping in, or for another model), the cursor's
+	/** The concepts in the steer on. */
+	private onNames = () => (this.host.live.steer?.parts ?? []).map((p) => p.name);
+	/** The Steer page's data: the served model's concepts (asked for again when it is opened, or for another model), the cursor's
 	 * concept and dose, the steer on. */
-	private steerView(r: Reply | undefined, inspecting: boolean, focused: boolean) {
-		const h = this.host, st = this.steer, live = h.live, seen = inspecting ? "in" : "out";
+	private steerView(r: Reply | undefined) {
+		const h = this.host, st = this.steer, live = h.live;
 		if (h.steering && this.dock.served() !== st.model) this.loadSteer();
-		else if (h.steering && !st.loading && seen === "in" && st.seen !== "in") this.loadSteer();
-		st.seen = seen;
+		else if (h.steering && !st.loading && !st.seen) this.loadSteer();
+		st.seen = true;
 		const cs = st.list?.concepts;
 		if (cs?.length) st.cur = Math.max(0, Math.min(cs.length - 1, st.cur));
 		let nLayers: number | undefined;
 		if (r && (!r.model || !st.model || r.model.split("/").pop() === st.model))
 			for (let i = r.tokens.length - 1; i >= 0 && !nLayers; i--) nLayers = r.tokens[i].n_layers ?? undefined;
-		return { list: st.list, error: st.error ?? (h.steering ? undefined : "steering is not ready: use /steer"), model: st.model, cur: st.cur,
+		return { list: st.list, error: st.error ?? (h.steering ? undefined : "steering is not ready: use :steer"), model: st.model, cur: st.cur,
 			dose: cs?.length ? this.doseIndex(cs[st.cur]) : 0, on: new Map((live.steer?.parts ?? []).map((p) => [p.name, p.strength])), nLayers,
-			note: st.note, focused, offer: this.offerShown() };
+			note: st.note, offer: this.offerShown() };
 	}
 	/** The Steer page's keys: 6 the board, esc the keyboard back (the page kept), q leaves at once, ↑/↓ a concept, ←/→ a
 	 * dose (the test chats at it), enter steers with it, x off, n/N a turn of the test chats, the page keys scroll them, ?
@@ -348,7 +376,7 @@ export class SteerPage {
 		if (data === STEER_KEY || data === "q") {
 			this.dropRefusal();
 			this.dock.steerPage = false;
-			st.seen = "";
+			st.seen = false;
 			if (data === "q") this.dock.boardKey(data);
 			return;
 		}
@@ -358,15 +386,30 @@ export class SteerPage {
 			this.dock.steerPage = false;
 			return this.dock.setMini(true);
 		}
-		if (data === "x") return this.apply("off");
+		if (data === "x") {
+			const c = st.model === this.dock.served() ? st.list?.concepts[st.cur] : undefined;
+			return this.apply((c && this.combined(c.name, 0)) || "off");
+		}
 		if (this.host.steering && this.dock.served() !== st.model) return this.loadSteer();
 		const offer = this.offerShown();
-		if (data === "l" && offer) return void this.linkKey(offer);
+		// l: the next candidate to link to (the first at first), y links it.
+		if (data === "l" && offer && this.host.link && !st.linking) {
+			const k = st.linkPick === undefined ? 0 : (st.linkPick + 1) % offer.candidates.length;
+			st.linkPick = k;
+			st.note = { text: `y links ${offer.model} to ${offer.candidates[k].name}${offer.candidates.length > 1 ? " · l the next" : ""}`, level: "busy" };
+			return;
+		}
+		if (data === "y" && offer && st.linkPick !== undefined) {
+			const c = offer.candidates[st.linkPick];
+			st.linkPick = undefined;
+			return void (c && this.linkKey({ ...offer, candidates: [c] }));
+		}
 		const list = st.list?.concepts;
 		if (!list?.length) return;
 		st.cur = Math.max(0, Math.min(list.length - 1, st.cur));
 		const c = list[st.cur];
 		if (data === "n" || data === "N") return this.stepTurn(c, data === "n" ? 1 : -1);
+		if (data === "c" && this.host.command) return void this.say(`calibrating ${c.name}…`, this.host.command(`concept calibrate ${c.name}`));
 		if (matchesKey(data, "pageUp") || matchesKey(data, "pageDown")) {
 			st.scroll = Math.max(0, Math.min(st.maxScroll, st.scroll + (matchesKey(data, "pageUp") ? -10 : 10)));
 			return;
@@ -383,9 +426,11 @@ export class SteerPage {
 			if (!st.busy) st.note = undefined;
 		} else if (matchesKey(data, "enter")) {
 			const d = c.doses[this.doseIndex(c)];
-			// Never chat-tested and nothing on: enter has nothing to do but say how to use it.
-			if (d && !c.chat && !this.host.live.steer?.parts.length) st.note = { text: reading(c, d)[1], level: "info" };   // drawn as the reading
-			else if (d) this.apply(d.dose === 0 ? "off" : `${c.name} ${fmt(d.dose)}`, d.dose === 0 ? undefined : c.name);
+			// A dose added to the steer on, or its own changed; no steering takes it out. Nothing to take out (never chat-tested,
+			// or not in the steer): enter has nothing to do but say how to use it.
+			const args = d && this.combined(c.name, d.dose);
+			if (d && !args) st.note = { text: reading(c, d, this.onNames())[1], level: "info" };   // drawn as the reading
+			else if (args) this.apply(args, d!.dose === 0 ? undefined : c.name);
 		}
 	}
 }

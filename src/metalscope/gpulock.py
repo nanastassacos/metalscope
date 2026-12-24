@@ -1,8 +1,8 @@
 """The GPU lock and the memory checks around a run that loads its own model copy.
 
 Why: a served model and a run's own copy of it (``concept learn``, ``jlens learn``) do not both fit in memory
-(Flash Next is near 100 GB of a 128 GB Mac), so the served model is unloaded first. oMLX loads a model on demand when a request asks for it, so without a lock a single chat message
-mid-run would load it again beside the run's copy.
+(Flash Next is near 100 GB of a 128 GB Mac), so the served model is unloaded first. oMLX loads a model on demand when
+a request asks for it, so without a lock a single chat message mid-run would load it again beside the run's copy.
 
 The lock is an ``flock`` on ``<home>/gpu.lock``:
 
@@ -349,39 +349,6 @@ class Watchdog(threading.Thread):
 
     def stop(self) -> None:
         self._halt.set()
-
-
-# ------------------------------------------------------------------ unload
-
-def wait_unloaded(admin, model_id: str, timeout: float = 180.0, sleep: float = 1.0,
-                  log: Callable[[str], None] = print) -> bool:
-    """Poll oMLX until ``model_id`` is neither loaded nor loading. oMLX's
-    unload answers 202 while it aborts active requests, before the model is
-    gone, so the answer alone does not mean the memory is free."""
-    deadline = time.monotonic() + timeout
-    while True:
-        state = next((m for m in admin.admin_models() if m.get("id") == model_id), None)
-        if state is None or (not state.get("loaded") and not state.get("is_loading")):
-            return True
-        if time.monotonic() >= deadline:
-            log(f"{model_id} still {'loading' if state.get('is_loading') else 'loaded'} after {timeout:.0f}s")
-            return False
-        time.sleep(sleep)
-
-
-def wait_no_loading(admin, timeout: float = 300.0, sleep: float = 2.0, log: Callable[[str], None] = print) -> bool:
-    """Poll until no model is loading. A load that passed oMLX's guard just
-    before the lock was taken keeps going; its weights are not resident yet,
-    so a memory reading taken meanwhile would be too high."""
-    deadline = time.monotonic() + timeout
-    while True:
-        loading = [m["id"] for m in admin.admin_models() if m.get("is_loading")]
-        if not loading:
-            return True
-        if time.monotonic() >= deadline:
-            log(f"still loading after {timeout:.0f}s: {', '.join(loading)}")
-            return False
-        time.sleep(sleep)
 
 
 def model_bytes(path: str) -> int:

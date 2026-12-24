@@ -1,4 +1,4 @@
-"""`metalscope top`: the dock full-screen in a terminal of its own (frontends/top), watching every client's traced
+"""`metalscope top`: the front end, full-screen in a terminal of its own (frontends/top), watching every client's traced
 replies on one server. It runs under node as one bundled file, frontends/top/dist/top.mjs: the wheel carries it
 (`python -m metalscope.top` builds it before `uv build`); in a checkout it is built here with esbuild when the folder
 has its dev packages (`npm install` there) and the sources, package.json or the installed pi-tui are newer.

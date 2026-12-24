@@ -2,12 +2,9 @@
 
 import { type ConceptInfo, parseConcepts } from "../../concept.ts";
 
-/** One /concept list row as steerListLine draws it: name, good in chat, dose. */
-export const listRow = (name: string, good: string, dose: string, w = 12) => `${name.padEnd(w)}  ${good.padEnd(14)}  ${dose}`;
-
 export const info: ConceptInfo = {
-	name: "fluffy", title: "Fluffy", description: "soft things", model: "m",
-	reader: { layer: 20, strength: 0.8, concept: 0.84, control: 0.14 },
+	name: "fluffy", title: "Fluffy", model: "m",
+	reader: { layer: 20 },
 	generation: { edge: 1.6 },
 	steer: { layer: 20, strength: 0.8, basis: "chat" },
 };

@@ -4,7 +4,9 @@ METALSCOPE_HOME).
     settings.json   {"mode": "off" | "on", "steer": true | false, "trace_budget": bytes, "trace_auto": true | false
                      (retention.py), "lens_step": "small" | "medium" | "large" (how many layers the lenses read,
                      lens_reads, jlens.lens_steps) | "off", "attn": true | false (attention captured where the engine
-                     records it; on unless false)}
+                     records it; on unless false), "attn_heads": true | "prompt" | false (experimental: with it, each
+                     head's weight on the sources kept, oMLX and ds4: true on the reply's rows, "prompt" the prompt's
+                     too (oMLX); off unless set)}
                     (settings.lock orders its writers)
     traces/         one directory per traced response
     index.jsonl     one line per saved trace (index.lock orders its writers)
@@ -27,26 +29,49 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
-PI_PACKAGE = Path(__file__).resolve().parent / "frontends" / "pi"   # the Pi front end, shipped inside the package
 MODES = ("off", "on")
+# What a reader sees a layer's write (write_norm, the feed's ``writes``) called: the size of what the layer added to the
+# token's state, not its effect on the output. One place (top's: draw.ts CONTRIB): a rename is one edit.
+CONTRIBUTION = "raw layer contribution"
 HEADER = "x-scope-trace"
-# Lets a client (e.g. the Pi extension) pick out its own requests on the live stream.
+# Lets a client pick out its own requests on the live stream.
 CLIENT_HEADER = "x-scope-trace-client"
 # Steering (steer.py): refused unless settings["steer"] is true (`metalscope steering on`).
 STEER_HEADER = "x-scope-steer"
 STEER_RESPONSE_HEADER = "x-scope-steer-accepted"
 # How a steered request refused by the server's steering setup begins (a 503; asking again cannot help it).
 NO_STEERING = "metalscope could not set up steering"
-# An earlier reply answered again from one token, with a steer at that token only (steer.parse_edit; the ds4 proxy).
+# An earlier reply answered again from one token, with a steer at that token only (steer.parse_edit; edit.py).
 EDIT_HEADER = "x-scope-edit"
+# The marks that open and end a reply's thinking, every chat format's: <think> </think> (Qwen, DeepSeek V4, Inkling 2
+# as oMLX parses it), [THINK] [/THINK] (Mistral 5 Nano), Muse Glimmer's message to itself (the reply opens it after
+# the prompt's "<|start|>assistant"; it ends with <|eom|> and the answer's header: token runs, not one token each).
+# Read over the text, a mark where it ends and only where it changes the state (an end mark ends open thinking):
+# think.py (grading, edit.ChatText, the live feed's prompt state); top's mirror: draw.ts THINK_OPEN, THINK_CLOSE,
+# thinkStep, thinkEnd (fixtures/think-marks.json holds both sides to one rule). No mark is inside another.
+THINK_MARKS = (("<think>", "</think>"), ("[THINK]", "[/THINK]"),
+               (" to=self<|message|>", "<|eom|><|start|>assistant to=user<|message|>"))
+# Tool call openers, where an edit's reply stops (edit.py; top's mirror: state.ts TOOL_OPENERS). ds4-server's
+# (ds4_server.c find_any_tool_start): Qwen's, DeepSeek V4.1's and V4's DSML; then Inkling 2's, one token, literal in its
+# raw tokens (oMLX stops at it as a stop sequence of tokens); Mistral 5 Nano's (a control token: in llama-server's
+# completion text only as a preserved token, LlamaHost.stream_bytes; read from llama-server's source, not measured);
+# Muse Glimmer's (its template's, not measured).
+TOOL_OPENERS = ["<tool_call>", "<tool_calls>", "<｜DSML｜ calls>", "<｜DSML｜tool_calls>", "<DSML｜tool_calls>",
+                "<|content_invoke_tool_json|>", "[TOOL_CALLS]", "<atem:function_calls>"]
+# The thinking marks and tool call openers llama-server is asked to keep in a completion's text (preserved_tokens):
+# it writes a control token's text (Mistral's [/THINK], [TOOL_CALLS]) only when preserved, and ignores one that is not
+# a single token (LlamaHost.stream_bytes, calibrate.FIELDS), so a mark that is a run of tokens gives its <|...|> ones.
+PRESERVED_TOKENS = list(dict.fromkeys([*(t for pair in THINK_MARKS for m in pair
+                                          for t in re.findall(r"<\|\w+\|>", m) or [m]), *TOOL_OPENERS]))
 # How many layers a trace reads the lenses at: one of LENS_SIZES, fewest first (jlens.lens_steps), by its index (a
-# step: the dock's - +), each lens lens_reads layers spread over the depth; the default medium. LENS_OFF: none (a
+# step: top's - +), each lens lens_reads layers spread over the depth; the default medium. LENS_OFF: none (a
 # trace without the lenses: probabilities, routing and steering only). Settings and traces keep the step's name
 # (lens_name).
 LENS_SIZES = ("small", "medium", "large")
@@ -63,7 +88,8 @@ _FIVE_STEPS = {0: "small", 1: "small", 2: "medium", 3: "medium", 4: "large", -1:
 def lens_reads(n_layers: int) -> list[int]:
     """How many layers each size reads on a model of ``n_layers`` (LENS_SMALL, LENS_MEDIUM, LENS_LARGE), fewest first:
     none fewer than the size before, none more than the model has (two sizes can then read the same)."""
-    want = [LENS_SMALL, min(LENS_MEDIUM_MAX, int(n_layers * LENS_MEDIUM + 0.5)), min(LENS_LARGE_MAX, int(n_layers * LENS_LARGE))]
+    want = [LENS_SMALL, min(LENS_MEDIUM_MAX, int(n_layers * LENS_MEDIUM + 0.5)),
+            min(LENS_LARGE_MAX, int(n_layers * LENS_LARGE))]
     return [min(n_layers, max(want[:i + 1])) for i in range(len(want))]
 
 
@@ -101,7 +127,7 @@ def env(name: str, default: str | None = None) -> str | None:
 
 
 def home() -> Path:
-    """The data home: ``METALSCOPE_HOME`` when set (empty counts as unset, as in Pi), else ~/.metalscope. Resolved on
+    """The data home: ``METALSCOPE_HOME`` when set (empty counts as unset), else ~/.metalscope. Resolved on
     every call (tests and background threads see the environment as it is now)."""
     override = env("HOME")
     return Path(override) if override else Path.home() / ".metalscope"
@@ -156,10 +182,10 @@ def read_json(path, default=None):
 
 def atomic_write(path, text: str) -> None:
     """Write ``text`` to ``path`` via a temp file and rename, so a reader (the
-    server polling profiles, vectors or pages) never sees a partial file."""
+    server polling profiles or vectors) never sees a partial file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # A unique temp name: two writers of the same file (two page loads rebuilding it) must not share one.
+    # A unique temp name: two writers of the same file must not share one.
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
@@ -176,8 +202,8 @@ def atomic_write(path, text: str) -> None:
 @contextlib.contextmanager
 def file_lock(path):
     """An flock on ``path`` (made when missing), held for the ``with``: around a read-modify-write of a file that
-    oMLX's server, the ds4 proxy and the command line may all change at once. It orders threads too (each ``with``
-    opens the file anew, and an flock belongs to the open file)."""
+    oMLX's server, a hosted engine's proxy and the command line may all change at once. It orders threads too (each
+    ``with`` opens the file anew, and an flock belongs to the open file)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
@@ -227,20 +253,30 @@ def int_keys(d) -> dict:
     return {int(k): v for k, v in (d or {}).items()}
 
 
-def save_settings(**changes) -> dict:
+def check_settings(data: dict) -> None:
+    """ValueError naming the first setting save_settings would refuse (an earlier value hand-edited in the file too)."""
+    if data["mode"] not in MODES:
+        raise ValueError(f"mode must be one of {MODES}")
+    if not isinstance(data.get("steer", False), bool):
+        raise ValueError("steer must be true or false")
+    n = data.get("trace_budget")
+    if n is not None and (not isinstance(n, int) or isinstance(n, bool) or n <= 0):
+        raise ValueError("trace_budget must be a number of bytes above 0")
+    if not (isinstance(data.get("attn_heads", False), bool) or data["attn_heads"] == "prompt"):
+        raise ValueError("attn_heads must be true, false or \"prompt\"")
+    for key in ("trace_auto", "attn"):
+        if not isinstance(data.get(key, True), bool):
+            raise ValueError(f"{key} must be true or false")
+
+
+def save_settings(*drop: str, **changes) -> dict:
+    """``changes`` saved, the keys ``drop`` names removed (a setting put back to unset)."""
     with file_lock(home() / "settings.lock"):
         data = load_settings()
         data.update(changes)
-        if data["mode"] not in MODES:
-            raise ValueError(f"mode must be one of {MODES}")
-        if not isinstance(data.get("steer", False), bool):
-            raise ValueError("steer must be true or false")
-        n = data.get("trace_budget")
-        if n is not None and (not isinstance(n, int) or isinstance(n, bool) or n <= 0):
-            raise ValueError("trace_budget must be a number of bytes above 0")
-        for key in ("trace_auto", "attn"):
-            if not isinstance(data.get(key, True), bool):
-                raise ValueError(f"{key} must be true or false")
+        for key in drop:
+            data.pop(key, None)
+        check_settings(data)
         step = data.get("lens_step", lens_name(LENS_STEP_DEFAULT))
         if lens_index(step) is None:
             if "lens_step" in changes:
@@ -266,10 +302,7 @@ class CaptureConfig:
     # Logit lens: read each recorded residual out through the adapter's
     # readout (final norm + LM head); records the top-k per layer.
     logit_lens_topk: int = 0
-    # Restrict the (expensive) lens to every Nth layer plus the last K, or to
-    # ``logit_lens_layers`` when given (``reads_lens``).
-    lens_every: int = 1
-    lens_last: int = 0
+    # The layers the logit lens reads (``reads_lens``); None = every one.
     logit_lens_layers: Optional[list[int]] = None
     # Jacobian lens (jlens.py): layer -> J_l [d, d]; full top-k readout at
     # ``jlens_layers`` (default: every layer with a J).
@@ -278,17 +311,18 @@ class CaptureConfig:
     jlens_layers: Optional[list[int]] = None
     # A step longer than this (a prompt chunk) reads both lenses on its last
     # ``lens_tail`` rows only, the rows before recorded empty; 0 reads every row.
+    # A traced prefill's chunk whose read-outs are not kept reads none (CaptureSession.reads_head).
     lens_tail: int = 0
     # Attention (hosted engines that record it, Host.max_attn; oMLX, capture.record_attention; settings ``attn``): each
     # attention layer's heaviest ``attn`` sources at the head rows of a forward (a hosted engine's: its last).
     attn: int = 0
+    # With ``attn``, each head's weight on its layer's heaviest sources too (settings ``attn_heads``): True on the
+    # rows that choose reply tokens, "prompt" on a traced prefill's prompt rows too, False none.
+    attn_heads: Union[bool, str] = False
 
-    def reads_lens(self, i: int, n_layers: Optional[int]) -> bool:
-        """Whether the logit lens reads layer ``i``: one of ``logit_lens_layers`` when given, else every
-        ``lens_every``-th and the last ``lens_last``."""
-        if self.logit_lens_layers is not None:
-            return i in self.logit_lens_layers
-        return i % self.lens_every == 0 or (n_layers is not None and i >= n_layers - self.lens_last)
+    def reads_lens(self, i: int) -> bool:
+        """Whether the logit lens reads layer ``i``."""
+        return self.logit_lens_layers is None or i in self.logit_lens_layers
 
 
 LENS_PROMPT_TAIL = 64

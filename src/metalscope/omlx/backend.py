@@ -6,8 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import re
+from pathlib import Path
 
-from .. import config, models, web
+from fastapi import HTTPException
+
+from .. import config, gpulock, models, web
+from ..lookup import Refused, whole
 from . import patches
 from .patches import _refuses_edit, _safe, edit_caps, patch_state
 
@@ -34,7 +39,6 @@ def _chat_template_text(model_path: str) -> str | None:
     """The text ``chat_format`` reads for a model directory: chat_template.jinja, else tokenizer_config.json's
     template (a string, or a list of named templates, all joined), else its Python tokenizer's source
     (``_tokenizer_source``)."""
-    from pathlib import Path
     d = Path(model_path)
     try:
         return (d / "chat_template.jinja").read_text()
@@ -51,12 +55,24 @@ def _chat_template_text(model_path: str) -> str | None:
 
 def chat_format(template: str | None) -> dict:
     """A model's thinking controls, from its chat template. One that reads ``enable_thinking`` takes it in
-    ``chat_template_kwargs`` (Pi's thinking format "qwen-chat-template"). One that only writes <think> always
-    thinks (reasoning, no switch). Otherwise none."""
+    ``chat_template_kwargs`` (thinking format "qwen-chat-template"). One that only writes a thinking mark
+    (config.THINK_MARKS: <think>, Muse Glimmer's message to itself) always thinks (reasoning, no switch). Otherwise
+    none. A Python tokenizer that names its reasoning efforts (``reasoning_effort: Literal[...]``, Qwen4) has them as
+    ``efforts``: a request's ``reasoning_effort`` is sent as one (as hosted.Host.chat_format's); without them such a
+    model thinks at its own default whatever the effort.
+    One whose switch off only sets an effort (Mistral 5 Nano's: ``not enable_thinking`` -> effort low) has no switch
+    either: that effort is its one ``efforts`` entry, so thinking off asks for it and the model counts as thinking
+    anyway (grade.thinks_anyway). Not ended by oMLX's thinking budget of 0: that writes the close tag alone after
+    the prompt, and Nano garbles after it (oMLX 0.8.7 and 0.8.9)."""
     t = template or ""
     if "enable_thinking" in t:
-        return dict(reasoning=True, thinking_format="qwen-chat-template")
-    return dict(reasoning="<think>" in t, thinking_format=None)
+        named = re.search(r"reasoning_effort\s*:\s*Literal\[([^\]]*)\]", t)
+        efforts = [e for e in re.findall(r"[\"'](\w+)[\"']", named.group(1)) if e != "off"] if named else []
+        less = re.search(r"not\s+enable_thinking\s*-?%}\s*{%-?\s*set\s+effort\s*=\s*[\"'](\w+)[\"']", t)
+        if less:
+            return dict(reasoning=True, thinking_format=None, efforts=[less.group(1)])
+        return dict(reasoning=True, thinking_format="qwen-chat-template", **({"efforts": efforts} if efforts else {}))
+    return dict(reasoning=any(o.strip() in t for o, _ in config.THINK_MARKS), thinking_format=None)
 
 
 def _scheduler(entry):
@@ -80,6 +96,7 @@ def chat_formats() -> dict:
                           tested=models.tested("omlx", getattr(e, "config_model_type", None)), **edit(e))
                 for mid, e in entries if e is not None}
     except Exception:
+        patches.log.exception("metalscope: the served models' chat formats could not be read; status lists none")
         return {}
 
 
@@ -101,8 +118,6 @@ def _room_for(scheduler, eng, n: int, rows: int) -> None:
     MemoryMonitor; Flash Next is 24.6 KB a token), plus a chunk's logits (MlxEngine.chunk_bytes). Free memory is
     what the GPU jobs read (gpulock.available) plus MLX's buffer pool in this process, which the reading uses first.
     Not checked when there is no price (no monitor, or it does not know the model)."""
-    from .. import gpulock
-    from ..lookup import Refused
     price = getattr(getattr(scheduler, "memory_monitor", None), "estimate_prefill_peak_bytes", None)
     kv = _safe(price, n, rows) if callable(price) else None
     if not kv:
@@ -126,7 +141,6 @@ async def lookup_lp(tracer, ids: list, start: int, on: bool, job):
     reading is refused, never read expert-major. Before the first pass, a reading that would not fit in free memory
     is refused (_room_for)."""
     from ..engines.mlx import MlxEngine
-    from ..lookup import Refused, whole
     pool = _SERVER.get_server_state().engine_pool
     # The tracer is named by the model's path (the engine's model_name), the pool by its id.
     mid = next((m for m in pool.get_model_ids() if str(getattr(pool.get_entry(m), "model_path", "")) == tracer.name),
@@ -156,14 +170,16 @@ async def lookup_lp(tracer, ids: list, start: int, on: bool, job):
                 raise Refused(409, "oMLX gave back expert slots during the reading: ask again")
             return fn()
         # If cancelled (the client left), it still waits for the pass: the lease and the route's locks outlast it.
-        return await whole(eng.next_logprobs, ids, start, on, chunk, rows)
+        return await whole(lambda: eng.next_logprobs(ids, start, on, run=chunk, rows=rows))
+
+
+NEEDS_KEY = "oMLX's API key required: send Authorization: Bearer <key>, the key in ~/.omlx/settings.json"
 
 
 async def check_key(request) -> None:
     """oMLX's own API key check in front of every /scope route, while oMLX has a key set: its verify_api_key (the main
     key or a sub key, as Bearer or x-api-key; its loopback-only skip setting honoured). Nothing without a key. A
     missing or wrong key: 401 saying what to send; an oMLX whose check moved: 503, never let through."""
-    from fastapi import HTTPException
     server = _SERVER
     if server is None:                   # not patched into a server (a test app)
         return
@@ -178,7 +194,7 @@ async def check_key(request) -> None:
         await verify(request, await bearer(request))
     except HTTPException as exc:
         if exc.status_code == 401:
-            raise HTTPException(status_code=401, detail=web.NEEDS_KEY) from None
+            raise HTTPException(status_code=401, detail=NEEDS_KEY) from None
         raise
 
 
@@ -188,4 +204,4 @@ async def check_key(request) -> None:
 # every route needs oMLX's API key while one is set (check_key).
 BACKEND = web.Backend(engine="omlx", caps=frozenset({"load_copy"}), chat_formats=chat_formats,
                       gpu_lock_enforced=lambda: patches.GPU_LOCK_ENFORCED, patches=patch_state, more_caps=edit_caps,
-                      lookup=lookup_lp, credential=check_key)
+                      lookup=lookup_lp, credential=check_key, resolve_model=resolve_model)

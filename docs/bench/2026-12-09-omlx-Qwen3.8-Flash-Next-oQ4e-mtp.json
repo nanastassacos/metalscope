@@ -1,0 +1,489 @@
+{
+ "model": "Qwen3.8-Flash-Next-oQ4e-mtp",
+ "engine": "omlx",
+ "url": "http://127.0.0.1:8008",
+ "machine": "Apple M5 Max, 128 GB, macOS 26.5.2",
+ "caps": [
+  "edit_at",
+  "load_copy",
+  "lookup"
+ ],
+ "when": "2026-12-09 23:17",
+ "prompt": "Write a long, detailed story about a lighthouse keeper who finds a message in a bottle. Describe the island, the weather, the keeper's routine and every person in the story. At least 1500 words.",
+ "max_tokens": 300,
+ "repeats": 3,
+ "rest": 60.0,
+ "was": {
+  "lens_step": -1
+ },
+ "speed": [
+  {
+   "traced": false,
+   "step": null,
+   "runs": [
+    {
+     "seconds": 6.3795,
+     "first_s": 0.1652,
+     "last_s": 6.3787,
+     "pieces": 48,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "tps": 48.1
+    },
+    {
+     "seconds": 6.1811,
+     "first_s": 0.1032,
+     "last_s": 6.1801,
+     "pieces": 45,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "tps": 49.2
+    },
+    {
+     "seconds": 6.255,
+     "first_s": 0.1542,
+     "last_s": 6.2541,
+     "pieces": 45,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "tps": 49.0
+    }
+   ],
+   "warmup": {
+    "seconds": 16.0251,
+    "first_s": 5.917,
+    "last_s": 16.0236,
+    "pieces": 64,
+    "tokens": 300,
+    "prompt_tokens": 98,
+    "finish": "length"
+   },
+   "tps": 49.0
+  },
+  {
+   "traced": true,
+   "step": "off",
+   "layers": 0,
+   "runs": [
+    {
+     "seconds": 6.9716,
+     "first_s": 0.2,
+     "last_s": 6.9704,
+     "pieces": 47,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232041-c571367c",
+     "lens_step": "off",
+     "server_tps": 44.5,
+     "tps": 44.2
+    },
+    {
+     "seconds": 7.0628,
+     "first_s": 0.2283,
+     "last_s": 7.0617,
+     "pieces": 48,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232049-1e3b6763",
+     "lens_step": "off",
+     "server_tps": 44.1,
+     "tps": 43.8
+    },
+    {
+     "seconds": 7.0293,
+     "first_s": 0.1959,
+     "last_s": 7.028,
+     "pieces": 47,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232056-0c19f0e7",
+     "lens_step": "off",
+     "server_tps": 44.1,
+     "tps": 43.8
+    }
+   ],
+   "warmup": {
+    "seconds": 7.4405,
+    "first_s": 0.6215,
+    "last_s": 7.4394,
+    "pieces": 45,
+    "tokens": 300,
+    "prompt_tokens": 98,
+    "finish": "length",
+    "trace": "20261209-232033-df0434b6",
+    "lens_step": "off",
+    "server_tps": 44.2
+   },
+   "tps": 43.8
+  },
+  {
+   "traced": true,
+   "step": "small",
+   "layers": 4,
+   "layer_ids": [
+    10,
+    22,
+    34,
+    46,
+    47
+   ],
+   "runs": [
+    {
+     "seconds": 7.539,
+     "first_s": 0.2015,
+     "last_s": 7.5381,
+     "pieces": 52,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232212-fc73fe7b",
+     "lens_step": "small",
+     "server_tps": 41.1,
+     "tps": 40.8
+    },
+    {
+     "seconds": 7.6132,
+     "first_s": 0.2271,
+     "last_s": 7.6124,
+     "pieces": 53,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232220-5745ce9f",
+     "lens_step": "small",
+     "server_tps": 40.7,
+     "tps": 40.5
+    },
+    {
+     "seconds": 7.4838,
+     "first_s": 0.2189,
+     "last_s": 7.4829,
+     "pieces": 52,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232228-c258f78c",
+     "lens_step": "small",
+     "server_tps": 41.4,
+     "tps": 41.2
+    }
+   ],
+   "warmup": {
+    "seconds": 7.4669,
+    "first_s": 0.2108,
+    "last_s": 7.4659,
+    "pieces": 57,
+    "tokens": 300,
+    "prompt_tokens": 98,
+    "finish": "length",
+    "trace": "20261209-232204-39b6316a",
+    "lens_step": "small",
+    "server_tps": 41.6
+   },
+   "tps": 40.8
+  },
+  {
+   "traced": true,
+   "step": "medium",
+   "layers": 16,
+   "layer_ids": [
+    1,
+    4,
+    7,
+    10,
+    13,
+    16,
+    19,
+    22,
+    25,
+    28,
+    31,
+    34,
+    37,
+    40,
+    43,
+    46,
+    47
+   ],
+   "runs": [
+    {
+     "seconds": 8.3795,
+     "first_s": 0.2166,
+     "last_s": 8.3786,
+     "pieces": 62,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232345-4802a29b",
+     "lens_step": "medium",
+     "server_tps": 36.8,
+     "tps": 36.6
+    },
+    {
+     "seconds": 8.2449,
+     "first_s": 0.2265,
+     "last_s": 8.244,
+     "pieces": 55,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232354-79248820",
+     "lens_step": "medium",
+     "server_tps": 37.6,
+     "tps": 37.3
+    },
+    {
+     "seconds": 8.2662,
+     "first_s": 0.2331,
+     "last_s": 8.2654,
+     "pieces": 61,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232403-dd653f2a",
+     "lens_step": "medium",
+     "server_tps": 37.5,
+     "tps": 37.2
+    }
+   ],
+   "warmup": {
+    "seconds": 8.1454,
+    "first_s": 0.204,
+    "last_s": 8.1446,
+    "pieces": 57,
+    "tokens": 300,
+    "prompt_tokens": 98,
+    "finish": "length",
+    "trace": "20261209-232336-549f38f3",
+    "lens_step": "medium",
+    "server_tps": 37.9
+   },
+   "tps": 37.2
+  },
+  {
+   "traced": true,
+   "step": "large",
+   "layers": 24,
+   "layer_ids": [
+    0,
+    2,
+    4,
+    6,
+    8,
+    10,
+    12,
+    14,
+    16,
+    18,
+    20,
+    22,
+    24,
+    26,
+    28,
+    30,
+    32,
+    34,
+    36,
+    38,
+    40,
+    42,
+    44,
+    46,
+    47
+   ],
+   "runs": [
+    {
+     "seconds": 8.6224,
+     "first_s": 0.2268,
+     "last_s": 8.6215,
+     "pieces": 58,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232521-1caa6c3e",
+     "lens_step": "large",
+     "server_tps": 35.9,
+     "tps": 35.6
+    },
+    {
+     "seconds": 8.5695,
+     "first_s": 0.2085,
+     "last_s": 8.5686,
+     "pieces": 57,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232530-33564b2b",
+     "lens_step": "large",
+     "server_tps": 35.9,
+     "tps": 35.8
+    },
+    {
+     "seconds": 8.7154,
+     "first_s": 0.2297,
+     "last_s": 8.7145,
+     "pieces": 60,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "trace": "20261209-232539-8471a692",
+     "lens_step": "large",
+     "server_tps": 35.5,
+     "tps": 35.2
+    }
+   ],
+   "warmup": {
+    "seconds": 8.546,
+    "first_s": 0.2127,
+    "last_s": 8.5443,
+    "pieces": 61,
+    "tokens": 300,
+    "prompt_tokens": 98,
+    "finish": "length",
+    "trace": "20261209-232512-4da40d56",
+    "lens_step": "large",
+    "server_tps": 36.2
+   },
+   "tps": 35.6
+  },
+  {
+   "traced": false,
+   "step": null,
+   "again": true,
+   "runs": [
+    {
+     "seconds": 6.1772,
+     "first_s": 0.1036,
+     "last_s": 6.1766,
+     "pieces": 45,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "tps": 49.2
+    },
+    {
+     "seconds": 6.222,
+     "first_s": 0.106,
+     "last_s": 6.2213,
+     "pieces": 45,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "tps": 48.9
+    },
+    {
+     "seconds": 6.2417,
+     "first_s": 0.1096,
+     "last_s": 6.2411,
+     "pieces": 45,
+     "tokens": 300,
+     "prompt_tokens": 98,
+     "finish": "length",
+     "tps": 48.8
+    }
+   ],
+   "warmup": {
+    "seconds": 6.2211,
+    "first_s": 0.213,
+    "last_s": 6.2206,
+    "pieces": 45,
+    "tokens": 300,
+    "prompt_tokens": 98,
+    "finish": "length"
+   },
+   "tps": 48.9
+  }
+ ],
+ "edit": {
+  "at": 150,
+  "of": 300,
+  "steer": "remove~tiger/18-44",
+  "reply": {
+   "seconds": 8.1417,
+   "first_s": 0.2129,
+   "last_s": 8.1408,
+   "pieces": 57,
+   "tokens": 300,
+   "prompt_tokens": 98,
+   "finish": "length"
+  },
+  "notes": [],
+  "first_s": 0.6388,
+  "end_s": 5.3655,
+  "written": 150,
+  "run": {
+   "seconds": 5.3655,
+   "first_s": 0.6388,
+   "last_s": 5.3648,
+   "pieces": 34,
+   "tokens": 300,
+   "prompt_tokens": 98,
+   "finish": "length"
+  }
+ },
+ "lookup": {
+  "rows": [
+   {
+    "target": 1000,
+    "chars": 4136,
+    "reply": {
+     "seconds": 3.3148,
+     "first_s": 2.3456,
+     "last_s": 3.3142,
+     "pieces": 7,
+     "tokens": 32,
+     "prompt_tokens": 1058,
+     "finish": "length"
+    },
+    "prompt_tokens": 1058,
+    "seconds": 7.05,
+    "trace": "20261209-232928-a2acac47",
+    "read": 31
+   },
+   {
+    "target": 4000,
+    "chars": 15934,
+    "reply": {
+     "seconds": 4.8563,
+     "first_s": 3.9267,
+     "last_s": 4.8545,
+     "pieces": 7,
+     "tokens": 32,
+     "prompt_tokens": 3944,
+     "finish": "length"
+    },
+    "prompt_tokens": 3944,
+    "seconds": 25.7,
+    "trace": "20261209-233038-c9f92006",
+    "read": 31
+   },
+   {
+    "target": 16000,
+    "chars": 65380,
+    "reply": {
+     "seconds": 17.8095,
+     "first_s": 16.16,
+     "last_s": 17.8091,
+     "pieces": 10,
+     "tokens": 32,
+     "prompt_tokens": 16294,
+     "finish": "length"
+    },
+    "prompt_tokens": 16294,
+    "seconds": 132.02,
+    "trace": "20261209-233210-0a6cb9ff",
+    "read": 31
+   }
+  ]
+ },
+ "restored": {
+  "lens_step": -1
+ },
+ "overnight": true
+}

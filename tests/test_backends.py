@@ -1,7 +1,8 @@
 """The two backends as one thing to start, stop and list (backends.py): ds4's models from what it served and the
 GGUF folders, each at its own maximum context; starting one backend's model frees the other's; `metalscope omlx`
-and `metalscope ds4 MODEL` start, `stop` stops, `status --json` is what Pi's /model lists."""
+and `metalscope ds4 MODEL` start, `stop` stops, `status --json` lists every backend's models."""
 
+import contextlib
 import json
 import struct
 from pathlib import Path
@@ -30,7 +31,7 @@ def home(tmp_path, monkeypatch):
     folder.mkdir()
     monkeypatch.setenv("METALSCOPE_DS4_GGUF", str(folder))
     from metalscope.ds4 import build
-    monkeypatch.setattr(build, "build_dir", lambda: tmp_path / "no-build")
+    monkeypatch.setattr(build.BUILD, "build_dir", lambda: tmp_path / "no-build")
     # with their shapes: `start` checks one against its checkpoint's before anything stops
     qwen = gguf(folder / "Qwen3.8-Flash-Next-Q4.gguf", "qwen4exp", qwen4exp__context_length=262144,
                 qwen4exp__block_count=8, qwen4exp__hyper_connection__count=2, qwen4exp__embedding_length=64,
@@ -61,7 +62,7 @@ def test_ds4s_models_are_the_ones_it_served_and_the_servable_files_at_their_full
     assert B.model("ds4", str(v41), name="V41")["name"] == "V41"                      # a new file, named by the caller
     with pytest.raises(SystemExit, match="ds4's models: Qwen3.8-Flash-Next-ds4-q4k, V41-Q2-ds4"):
         B.model("ds4", "nope")
-    with pytest.raises(SystemExit, match="not a model metalscope's ds4 capture covers"):
+    with pytest.raises(SystemExit, match="not a model metalscope's ds4 tracing covers"):
         B.model("ds4", str(home[0] / "gguf" / "V4-old.gguf"))
 
 
@@ -106,7 +107,7 @@ def test_starting_a_ds4_model_serves_it_in_the_background_at_its_full_context(ho
 
         def __init__(self, cmd, **kw):
             started.append(cmd)
-            assert kw["start_new_session"]            # outlives the command (and Pi) that started it
+            assert kw["start_new_session"]            # outlives the command that started it
 
     monkeypatch.setattr(B.subprocess, "Popen", Proc)
     monkeypatch.setattr(B, "_wait", lambda *a, **k: None)                    # --no-wait's wait for the load
@@ -118,7 +119,7 @@ def test_starting_a_ds4_model_serves_it_in_the_background_at_its_full_context(ho
     assert cmd[1:6] == ["-m", "metalscope.cli", "ds4", "serve", str(qwen.resolve())]
     assert cmd[cmd.index("--name") + 1] == "Q-ds4" and cmd[cmd.index("--") + 1:] == ["--mtp", "--ctx", "262144"]
     # The same model at the same context already served: nothing restarts. Another one: ds4 stopped first.
-    # Its record is written as it starts (Pi and a second switch see it loading before its port opens).
+    # Its record is written as it starts (`status` and a second switch see it loading before its port opens).
     assert json.loads((B._host("ds4").home() / "serving.json").read_text())["name"] == "Q-ds4"
     serving[0] = dict(pid=1, name="Q-ds4", ctx=262144, ready=True)
     B.start("ds4", "Q-ds4", wait=False, log=lambda s: None)
@@ -144,7 +145,7 @@ def test_a_serve_log_past_the_limit_is_moved_aside_when_ds4_starts(home, monkeyp
     tmp, qwen, _ = home
     B.register("ds4", "Q-ds4", qwen, [])
     monkeypatch.setattr(B, "free_omlx", lambda log=print: None)
-    monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else None)
+    monkeypatch.setattr(B, "serving", lambda engine: None)
     monkeypatch.setattr(B.subprocess, "Popen", lambda cmd, **kw: SimpleNamespace(pid=4242))
     monkeypatch.setattr(B, "_wait", lambda *a, **k: None)                    # --no-wait's wait for the load
     monkeypatch.setattr(config, "LOG_LIMIT", 100)
@@ -198,7 +199,7 @@ def test_ds4_options_change_only_once_a_load_works_and_a_bare_double_dash_clears
     started = []
     monkeypatch.setattr(B.subprocess, "Popen", lambda cmd, **kw: started.append(cmd) or SimpleNamespace(pid=4242))
     monkeypatch.setattr(B, "_wait", lambda *a, **k: None)
-    monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else None)
+    monkeypatch.setattr(B, "serving", lambda engine: None)
     B.start("ds4", "Q-ds4", args=["--bad-option"], wait=False, log=lambda s: None)
     assert started[-1][started[-1].index("--") + 1:] == ["--bad-option", "--ctx", "262144"]
     assert json.loads((B._host("ds4").home() / "models.json").read_text())["Q-ds4"]["args"] == ["--mtp"]
@@ -211,8 +212,8 @@ def test_ds4_options_change_only_once_a_load_works_and_a_bare_double_dash_clears
 def test_status_names_a_ds4_server_left_running_without_its_serve(monkeypatch, capsys):
     """serve killed (SIGKILL, a crash) leaves its ds4-server holding the model's memory: not "stopped", but the pid
     and the command that stops it."""
-    monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else None)
-    monkeypatch.setattr(B, "models", lambda engine: [] if engine != "ds4" else [])
+    monkeypatch.setattr(B, "serving", lambda engine: None)
+    monkeypatch.setattr(B, "models", lambda engine: [])
     monkeypatch.setattr(B, "memory_free", lambda: 12)
     orphans = [4321]
     monkeypatch.setattr(B, "_servers", lambda engine: [] if engine != "ds4" else orphans)
@@ -257,7 +258,7 @@ def test_ctrl_c_exits_130_without_a_traceback_and_ds4_start_says_the_load_goes_o
     _, qwen, _ = home
     B.register("ds4", "Q-ds4", qwen, ["--mtp"])
     monkeypatch.setattr(B.subprocess, "Popen", lambda cmd, **kw: SimpleNamespace(pid=4242))
-    monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else None)
+    monkeypatch.setattr(B, "serving", lambda engine: None)
 
     def interrupted(*a, **k):
         raise KeyboardInterrupt
@@ -272,7 +273,7 @@ def test_ctrl_c_exits_130_without_a_traceback_and_ds4_start_says_the_load_goes_o
 def test_status_lists_both_backends_for_people_and_for_pi(monkeypatch, capsys):
     monkeypatch.setattr(B, "omlx_models", lambda: dict(up=True, url="http://127.0.0.1:8008", tracing="on", models=[
         dict(name="Flash-oQ4e", ctx=524288, loaded=True, reasoning=True, thinking_format="qwen-chat-template")]))
-    monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else None)
+    monkeypatch.setattr(B, "serving", lambda engine: None)
     monkeypatch.setattr(B, "models", lambda engine: [] if engine != "ds4" else [dict(name="Flash-ds4", gguf="/m/q.gguf", args=["--mtp"], ctx=262144,
                                                        arch="qwen4exp", family="qwen4")])
     monkeypatch.setattr(B, "memory_free", lambda: 91)
@@ -285,7 +286,7 @@ def test_status_lists_both_backends_for_people_and_for_pi(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "oMLX  running" in out and "Flash-oQ4e" in out and "524,288  loaded" in out
     assert "ds4   stopped" in out and "Flash-ds4" in out and "262,144" in out and "memory 91% free" in out
-    # What to do next: switch (either), stop what runs (oMLX here), Pi, and where every command is.
+    # What to do next: switch (either), stop what runs (oMLX here), and where every command is.
     assert "switch  metalscope omlx MODEL · metalscope ds4 MODEL" in out and "stop    metalscope omlx stop\n" in out
     assert "metalscope ds4 stop" not in out and "help    metalscope help (every command)" in out
     cli.main([])                                                    # metalscope alone: the same
@@ -293,7 +294,7 @@ def test_status_lists_both_backends_for_people_and_for_pi(monkeypatch, capsys):
 
 
 def test_omlx_models_say_tested_by_omlxs_model_type_and_edit_as_its_status_does(home, monkeypatch, real_omlx_listing):
-    """`metalscope status` (Pi's /model, doctor): oMLX's chat models with tested and edit as metalscope's status says
+    """`metalscope status` (and doctor): oMLX's chat models with tested and edit as metalscope's status says
     per model; tested, where it does not say (an older hook), by the family oMLX reads from each checkpoint (its admin
     API's config_model_type, models.TESTED); each left out where nothing says; kept for when oMLX is not running."""
     from metalscope.omlx import admin as omlx_admin
@@ -307,8 +308,8 @@ def test_omlx_models_say_tested_by_omlxs_model_type_and_edit_as_its_status_does(
         def listening(self):
             return up[0]
 
-        def _request(self, method, path, **kw):
-            return 200, dict(data=[dict(id="Q", max_model_len=262144), dict(id="G"), dict(id="MarkItDown")])
+        def v1_models(self, timeout=10):
+            return [dict(id="Q", max_model_len=262144), dict(id="G"), dict(id="MarkItDown")]
 
         def admin_models(self):
             if isinstance(admin, Exception):
@@ -321,6 +322,7 @@ def test_omlx_models_say_tested_by_omlxs_model_type_and_edit_as_its_status_does(
     flags = lambda: [(m["name"], m.get("tested"), m.get("edit")) for m in B.omlx_models()["models"]]
     # The server's word first (G: tested, its edit not known while it is not loaded), whatever the admin API says.
     assert flags() == [("Q", True, True), ("G", True, None)]
+    assert [m.get("family") for m in B.omlx_models()["models"]] == ["qwen3_5_moe", "gemma4"]   # doctor's experts etc.
     admin = omlx_admin.ServerError("no API key")                              # the admin API refused: the server's still
     assert flags() == [("Q", True, True), ("G", True, None)]
     admin = [dict(id="Q", config_model_type="qwen3_5_moe"), dict(id="G", config_model_type="gemma4")]
@@ -330,13 +332,15 @@ def test_omlx_models_say_tested_by_omlxs_model_type_and_edit_as_its_status_does(
     assert flags() == [("Q", True, None), ("G", False, None)]
 
 
-def test_model_lines_say_per_model_tested_lens_concepts_and_edit_loading_nothing(home, monkeypatch):
+def test_model_lines_say_per_model_what_works_loading_nothing(home, monkeypatch):
     """doctor's lines (and the installs' last ones): a model each backend has, as `status` lists it; its J-lens in use,
-    turned off or none; the concepts learned for it (profiles); `?` where an older oMLX said nothing."""
+    turned off or none; experts, engram and attention by its family (oMLX: models.OMLX_READINGS; ds4 and llama: the
+    Host's); the concepts learned for it (profiles); the word edit `no` without its J-lens on; `?` where it is not known (a family outside
+    OMLX_READINGS, an older oMLX that said nothing)."""
     from metalscope import jlens, models
     monkeypatch.setattr(B, "omlx_models", lambda: dict(up=True, models=[
-        dict(name="Qwen3.6-35B-A3B-MLX-4bit", tested=True, edit=True), dict(name="Gemma-4", tested=False, edit=False),
-        dict(name="Old")]))
+        dict(name="Qwen3.6-35B-A3B-MLX-4bit", tested=True, edit=True, family="qwen3_5_moe"),
+        dict(name="Gemma-4", tested=False, edit=False, family="gemma4"), dict(name="Old")]))
     for model, lens in (("Qwen3.6-35B-A3B-MLX-4bit", "q"), ("Gemma-4", "g")):
         d = jlens.lenses_dir(model) / lens
         d.mkdir(parents=True)
@@ -348,12 +352,13 @@ def test_model_lines_say_per_model_tested_lens_concepts_and_edit_loading_nothing
             models.profile_path(model, c).parent.mkdir(parents=True)
             models.profile_path(model, c).write_text("{}")
     assert B.model_lines() == [
-        "backend  model                      tested  J-lens  concepts  edit",
-        "oMLX     Qwen3.6-35B-A3B-MLX-4bit   yes     yes     2         yes",
-        "oMLX     Gemma-4                    no      off     1         no",
-        "oMLX     Old                        ?       no      0         ?",
-        "ds4      Qwen3.8-Flash-Next-Q4-ds4  yes     no      0         yes",
-        "ds4      V41-Q2-ds4                 yes     no      0         yes"]
+        "backend  model                      tested  J-lens  experts  engram  concepts  word edit  attention",
+        "oMLX     Qwen3.6-35B-A3B-MLX-4bit   yes     yes     yes      no      2         yes        yes",
+        "oMLX     Gemma-4                    no      off     ?        ?       1         no         ?",
+        "oMLX     Old                        ?       no      ?        ?       0         no         ?",
+        "ds4      Qwen3.8-Flash-Next-Q4-ds4  yes     no      yes      yes     0         no         yes",
+        "ds4      V41-Q2-ds4                 yes     no      yes      yes     0         no         yes"]
+    assert set(models.OMLX_READINGS) == set(models.TESTED["omlx"])         # every family run on oMLX says it
     assert [l.split()[1] for l in B.model_lines(("ds4",))] == ["model", "Qwen3.8-Flash-Next-Q4-ds4", "V41-Q2-ds4"]
     assert [m["family"] for m in B.models("ds4")] == ["qwen4", "deepseek41"]
     # Whatever goes wrong (oMLX answering 200 with no JSON, the cache not writable): one line, never an error.
@@ -398,7 +403,6 @@ def test_a_serve_process_is_known_by_its_command_not_by_words_in_it():
 
 
 def test_freeing_omlx_waits_for_a_load_in_progress_and_reports_a_refusal(monkeypatch):
-    from metalscope import gpulock
     from metalscope.omlx import admin as omlx_admin
     states = [[dict(id="Big", is_loading=True, loaded=False, estimated_size=90 << 30)],
               [dict(id="Big", is_loading=False, loaded=True, estimated_size=90 << 30),
@@ -413,7 +417,7 @@ def test_freeing_omlx_waits_for_a_load_in_progress_and_reports_a_refusal(monkeyp
 
     unloaded, waited = [], []
     monkeypatch.setattr(B, "_admin", lambda: Admin())
-    monkeypatch.setattr(gpulock, "wait_no_loading", lambda a, log=print: waited.append(1) or states.pop(0) or True)
+    monkeypatch.setattr(omlx_admin, "wait_no_loading", lambda a, log=print: waited.append(1) or states.pop(0) or True)
     monkeypatch.setattr(omlx_admin, "unload", lambda a, mid, log=print: unloaded.append(mid))
     B.free_omlx(log=lambda s: None)
     assert waited == [1] and unloaded == ["Big"]                # the converter (under a gigabyte) stays
@@ -447,7 +451,7 @@ def test_no_switch_while_a_gpu_job_runs(home, monkeypatch):
     from metalscope import gpulock
     signalled, quiet = [], (lambda s: None)
     monkeypatch.setattr(B, "_serve_pids", lambda engine: [] if engine != "ds4" else [4242])                    # a ds4 serve runs
-    monkeypatch.setattr(B, "_servers", lambda engine: [] if engine != "ds4" else [])
+    monkeypatch.setattr(B, "_servers", lambda engine: [])
     monkeypatch.setattr(B, "_alive", lambda pid: False)
     monkeypatch.setattr(B, "_signal", lambda pids, sig: signalled.append((list(pids), sig)))
     monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else dict(pid=4242, name="Qwen3.8-Flash-Next-Q4-ds4", ctx=None, ready=True))
@@ -471,7 +475,7 @@ def test_no_switch_while_a_gpu_job_runs(home, monkeypatch):
         # What changes nothing goes ahead: the model ds4 already serves, oMLX already answering, nothing to stop.
         assert B.start("ds4", "Qwen3.8-Flash-Next-Q4-ds4", wait=False, log=quiet)["name"] == "Qwen3.8-Flash-Next-Q4-ds4"
         B.omlx_start(None, log=quiet)
-        monkeypatch.setattr(B, "_serve_pids", lambda engine: [] if engine != "ds4" else [])
+        monkeypatch.setattr(B, "_serve_pids", lambda engine: [])
         assert B.stop("ds4", log=quiet) is False
     finally:
         lock.release()
@@ -530,7 +534,7 @@ def test_omlx_stop_restart_load_and_unload_wait_for_a_switch_and_never_run_under
     from metalscope import gpulock
     done, switched = [], []
 
-    @__import__("contextlib").contextmanager
+    @contextlib.contextmanager
     def switching(log=print):
         switched.append(1)
         yield
@@ -584,7 +588,7 @@ def test_omlx_stop_sends_sigterm_when_omlx_stop_leaves_the_server_up(home, monke
             return not _state[0]
     monkeypatch.setattr(B, "_admin", lambda: Admin())
     monkeypatch.setattr(B.subprocess, "run", lambda cmd, **k: None)
-    monkeypatch.setattr(B.omlx_admin, "_pid", lambda url=None: "4321")
+    monkeypatch.setattr(B.omlx_admin, "server_pid", lambda url=None: "4321")
 
     def kill(pid, sig):
         killed.append((pid, sig))
@@ -615,7 +619,7 @@ def test_no_model_is_taken_away_while_a_job_runs(home, monkeypatch, tmp_path):
     import sys
 
     from metalscope.learn import state
-    from tests.test_learn import JOB_DRIVER, NOWHERE, _until
+    from tests.test_job_lock import JOB_DRIVER, NOWHERE, _until
     driver = tmp_path / "driver.py"
     driver.write_text(JOB_DRIVER)
     proc = subprocess.Popen([sys.executable, str(driver), "concept", "calibrate", "--url", NOWHERE, "joyful", "m"],
@@ -645,7 +649,7 @@ def test_no_model_is_taken_away_while_a_job_runs(home, monkeypatch, tmp_path):
         monkeypatch.setattr(B.omlx_admin, act, lambda *a, act=act, **k: done.append(act))
     monkeypatch.setattr(B.subprocess, "run", lambda cmd, **k: done.append(cmd[1]))
     monkeypatch.setattr(B, "_serve_pids", lambda engine: [] if engine != "ds4" else [4242])                    # a ds4 serve runs
-    monkeypatch.setattr(B, "_servers", lambda engine: [] if engine != "ds4" else [])
+    monkeypatch.setattr(B, "_servers", lambda engine: [])
     monkeypatch.setattr(B, "_alive", lambda pid: False)
     monkeypatch.setattr(B, "_signal", lambda pids, sig: done.append("signal"))
     monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else dict(pid=4242, name="Qwen3.8-Flash-Next-Q4-ds4", ctx=None, ready=True))
@@ -654,7 +658,7 @@ def test_no_model_is_taken_away_while_a_job_runs(home, monkeypatch, tmp_path):
         _until(lambda: state.list_jobs() or proc.poll() is not None)
         (st,) = state.list_jobs()
         assert st["outcome"] is None, (st, proc.poll())
-        why = f"now: a job is running: calibrating joyful (/scope jobs); wait for it or stop it: metalscope jobs cancel {st['job']}"
+        why = f"now: a job is running: calibrating joyful (metalscope jobs); wait for it or stop it: metalscope jobs cancel {st['job']}"
         for words, act in ((["omlx", "stop"], "stop oMLX"), (["omlx", "restart"], "restart oMLX"),
                            (["omlx", "load", "m"], "load m"), (["omlx", "unload", "m"], "unload m"),
                            (["omlx", "m"], "switch backends"), (["ds4", "stop"], "switch backends"),
@@ -732,7 +736,7 @@ def test_ds4_stop_stops_only_the_ds4_server_metalscope_started(home, monkeypatch
     assert capsys.readouterr().out == "metalscope's ds4 was not running (left alone: ds4-server pid 300, not started by metalscope)\n"
     # An older serve's ds4-server, left running with no pid recorded: metalscope's own build's, so it is stopped.
     from metalscope.ds4 import build
-    commands[400] = f"{(build.build_dir().resolve() / 'ds4-server')} -m /m/q.gguf --port 8010"
+    commands[400] = f"{(build.BUILD.build_dir().resolve() / 'ds4-server')} -m /m/q.gguf --port 8010"
     alive.add(400)
     assert B._servers("ds4") == [400] and B.other_servers("ds4") == [300]
     assert B.stop("ds4", log=quiet) is True and signalled == [([400], signal.SIGTERM)] and alive == {300}
@@ -747,7 +751,7 @@ def test_ds4_stop_kills_a_ds4_server_that_outlives_sigterm(home, monkeypatch):
         signalled.append(s) if pids else None
         if s == signal.SIGKILL:
             alive.difference_update(pids)
-    monkeypatch.setattr(B, "_serve_pids", lambda engine: [] if engine != "ds4" else [])
+    monkeypatch.setattr(B, "_serve_pids", lambda engine: [])
     monkeypatch.setattr(B, "_servers", lambda engine: [] if engine != "ds4" else [200])
     monkeypatch.setattr(B, "_alive", lambda pid: pid in alive)
     monkeypatch.setattr(B, "_is_server", lambda engine, pid: pid in alive)
@@ -804,7 +808,7 @@ def test_a_serve_that_dies_early_says_why_from_its_own_log(home, monkeypatch):
 
 def test_a_serve_refused_before_loading_says_why_last_even_with_no_wait(home, monkeypatch):
     """oMLX not freed (free_for_ds4 refused inside the background serve): `ds4 MODEL` and `ds4 MODEL --no-wait` both
-    fail with serve's reason as the last line (Pi keeps a switch's last lines). --no-wait returns once ds4-server is
+    fail with serve's reason as the last line (a caller keeps a switch's last lines). --no-wait returns once ds4-server is
     loading (serve has recorded its pid: oMLX was freed)."""
     _, qwen, _ = home
     B.register("ds4", "Q-ds4", qwen, ["--mtp"])
@@ -812,7 +816,7 @@ def test_a_serve_refused_before_loading_says_why_last_even_with_no_wait(home, mo
     d.mkdir(parents=True, exist_ok=True)
     (d / "ds4-server.log").write_text("an earlier run's line\n")
     reason = "could not free oMLX's memory (HTTP 409); unload its model first (metalscope omlx unload ID)"
-    monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else None)
+    monkeypatch.setattr(B, "serving", lambda engine: None)
     monkeypatch.setattr(B, "_proxy_models", lambda url=None: None)
     monkeypatch.setattr(B.time, "sleep", lambda s: None)
 
@@ -849,11 +853,12 @@ def test_starting_ds4_on_a_build_older_than_metalscope_is_refused_before_anythin
     import json as _json
 
     from metalscope.ds4 import build
+    from metalscope.hosted.build import STAMP
     tmp, qwen, _ = home
     d = tmp / "no-build"
     (d / "metal").mkdir(parents=True)
     (d / "ds4-server").write_text("old")
-    (d / build.STAMP).write_text(_json.dumps(dict(commit=build.DS4_COMMIT, patch="an-older-patch")))
+    (d / STAMP).write_text(_json.dumps(dict(commit=build.DS4_COMMIT, patch="an-older-patch")))
     B.register("ds4", "Q-ds4", qwen, ["--mtp"])
     events = []
     monkeypatch.setattr(B, "free_omlx", lambda log=print: events.append("free oMLX"))
@@ -871,7 +876,7 @@ def test_starting_ds4_on_a_build_older_than_metalscope_is_refused_before_anythin
     with pytest.raises(SystemExit, match="older than this metalscope: run metalscope ds4 install, then start again"):
         B.start("ds4", "Q-ds4", wait=False, log=lambda s: None)
     assert events == []
-    (d / build.STAMP).write_text(_json.dumps(dict(commit=build.DS4_COMMIT, patch=build.patch_id())))
+    (d / STAMP).write_text(_json.dumps(dict(commit=build.DS4_COMMIT, patch=build.BUILD.patch_id())))
     B.start("ds4", "Q-ds4", wait=False, log=lambda s: None)
     assert events == ["gpu", "stop ds4", "spawn"]
 
@@ -893,7 +898,7 @@ def test_ds4_without_its_extra_is_refused_in_one_line_before_anything_is_stopped
         B.start("ds4", "Q-ds4", wait=False, log=lambda s: None)
     with pytest.raises(SystemExit, match=want):
         cli.main(["ds4", "Q-ds4"])
-    from metalscope.ds4 import proxy
+    from metalscope.hosted import proxy
     monkeypatch.setattr(proxy, "serve", lambda *a: events.append("serve"))
     with pytest.raises(SystemExit, match=want):
         cli.main(["ds4", "serve", str(qwen)])
@@ -907,7 +912,6 @@ def test_a_taken_port_is_named_before_omlx_is_freed_or_a_model_loads(home, monke
     import os
     import socket
 
-    from metalscope.ds4 import proxy
     from metalscope.ds4.host import HOST as ds4
     from metalscope.hosted import proxy as hosted_proxy
     tmp, qwen, _ = home
@@ -926,18 +930,18 @@ def test_a_taken_port_is_named_before_omlx_is_freed_or_a_model_loads(home, monke
         events = []
         monkeypatch.setattr(B, "free_omlx", lambda log=print: events.append("free oMLX"))
         monkeypatch.setattr(B, "_stop", lambda engine, log=print, timeout=90: False)          # nothing runs
-        monkeypatch.setattr(B, "serving", lambda engine: None if engine != "ds4" else None)
-        monkeypatch.setattr(B.client, "DS4_URL", f"http://127.0.0.1:{free}")
+        monkeypatch.setattr(B, "serving", lambda engine: None)
+        monkeypatch.setattr(ds4, "port", free)
         monkeypatch.setattr(ds4, "server_port", port)
         with pytest.raises(SystemExit, match=rf"^port {port} is taken( by .+ \(pid {os.getpid()}\))?; ds4-server needs it$"):
             B.start("ds4", "Q-ds4", wait=False, log=lambda s: None)
         assert events == []
         monkeypatch.setattr(hosted_proxy, "make_served", lambda *a: events.append("load"))
-        monkeypatch.setattr(proxy, "start_ds4", lambda *a: events.append("ds4-server"))
+        monkeypatch.setattr(ds4, "start", lambda *a: events.append("ds4-server"))
         with pytest.raises(SystemExit, match=rf"^port {port} is taken.*; the ds4 proxy \(--port\) needs it$"):
-            proxy.serve(qwen, None, port, tmp, free, [])
+            hosted_proxy.serve(ds4, qwen, None, port, tmp, free, [])
         with pytest.raises(SystemExit, match=rf"^port {port} is taken.*; ds4-server \(--ds4-port\) needs it$"):
-            proxy.serve(qwen, None, free, tmp, port, [])
+            hosted_proxy.serve(ds4, qwen, None, free, tmp, port, [])
         assert events == []
     finally:
         held.close()
@@ -951,9 +955,9 @@ def _serve_world(monkeypatch, events, fail=None):
     import uvicorn
 
     from metalscope import gpulock
-    from metalscope.ds4 import proxy
+    from metalscope.ds4.host import HOST as ds4
     from metalscope.hosted import proxy as hosted_proxy
-    from tests.test_learn import _Unavailable, _fake_pool, _run
+    from tests.test_omlx_gpu_guard import _Unavailable, _fake_pool, _run
 
     def held():
         h = gpulock.held()
@@ -991,16 +995,16 @@ def _serve_world(monkeypatch, events, fail=None):
 
         def handle_exit(self, sig, frame):
             self.should_exit = True
-    monkeypatch.setattr(B, "_serve_pids", lambda engine: [] if engine != "ds4" else [])
+    monkeypatch.setattr(B, "_serve_pids", lambda engine: [])
     monkeypatch.setattr(B, "free_omlx", lambda log=print: events.append(("free oMLX", held())))
     monkeypatch.setattr(hosted_proxy, "make_served", lambda host, gguf, name, up: events.append("GGUF read") or
-                        __import__("types").SimpleNamespace(name="Q-ds4"))
-    monkeypatch.setattr(proxy, "start_ds4", lambda *a: events.append(("ds4-server", held())) or Proc())
+                        SimpleNamespace(name="Q-ds4"))
+    monkeypatch.setattr(ds4, "start", lambda *a: events.append(("ds4-server", held())) or Proc())
     monkeypatch.setattr(hosted_proxy, "wait_ready", loading)
     monkeypatch.setattr(hosted_proxy, "build_app", lambda served: None)
     monkeypatch.setattr(uvicorn, "Config", lambda *a, **k: None)
     monkeypatch.setattr(uvicorn, "Server", Server)
-    return proxy, pool
+    return (lambda *a: hosted_proxy.serve(ds4, *a)), pool
 
 
 def test_ds4_serve_frees_omlx_under_the_gpu_lock_and_holds_it_until_ds4_answers(home, monkeypatch):
@@ -1010,8 +1014,8 @@ def test_ds4_serve_frees_omlx_under_the_gpu_lock_and_holds_it_until_ds4_answers(
     from metalscope import gpulock
     tmp, qwen, _ = home
     events = []
-    proxy, pool = _serve_world(monkeypatch, events)
-    proxy.serve(qwen, None, 9999, tmp, 9998, ["--mtp", "--ctx", "8192"])
+    serve, pool = _serve_world(monkeypatch, events)
+    serve(qwen, None, 9999, tmp, 9998, ["--mtp", "--ctx", "8192"])
     assert events == ["GGUF read", ("free oMLX", "ds4 loading Q-ds4"), ("ds4-server", "ds4 loading Q-ds4"),
                       ("ds4 loading", "ds4 loading Q-ds4"), ("proxy serves", None)]
     assert pool.loads == [] and gpulock.unclean() is None
@@ -1023,13 +1027,13 @@ def test_ds4_serve_releases_the_gpu_lock_when_the_load_fails_or_is_stopped(home,
     """ds4-server failing to load, or Ctrl-C (`ds4 stop` sends serve SIGINT) while it loads: ds4-server stopped, then
     the lock released cleanly; oMLX loads again."""
     from metalscope import gpulock
-    from tests.test_learn import _run
+    from tests.test_omlx_gpu_guard import _run
     tmp, qwen, _ = home
     events = []
-    proxy, pool = _serve_world(monkeypatch, events, fail=fail)
+    serve, pool = _serve_world(monkeypatch, events, fail=fail)
     B.register("ds4", "Q-ds4", qwen, ["--mtp"])
     with pytest.raises(type(fail)):
-        proxy.serve(qwen, None, 9999, tmp, 9998, ["--bad-option"])
+        serve(qwen, None, 9999, tmp, 9998, ["--bad-option"])
     assert events[-1] == ("ds4 loading", "ds4 loading Q-ds4")
     assert gpulock.held() is None and gpulock.unclean() is None
     assert _run(pool.get_engine("big")) == "engine"
@@ -1042,10 +1046,10 @@ def test_ds4_serve_releases_the_gpu_lock_when_ds4_server_cannot_start(home, monk
     from metalscope import gpulock
     tmp, qwen, _ = home
     events = []
-    proxy, _ = _serve_world(monkeypatch, events)
-    monkeypatch.setattr(proxy, "start_ds4", lambda *a: (_ for _ in ()).throw(SystemExit("ds4-server not found")))
+    serve, _ = _serve_world(monkeypatch, events)
+    monkeypatch.setattr(B._host("ds4"), "start", lambda *a: (_ for _ in ()).throw(SystemExit("ds4-server not found")))
     with pytest.raises(SystemExit, match="not found"):
-        proxy.serve(qwen, None, 9999, tmp, 9998, [])
+        serve(qwen, None, 9999, tmp, 9998, [])
     assert gpulock.held() is None and not (B._host("ds4").home() / "serving.json").exists()
 
 
@@ -1090,14 +1094,14 @@ def test_a_switch_may_stop_ds4_while_it_loads_but_not_a_gpu_job(home, monkeypatc
     from metalscope import gpulock
     signalled = []
     monkeypatch.setattr(B, "_serve_pids", lambda engine: [] if engine != "ds4" else [os.getpid()])               # this process plays the loading serve
-    monkeypatch.setattr(B, "_servers", lambda engine: [] if engine != "ds4" else [])
+    monkeypatch.setattr(B, "_servers", lambda engine: [])
     monkeypatch.setattr(B, "_alive", lambda pid: False)
     monkeypatch.setattr(B, "_signal", lambda pids, sig: signalled.append((list(pids), sig)))
     lock = gpulock.GpuLock(gpulock.Holder(f"ds4 {B.LOADING} V41-ds4")).acquire()
     try:
         B.gpu_free()
         assert B.stop("ds4", log=lambda s: None) is True and signalled[0] == ([os.getpid()], signal.SIGINT)
-        monkeypatch.setattr(B, "_serve_pids", lambda engine: [] if engine != "ds4" else [])                       # its serve gone, the lock not
+        monkeypatch.setattr(B, "_serve_pids", lambda engine: [])                       # its serve gone, the lock not
         with pytest.raises(SystemExit, match="cannot switch backends now: ds4 loading V41-ds4; try again"):
             B.gpu_free()
     finally:
@@ -1117,17 +1121,17 @@ def test_ds4_serve_refused_or_interrupted_while_freeing_omlx_leaves_no_lock_and_
     from metalscope import gpulock
     tmp, qwen, _ = home
     events = []
-    proxy, _ = _serve_world(monkeypatch, events)
+    serve, _ = _serve_world(monkeypatch, events)
 
     def interrupted(log=print):
         raise KeyboardInterrupt
     monkeypatch.setattr(B, "free_omlx", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        proxy.serve(qwen, None, 9999, tmp, 9998, [])
+        serve(qwen, None, 9999, tmp, 9998, [])
     assert gpulock.held() is None and not (B._host("ds4").home() / "serving.json").exists()
     monkeypatch.setattr(B, "_serve_pids", lambda engine: [] if engine != "ds4" else [999])
     with pytest.raises(SystemExit, match="ds4 already runs"):
-        proxy.serve(qwen, None, 9999, tmp, 9998, [])
+        serve(qwen, None, 9999, tmp, 9998, [])
     assert gpulock.held() is None and not (B._host("ds4").home() / "serving.json").exists()
     assert events == ["GGUF read", "GGUF read"]
     assert not (B._host("ds4").home() / "models.json").exists()          # a refused serve registers no model
@@ -1137,13 +1141,13 @@ SERVE = """
 import sys, types
 from pathlib import Path
 from metalscope import backends
-from metalscope.ds4 import proxy
+from metalscope.ds4.host import HOST
 from metalscope.hosted import proxy as hosted
 backends._serve_pids = lambda engine: []
 backends._servers = lambda engine: []
 backends.free_omlx = lambda log=print: None
 hosted.make_served = lambda host, gguf, name, up: types.SimpleNamespace(name="T-ds4")
-proxy.serve(Path(sys.argv[1]), None, int(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), [])
+hosted.serve(HOST, Path(sys.argv[1]), None, int(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), [])
 """
 
 

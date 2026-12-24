@@ -9,7 +9,7 @@ import urllib.parse
 
 import pytest
 
-from metalscope import client
+from metalscope import client, hosted
 from metalscope.omlx import admin as omlx_admin
 
 
@@ -26,7 +26,7 @@ def servers(monkeypatch):
     """Two servers by URL: oMLX's serving "omlx-model", the ds4 proxy's serving "ds4-model"; every request recorded."""
     sent = []
     status = {"http://omlx": dict(engine="omlx", caps=["load_copy"], models=[dict(name="omlx-model")]),
-              client.DS4_URL: dict(engine="ds4", caps=["token_prompts"], models=[dict(name="ds4-model")])}
+              hosted.host("ds4").url(): dict(engine="ds4", caps=["token_prompts"], models=[dict(name="ds4-model")])}
 
     def urlopen(req, timeout):
         url = urllib.parse.urlsplit(req if isinstance(req, str) else req.full_url)
@@ -71,14 +71,14 @@ def servers(monkeypatch):
 
 
 def test_candidates_are_omlx_then_ds4_then_llama_unless_metalscope_url_names_one(servers, monkeypatch):
-    assert client.candidates() == ["http://omlx", client.DS4_URL, client.LLAMA_URL]
+    assert client.candidates() == ["http://omlx", hosted.host("ds4").url(), hosted.host("llama").url()]
     monkeypatch.setenv("METALSCOPE_URL", "http://elsewhere:9000/")
     assert client.candidates() == ["http://elsewhere:9000"]
 
 
 def test_for_model_finds_the_server_serving_it(servers):
-    assert [c.url for c in client.serving()] == ["http://omlx", client.DS4_URL]
-    assert client.for_model("ds4-model").url == client.DS4_URL
+    assert [c.url for c in client.serving()] == ["http://omlx", hosted.host("ds4").url()]
+    assert client.for_model("ds4-model").url == hosted.host("ds4").url()
     assert client.for_model("omlx-model").url == "http://omlx"
     assert client.for_model("unknown").url == "http://omlx"               # served nowhere: oMLX's, which loads on demand
     assert client.for_model(None).url == "http://omlx"
@@ -120,7 +120,7 @@ def test_omlx_key_goes_to_omlx_address_only(servers, monkeypatch):
     monkeypatch.setattr(omlx_admin, "read_settings", lambda path=None: {"auth": {"api_key": "k"}})
     auth = lambda c: (c.get("/scope/api/x"), servers[-1][3].get("Authorization"))[1]
     assert auth(client.Client("http://omlx")) == "Bearer k"
-    assert auth(client.Client(client.DS4_URL)) is None
+    assert auth(client.Client(hosted.host("ds4").url())) is None
     assert client.Client("http://omlx:9999").api_key is None
     assert [auth(c) for c in client.serving()] == ["Bearer k", None]
     assert auth(client.for_model("ds4-model")) is None
@@ -141,7 +141,7 @@ def test_a_sessions_live_feed_sends_omlx_key_to_omlx_only(servers, monkeypatch):
     """oMLX's /scope routes need its key while one is set, the live feed's too."""
     import time
     monkeypatch.setattr(omlx_admin, "read_settings", lambda path=None: {"auth": {"api_key": "k"}})
-    for url, want in (("http://omlx", "Bearer k"), (client.DS4_URL, None)):
+    for url, want in (("http://omlx", "Bearer k"), (hosted.host("ds4").url(), None)):
         s = client.Session(client.Client(url), "c", wait=0)
         t0 = time.time()
         while not any(p.startswith("/scope/api/live") and b == url for b, p, *_ in servers) and time.time() - t0 < 5:
@@ -183,7 +183,7 @@ def test_a_reply_without_choices_is_the_servers_reason_not_a_keyerror(servers):
 
 
 def test_a_session_sends_a_token_prompts_server_its_own_ids(servers):
-    s = client.Session(client.Client(client.DS4_URL), "c", wait=0)
+    s = client.Session(client.Client(hosted.host("ds4").url()), "c", wait=0)
     s.stop = True
     out = s.complete("ds4-model", "<｜User｜>hey", "calm@0.3/4", 8, timeout=1, temperature=0.0)
     tok = next(x for x in servers if x[1] == "/v1/scope/tokenize")
@@ -193,6 +193,8 @@ def test_a_session_sends_a_token_prompts_server_its_own_ids(servers):
     assert headers["X-scope-steer"] == "calm@0.3/4" and headers["X-scope-trace-client"] == "c"
     assert headers["X-scope-trace"] == "on"
     assert out["text"] == "hi"
+    s.complete("ds4-model", "hey", "", 8, timeout=1, fields={"preserved_tokens": ["[/THINK]"]})   # a format's own fields
+    assert servers[-1][2]["preserved_tokens"] == ["[/THINK]"] and servers[-1][2]["max_tokens"] == 8
     s2 = client.Session(client.Client("http://omlx"), "c", wait=0)                # no token_prompts: the text as it is
     s2.stop = True
     s2.complete("omlx-model", "hey", "", 8, timeout=1)

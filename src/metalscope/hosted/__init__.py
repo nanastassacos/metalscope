@@ -2,13 +2,15 @@
 
 The engine's patch writes a request's capture file and reads its steering file (docs/capture-format.md); this package
 reads those files into the same traces, live stream and measurements as the oMLX integration, for any engine that
-writes them. What differs between engines is a ``Host`` (``ds4/host.py``, ``llama/host.py``):
+writes them. What differs between engines is a ``Host`` (``ds4/host.py``, ``llama/host.py``) and its ``Build``
+(``ds4/build.py``, ``llama/build.py``):
 
     frames.py   the capture file the engine writes, and the files it reads (steering, J-lens)
     vocab.py    a GGUF's metadata, vocabulary and output-head rows
     backend.py  the served model's tracer and J-lens; following a request's capture into TraceManager (live.py)
-    proxy.py    the engine behind a proxy that also serves /scope; launching it and watching it
+    proxy.py    the engine behind a proxy that also serves /scope (`<engine> serve`); launching it and watching it
     engine.py   measurements on the served model (engines.Engine)
+    build.py    `<engine> install`: the engine at the commit its patch applies to, patched and built
 
 Every file a request's scope names is in the host's ``scope_dir()``: its server opens no scope file outside it (a page
 could post a scope to its port and name any path).
@@ -16,12 +18,13 @@ could post a scope to its port and name any path).
 
 from __future__ import annotations
 
-import importlib
 import re
+import subprocess
 from pathlib import Path
 from typing import Callable, Optional
 
 from .. import config
+from .build import Build
 
 TOKENIZE = "/v1/scope/tokenize"    # the route a client tokenizes at on a token_prompts server (client.Client.tokenize)
 
@@ -42,12 +45,16 @@ class Host:
     max_lens: int = 0                 # lens layers a request may name, each lens
     max_ids: int = 0                  # logit ids a request may name (LIDS)
     max_attn: int = 0                 # attention sources a layer a request may ask for (scope attn); 0: none recorded
+    heads: bool = False               # with it, each head's weight on those sources (scope attn_heads)
     last_layer_read: bool = True      # the capture holds the last layer's output (its norms, RSUM)
     steer_from: int = 0               # the first layer whose output a steer can be added to
     stream_bytes: dict = {}           # fields a streamed completion asks for to carry its bytes (edit.token_bytes)
     short_sums: str = ""              # why the server may sum fewer than a prompt's rows at a layer (Engine.residuals)
     timed_jobs: bool = True           # a job's time left is shown: its phases' weights (SERVED_WEIGHTS) measured here
-    # Launching it (backends.py; proxy.serve)
+    # Building and launching it (cli.py's `<name>` commands; backends.py; proxy.serve)
+    build: Build                      # its build (``<name>/build.py``'s BUILD): install, the server it runs, its pin
+    serve_example: str = ""           # server options serve's help shows (after --)
+    port: int = 0                     # its proxy's default port (url())
     server_port: int = 0              # its server's default port, behind the proxy
     families: dict = {}               # GGUF architecture -> family (the capture file's names; models.TESTED)
     covers: str = ""                  # those models, as a refusal names them
@@ -57,11 +64,18 @@ class Host:
 
     def url(self) -> str:
         """The proxy's default URL."""
+        return f"http://127.0.0.1:{self.port}"
+
+    def command(self, d: Path, gguf: Path, port: int, extra: list[str]) -> tuple[list[str], Optional[dict]]:
+        """What starts its server from the build in ``d``, serving ``gguf`` on ``port`` with ``extra`` (the options
+        passed on): the command, and its environment (None: this process's)."""
         raise NotImplementedError
 
-    def build(self):
-        """Its build module (``<name>/build.py``): build_dir(), built(d), exe(d), refuse_stale(), find_dir(d), install()."""
-        return importlib.import_module(f"metalscope.{self.name}.build")
+    def start(self, d: Path, gguf: Path, port: int, extra: list[str], log_path: Path) -> subprocess.Popen:
+        """Its server started (``command``) in ``d``, its output appended to ``log_path`` (proxy.launch)."""
+        from .proxy import launch
+        cmd, env = self.command(d, gguf, port, extra)
+        return launch(cmd, d, log_path, env)
 
     def unservable(self, gguf: Path) -> Optional[str]:
         """Why its server cannot load ``gguf`` though the architecture is one it covers (not listed, refused); None."""
@@ -147,7 +161,7 @@ class Host:
     def chat_format(self, family: str) -> dict:
         """A served model's entry in /scope/api/status ``chat``: the thinking controls, whether metalscope was run on
         its family on this engine (models.TESTED), the edit (``edit_at``), and its template's reasoning efforts when
-        it takes any (``efforts``: Pi's thinking level is sent as one)."""
+        it takes any (``efforts``: a request's ``reasoning_effort`` is sent as one)."""
         from ..models import tested
         return dict(self.chat, tested=tested(self.name, family), edit="edit_at" in self.caps,
                     **({"efforts": list(self.efforts)} if self.efforts else {}))

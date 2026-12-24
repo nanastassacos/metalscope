@@ -1,7 +1,7 @@
 """The jobs: what every kind keeps (``Job``), a job with a GPU window (``GpuJob``), and the concept jobs ``learn``
-(``LearnJob``) and ``calibrate`` (``CalibrateJob``, chat requests only), which Pi's ``/concept`` starts.
+(``LearnJob``) and ``calibrate`` (``CalibrateJob``, chat requests only), which ``concept learn|calibrate`` starts.
 
-Every kind keeps the same state (state.py reads it, ``kind`` tells them apart; ``lens-learn``, which ``/jlens learn``
+Every kind keeps the same state (state.py reads it, ``kind`` tells them apart; ``lens-learn``, which ``jlens learn``
 starts, is lens_job.py's), so one route and one widget serve them; one runs at a time (``state.busy``). Their command
 lines: command.py.
 
@@ -31,11 +31,13 @@ from pathlib import Path
 from typing import Optional
 
 from .. import client, config, models
+from ..concepts import calibration_of, corpus as C, peak_layer, steer_dose
 from ..concepts.corpus import TEXTS
+from ..concepts.summary import push_words
 from ..hosted import hosts
 from ..vectors import find_vector, list_vectors, load_vector
 from . import calibrate as K, decide, writer as W
-from .state import SEEN, busy, hold, job_dir, new_job_id, span
+from .state import busy, hold, job_dir, new_job_id, span
 from .window import FREE, HOLD, LOAD, RELOAD, UNLOAD, OmlxWindow, ServedWindow
 
 LOG_TAIL = 20
@@ -43,7 +45,7 @@ LOG_TAIL = 20
 
 class Job:
     """What every kind of job keeps: its state file, its step list and progress, and the failure handling (``_run``).
-    A kind sets ``KIND``, its ``STEPS`` (key, label and the phases each covers: Pi's widget lists one line each) and
+    A kind sets ``KIND``, its ``STEPS`` (key, label and the phases each covers: top's job widget lists one line each) and
     ``WEIGHTS`` (the share of the whole run each phase takes, for one progress bar), and runs a body of phases with
     ``_run``.
 
@@ -67,7 +69,6 @@ class Job:
         self.dir = job_dir(self.job)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.live = hold(self.job)                    # before the first state: no outcome reads as running only while held
-        (self.dir / SEEN).unlink(missing_ok=True)     # a reused id: Pi saw the earlier run, not this one
         self.order = list(self.WEIGHTS)
         self.entered: dict[str, float] = {}           # each phase's first start
         self.usual: dict[str, Optional[float]] = {}    # its usual seconds at the run's pace (None: nothing to go by)
@@ -280,8 +281,6 @@ class GpuJob(Job):
                                           preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
         finally:
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-        self.state["child_pid"] = self.child.pid
-        self.save()
         guard = self.window.guard(self, self.child)
         try:
             self._stream_child()
@@ -411,14 +410,13 @@ class LearnJob(GpuJob):
         self.write_corpus()
 
     def after_gpu(self) -> None:
-        from ..concepts import calibration_of, steer_dose
         self.state["result"] = self.measured()
         if self.state["result"]["steerable"]:
             self.save()
             self.state["result"]["calibration"] = self.run_calibration()
         else:
             self.summarize("calibrate", self.state["result"]["reason"])
-        # The dose /steer NAME now uses (the calibration's; None without one), for the result's "try it".
+        # The dose steer NAME now uses (the calibration's; None without one), for the result's "try it".
         prof = config.read_json(Path(self.state["profile"]))
         self.state["result"]["steer"] = steer_dose(prof, calibration_of(self.model_name, self.name)) if prof else None
 
@@ -453,7 +451,6 @@ class LearnJob(GpuJob):
         """The corpus, in the model's concept folder: its own texts as they are (nothing written), the shipped ones
         copied in, or the supplied or written ones, with writing.json when there are writer's instructions to keep. A
         new name's definition is stored then (corpus.define)."""
-        from ..concepts import corpus as C
         self.phase("writing")
         if self.source in ("own", "shipped"):
             out, d = self.plan["read"], Path(self.plan["read"]["path"])
@@ -500,8 +497,6 @@ class LearnJob(GpuJob):
         """The GPU run's measurements as the job's result: ``steerable`` (a layer to steer at was found; False: learn
         stops, ``reason`` saying why, "can't be steered: ..."), ``evidence`` (``decide.evidence``'s lines), the push
         both ways in words, its curve, the nearest existing concepts, samples."""
-        from ..concepts import peak_layer
-        from ..concepts.summary import push_words
         prof = json.loads(Path(self.state["profile"]).read_text())
         stats = config.int_keys(prof["stats"])
         peak = peak_layer(stats)
@@ -538,7 +533,7 @@ class LearnJob(GpuJob):
         return result
 
     def run_calibration(self) -> dict:
-        """The chat calibration in conversation (``calibrate``: the default /steer dose and its good replies). An
+        """The chat calibration in conversation (``calibrate``: the default steer dose and its good replies). An
         error is the step's summary and the result's ``error``; a cancel stops the job ("stopped")."""
         self.phase("calibrating", 0, 1)
         try:
@@ -585,8 +580,8 @@ class LearnJob(GpuJob):
 
 
 class CalibrateJob(Job):
-    """``concept calibrate --job``: the calibration (chat requests only: nothing is unloaded) with one step that Pi's
-    widget follows, and its summary and samples as the result. A failure or a cancel is the outcome; nothing else is
+    """``concept calibrate --job``: the calibration (chat requests only: nothing is unloaded) with one step that top's
+    job widget follows, and its summary as the result. A failure or a cancel is the outcome; nothing else is
     touched."""
     KIND = "calibrate"
     WEIGHTS = {"calibrating": 1.0}

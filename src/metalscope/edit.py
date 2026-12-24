@@ -1,4 +1,4 @@
-"""An earlier reply answered again from one token (``X-Scope-Edit``, steer.parse_edit), on either engine: ``answer``
+"""An earlier reply answered again from one token (``X-Scope-Edit``, steer.parse_edit), on any engine: ``answer``
 puts it together, the engine (hosted/proxy.py, omlx/edit.py) runs its two completions.
 
 The reply's tokens before the edited one stay as the engine sampled them, ids and all (``Recorded``, the trace
@@ -6,21 +6,21 @@ manager's ``kept``, keeps the newest traced requests' ids). The edited token is 
 token ids: the reply's prompt and its tokens before the edit, the edit's steer at the prompt's last row only
 (``positions=decode``, ``max_tokens=1``). The rest is a completion from there with no edit (the steer on, if any).
 Both completions are traced: the edited token's trace holds the lens at the edited row, the rest's the continuation.
-Each is kept as the whole reply the dock shows (the original prompt; the kept tokens, then its own), so an edit of an
-edited reply names its token as the dock counts it. The client asked for a chat completion, so the reply goes back as
+Each is kept as the whole reply top shows (the original prompt; the kept tokens, then its own), so an edit of an
+edited reply names its token as top counts it. The client asked for a chat completion, so the reply goes back as
 one: the kept tokens' text first, then the rest as it comes (decoded across the join: a character can be split
-between two tokens), split into reasoning and content at ``</think>`` (``ChatText``) as the engines' chat streams
-split it. The rest stops where a tool call would start (``TOOL_OPENERS``): its markup is the engine's chat parser's
-to read, and a token after one is not edited. Inkling 2's opener is one token, literal in its raw tokens: oMLX
-stops the rest at it as a stop sequence of tokens, before its parser reads it. Only a reply's first thinking is read
-as reasoning (ChatText): a second thinking block's <think> would show in the text.
+between two tokens), split into reasoning and content at the thinking's end (``ChatText``, config.THINK_MARKS:
+``</think>``, Nano's ``[/THINK]``) as the engines' chat streams split it. The rest stops where a tool call would start
+(``TOOL_OPENERS``): its markup is the engine's chat parser's to read, and a token after one is not edited. Inkling
+2's opener is one token, literal in its raw tokens: oMLX stops the rest at it as a stop sequence of tokens, before its
+parser reads it. Only a reply's first thinking is read as reasoning (ChatText): a second thinking block's opening mark
+would show in the text.
 """
 
 from __future__ import annotations
 
 import codecs
 import json
-import logging
 import threading
 import time
 from collections import OrderedDict
@@ -28,18 +28,15 @@ from typing import AsyncIterator, Optional
 
 import anyio
 import numpy as np
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import Response, StreamingResponse
 
-log = logging.getLogger("metalscope")
+from .config import TOOL_OPENERS
+from .relay import RelayResponse, refuse, relay
+from .steer import SteerSpec
+from .think import THINK_ENDS, THINK_STARTS, THINK_TAIL, think_marks, think_state
 
-THINK_START, THINK_END = "<think>", "</think>"
-# ds4-server's tool call openers (ds4_server.c find_any_tool_start): Qwen's, DeepSeek V4.1's and V4's DSML; then
-# Inkling 2's, one token, literal in its raw tokens (oMLX stops at it as a stop sequence of tokens).
-TOOL_OPENERS = ["<tool_call>", "<tool_calls>", "<｜DSML｜ calls>", "<｜DSML｜tool_calls>", "<DSML｜tool_calls>",
-                "<|content_invoke_tool_json|>"]
 KEEP = 16          # traced requests whose ids are kept for an edit
 WAIT_S = 40.0      # a reply still served or wrapped up is waited for this long (ds4's END record: up to 30 s)
-HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "host"}
 
 
 NOT_KEPT = "that reply's tokens are not kept here (untraced, or older than the last 16): edit a newer one"
@@ -59,11 +56,20 @@ class Recorded:
     def finishing(self, rid: str) -> None:
         self._set(rid, None)
 
-    def put(self, rid: str, prompt, reply, base=None, model: Optional[str] = None) -> None:
-        """``base``, an edit's (prompt, reply before this request): kept as that prompt and that reply, then its own."""
+    def put(self, rid: str, prompt, reply, base=None, model: Optional[str] = None, meta: Optional[dict] = None) -> None:
+        """``base``, an edit's (prompt, reply before this request): kept as that prompt and that reply, then its own.
+        ``meta``, the request's: its conversation and turn kept for an edit of it (``thread``)."""
         if base is not None:
             prompt, reply = base[0], [*base[1], *reply]
-        self._set(rid, (np.asarray(prompt, np.int32), np.asarray(reply, np.int32), model))
+        thread = {k: meta[k] for k in ("conversation", "turn") if meta and meta.get(k) is not None}
+        self._set(rid, (np.asarray(prompt, np.int32), np.asarray(reply, np.int32), model, thread))
+
+    def thread(self, rid: str) -> dict:
+        """The conversation and turn of request ``rid`` (empty: not kept): an edit of it is filed in the same session,
+        whatever messages the edit's own request carries."""
+        with self._lock:
+            got = self._d.get(rid)
+        return dict(got[3]) if isinstance(got, tuple) else {}
 
     def missing(self, rid: str, why: str) -> None:
         self._set(rid, why)
@@ -80,7 +86,8 @@ class Recorded:
             while len(self._d) > self._keep:
                 self._d.popitem(last=False)
 
-    async def get(self, rid: str, active, wait_s: float, model: Optional[str] = None) -> tuple[list[int], list[int]] | str:
+    async def get(self, rid: str, active, wait_s: float,
+                  model: Optional[str] = None) -> tuple[list[int], list[int]] | str:
         """(prompt, reply) of request ``rid``; while it is still served (``active(rid)``) or wrapped up, waited for up
         to ``wait_s``; else why not (``missing``, ``NOT_KEPT``, ``OTHER_MODEL`` when ``model`` did not write it)."""
         end = time.monotonic() + wait_s
@@ -107,9 +114,10 @@ def _held(buf: str, marker: str) -> int:
 
 
 class ChatText:
-    """A reply's raw text as a chat completion's deltas: ``reasoning_content`` up to ``</think>`` while the prompt
-    opened the thinking (``thinking``) or the text itself does (it begins with ``<think>``, dropped: Inkling 2's on
-    oMLX, its parser's text), ``content`` after it (its leading newlines dropped)."""
+    """A reply's raw text as a chat completion's deltas: ``reasoning_content`` up to its thinking's end
+    (think.think_marks' first) while the prompt opened the thinking (``thinking``) or the text itself does (it begins
+    with one of THINK_STARTS, dropped: Inkling 2's on oMLX, its parser's text), ``content`` after it (its leading
+    newlines dropped), a mark there included: one thinking block, as a chat completion has one."""
 
     def __init__(self, thinking: bool):
         self.thinking, self.buf, self.started, self.fresh = thinking, "", False, True
@@ -118,22 +126,24 @@ class ChatText:
         self.buf += text
         out = []
         if self.fresh and self.buf:                  # nothing read yet: does the text open the thinking?
-            if self.buf.startswith(THINK_START):
-                self.buf, self.thinking = self.buf[len(THINK_START):], True
-            elif not final and THINK_START.startswith(self.buf):
+            start = next((m for m in THINK_STARTS if self.buf.startswith(m)), None)
+            if start:
+                self.buf, self.thinking = self.buf[len(start):], True
+            elif not final and any(m.startswith(self.buf) for m in THINK_STARTS):
                 return out                           # it may yet: held until the next piece
             self.fresh = False
         if self.thinking:
-            i = self.buf.find(THINK_END)
-            if i < 0:
-                n = len(self.buf) - (0 if final else _held(self.buf, THINK_END))
+            ends = think_marks(self.buf)
+            if not ends:
+                n = len(self.buf) - (0 if final else max(_held(self.buf, m) for m in THINK_ENDS))
                 if n > 0:
                     out.append(("reasoning_content", self.buf[:n]))
                     self.buf = self.buf[n:]
                 return out
+            i, end = ends[0]
             if i:
                 out.append(("reasoning_content", self.buf[:i]))
-            self.buf, self.thinking = self.buf[i + len(THINK_END):], False
+            self.buf, self.thinking = self.buf[end:], False
         if not self.started:
             self.buf = self.buf.lstrip("\n")
             self.started = bool(self.buf)
@@ -141,11 +151,6 @@ class ChatText:
             out.append(("content", self.buf))
             self.buf = ""
         return out
-
-
-def thinking_open(tail: str) -> bool:
-    """Whether a prompt ending in ``tail`` (its last few tokens' text) leaves the reply in its thinking."""
-    return tail.rstrip().endswith("<think>")
 
 
 def chunk(cid: str, model: str, delta: Optional[dict] = None, finish: Optional[str] = None,
@@ -235,59 +240,6 @@ async def chat_stream(raw: Optional[AsyncIterator[bytes]], kept: bytes, text: Ch
     yield b"data: [DONE]\n\n"
 
 
-# ---------------------------------------------------------------- relaying an engine's answer
-
-def refuse(status: int, why: str) -> JSONResponse:
-    """An OpenAI error body, as oMLX's."""
-    return JSONResponse({"error": {"message": why, "type": "metalscope"}}, status_code=status)
-
-
-class RelayResponse(StreamingResponse):
-    """An engine's response passed through as it arrives (``upstream``: an httpx response, or omlx/edit.py's
-    in-process one; ``convert``: rewritten on the way, an async generator of the raw chunks). Whatever ends it (the
-    end of the stream, the client leaving, a cancelled task), the upstream is closed and ``on_done(served_ok)`` runs
-    exactly once: a traced request is then saved and its files removed."""
-
-    def __init__(self, upstream, on_done, on_chunk=None, convert=None, **kw):
-        self._upstream, self._on_done, self._on_chunk, self._ok = upstream, on_done, on_chunk, False
-        super().__init__(self._body(convert), **kw)
-
-    async def _raw(self):
-        async for chunk in self._upstream.aiter_raw():
-            if self._on_chunk is not None:
-                self._on_chunk(chunk)
-            yield chunk
-
-    async def _body(self, convert):
-        async for chunk in (convert(self._raw()) if convert is not None else self._raw()):
-            yield chunk
-        self._ok = self._upstream.status_code < 400
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            with anyio.CancelScope(shield=True):
-                try:
-                    await self._upstream.aclose()
-                except Exception:
-                    log.exception("metalscope: closing the engine's response failed")
-            if self._on_done is not None:
-                done, self._on_done = self._on_done, None
-                done(self._ok)
-
-
-def relay(upstream, on_done=None, on_chunk=None) -> Response:
-    """An engine's answer as the client's response (``on_done(False)`` at once when it is a refusal of ours)."""
-    if isinstance(upstream, Response):
-        if on_done:
-            on_done(False)
-        return upstream
-    out_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in HOP_HEADERS}
-    return RelayResponse(upstream, on_done, on_chunk, status_code=upstream.status_code, headers=out_headers,
-                         media_type=upstream.headers.get("content-type"))
-
-
 # ---------------------------------------------------------------- the edit
 
 async def answer(e: dict, path: str, data: dict, meta: dict, level, spec, eng) -> Response:
@@ -303,10 +255,9 @@ async def answer(e: dict, path: str, data: dict, meta: dict, level, spec, eng) -
     (None: the answer's ``rid`` once read), ``done(served_ok)`` or None, a chunk timer or None), ``budget()`` (the
     server's own max_tokens, or None) and ``kept_bytes(kept, held)`` (what the client gets for the kept tokens;
     ``held`` the answer whose request continued from them: the rest's, or the edited token's when it ended the reply).
-    The text opens the thinking where the prompt did or where it begins with ``<think>`` (ChatText). Refusals are 4xx:
-    Pi does not send them again."""
+    The text opens the thinking where the prompt did or where it begins with an opening mark (ChatText). Refusals
+    are 4xx: a client does not send them again."""
     from .live import MANAGER
-    from .steer import SteerSpec
     if path != "/v1/chat/completions" or not data.get("stream"):
         return refuse(400, "an edit answers a streamed chat completion")
     kept_ids = MANAGER.kept
@@ -315,6 +266,7 @@ async def answer(e: dict, path: str, data: dict, meta: dict, level, spec, eng) -
     if isinstance(got, str):
         return refuse(409, got)
     prompt, reply = got
+    meta = {**meta, **kept_ids.thread(e["rid"])}       # the edited reply's session, not the edit request's messages'
     at = e["at"]
     if at >= len(reply):
         return refuse(400, f"that reply has no token {at}")
@@ -357,7 +309,7 @@ async def answer(e: dict, path: str, data: dict, meta: dict, level, spec, eng) -
     if not own and (eng.stop_in_reply or not (ended and isinstance(mine, tuple))):
         return refuse(502, f"{eng.name} recorded no edited token")
     kept = reply[:at] + ([] if ended else own)
-    text = ChatText(thinking_open(tok.decode(prompt[-4:])))
+    text = ChatText(think_state(tok.decode(prompt[-THINK_TAIL:])) is True)   # the prompt leaves the reply thinking
     model = data.get("model") or eng.model
     usage = bool((data.get("stream_options") or {}).get("include_usage"))
     failed: list = []
@@ -369,7 +321,8 @@ async def answer(e: dict, path: str, data: dict, meta: dict, level, spec, eng) -
     # The rest: no edit, the steer on as it was; it stops before a tool call. Its budget: the client's, else the
     # server's own, less the tokens kept.
     rest = dict(model=data.get("model"), prompt=prompt + kept, stream=True, stream_options={"include_usage": True},
-                stop=TOOL_OPENERS, **{k: data[k] for k in ("temperature", "top_p", "top_k", "min_p", "seed") if k in data})
+                stop=TOOL_OPENERS,
+                **{k: data[k] for k in ("temperature", "top_p", "top_k", "min_p", "seed") if k in data})
     cap = data.get("max_tokens") or data.get("max_completion_tokens")
     if not isinstance(cap, int):
         cap = await eng.budget()

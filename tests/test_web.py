@@ -3,7 +3,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from metalscope.middleware import _local_only, _loopback_url_host
+from metalscope.middleware import _loopback_url_host, local_only
 
 
 def req(client="127.0.0.1", **headers) -> Request:
@@ -21,9 +21,9 @@ def test_loopback_host_parsing():
 
 
 def test_same_origin_browser_and_plain_clients_pass():
-    _local_only(req(host="127.0.0.1:8008"))                                              # CLI, Pi: no Origin
-    _local_only(req(host="localhost:8008", origin="http://localhost:8008", sec_fetch_site="same-origin"))
-    _local_only(req(client="::1", host="[::1]:8008"))
+    local_only(req(host="127.0.0.1:8008"))                                              # CLI, Pi: no Origin
+    local_only(req(host="localhost:8008", origin="http://localhost:8008", sec_fetch_site="same-origin"))
+    local_only(req(client="::1", host="[::1]:8008"))
 
 
 @pytest.mark.parametrize("headers", [
@@ -34,15 +34,15 @@ def test_same_origin_browser_and_plain_clients_pass():
 ])
 def test_other_sites_are_refused(headers):
     with pytest.raises(HTTPException) as e:
-        _local_only(req(**headers))
+        local_only(req(**headers))
     assert e.value.status_code == 403
 
 
 def test_remote_client_refused_regardless_of_headers():
     with pytest.raises(HTTPException):
-        _local_only(req(client="192.168.1.20", host="127.0.0.1:8008"))
+        local_only(req(client="192.168.1.20", host="127.0.0.1:8008"))
     with pytest.raises(HTTPException):
-        _local_only(req(client=None))
+        local_only(req(client=None))
 
 
 def test_a_page_cannot_change_state_through_the_scope_routes():
@@ -106,7 +106,7 @@ def test_the_scope_api_needs_omlx_key_when_one_is_set(home, monkeypatch):
     /scope route needs it, as oMLX's own API does; the local-only checks still come first; no key set, as before."""
     import types
 
-    from metalscope import config, web
+    from metalscope import config
     from metalscope.omlx import backend
 
     config.save_settings(mode="off")
@@ -116,7 +116,7 @@ def test_the_scope_api_needs_omlx_key_when_one_is_set(home, monkeypatch):
                                ("post", "/scope/api/steer", {"enabled": True})):
         for headers in ({}, {"authorization": "Bearer wrong"}, {"x-api-key": "wrong"}):
             r = c.request(method.upper(), path, json=body, headers=headers)
-            assert r.status_code == 401 and r.json()["detail"] == web.NEEDS_KEY, (path, headers, r.text)
+            assert r.status_code == 401 and r.json()["detail"] == backend.NEEDS_KEY, (path, headers, r.text)
     assert config.load_settings()["mode"] == "off" and not config.load_settings()["steer"]
     assert c.post("/scope/api/mode", json={"mode": "on"}, headers={"authorization": "Bearer k"}).status_code == 200
     assert c.get("/scope/api/jobs", headers={"x-api-key": "k"}).status_code == 200
@@ -283,8 +283,8 @@ def test_a_settings_file_that_is_not_an_object_reads_as_the_defaults(home):
 
 
 def test_a_clients_header_picks_on_or_off_whatever_the_global_mode(home):
-    """One trace level: a client's header traces at on or not at all (off: Pi's replay
-    columns), whatever the global mode; without a header the global mode decides."""
+    """One trace level: a client's header traces at on or not at all (off: a client
+    that wants no trace), whatever the global mode; without a header the global mode decides."""
     from metalscope import config
     from metalscope.live import MANAGER
     for mode, want in (("off", dict(on="on", lens="on", off=None, none=None)),
@@ -296,7 +296,7 @@ def test_a_clients_header_picks_on_or_off_whatever_the_global_mode(home):
 
 def test_code_stamp_changes_when_the_package_source_does(tmp_path):
     """A server says it runs older code (status `stale`) once a *.py file of its package changed on disk, however the
-    package got there (a merge in a checkout, an upgrade); other files, a cache directory and Pi's node_modules do
+    package got there (a merge in a checkout, an upgrade); other files, a cache directory and node_modules do
     not count."""
     import os
 
@@ -404,3 +404,31 @@ def test_a_body_model_that_is_not_one_file_name_reads_no_steering_data(home, mon
     for model in names:
         assert c.post("/v1/chat/completions", json={"model": model}, headers={"x-scope-steer": "calm"}).status_code == 400
     assert seen == names
+
+
+@pytest.mark.parametrize("engine", ["omlx", "ds4", "llama"])
+def test_status_counts_the_live_feeds_subscribers(engine):
+    """``watchers`` on every backend: none, one, two, and one after the other left."""
+    import asyncio
+
+    from metalscope.hosted import hosts, proxy
+    from metalscope.live import MANAGER
+    from metalscope.omlx import backend as omlx_backend
+
+    from .helpers import scope_client
+
+    c = scope_client(omlx_backend.BACKEND if engine == "omlx" else proxy.backend_for(hosts()[engine]))
+    count = lambda: c.get("/scope/api/status").json()["watchers"]             # noqa: E731
+    assert count() == 0
+    loop, queues = asyncio.new_event_loop(), []
+    try:
+        for n in (1, 2):
+            queues.append(MANAGER.hub.subscribe(loop, None, attn=n == 2))
+            assert count() == n
+        MANAGER.hub.unsubscribe(queues.pop())
+        assert count() == 1
+    finally:
+        for q in queues:
+            MANAGER.hub.unsubscribe(q)
+        loop.close()
+    assert count() == 0

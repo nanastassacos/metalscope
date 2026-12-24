@@ -5,14 +5,14 @@
  * each expert follows the routing token by token (Glow). dock.ts lays them out.
  */
 
-import { type Rgb, colourCode } from "./draw.ts";
+import { type Rgb, colourCode, colourMode } from "./draw.ts";
 import type { TokenEvent } from "./state.ts";
 
 // -- colour ------------------------------------------------------------------------------------------------------
 
 export type Stops = [number, Rgb][];
 
-/** The lights' ramp, the dock's own (not Pi's theme): an unlit light a shade off the dock's background (the grid's
+/** The lights' ramp, the dock's own: an unlit light a shade off the dock's background (the grid's
  * shape shows), through amber, to near-white at the peak. */
 export const STOPS: Stops = [[0, [24, 27, 33]], [0.12, [78, 52, 22]], [0.45, [204, 122, 30]], [0.8, [255, 198, 98]], [1, [255, 245, 216]]];
 
@@ -36,14 +36,6 @@ export interface Palette {
 	bg: string[];
 }
 export const LEVELS = 32;
-
-/** 24-bit colour unless `theme` draws in 256 colours. */
-export function colourMode(theme: any): "truecolor" | "256color" {
-	try {
-		if (theme?.getColorMode?.() === "256color") return "256color";
-	} catch {}
-	return "truecolor";
-}
 
 /** The STOPS ramp in LEVELS steps: 24-bit colour unless `theme` draws in 256 colours (then pi-tui's nearest). */
 export function palette(theme: any): Palette {
@@ -129,6 +121,14 @@ export function tokenExperts(t: Pick<TokenEvent, "experts" | "expert_w" | "exper
 	return out.sort((a, b) => b[1] - a[1]);
 }
 
+/** A token counts for its K_TOP strongest experts (strongest). */
+export const K_TOP = 3;
+/** Token `t`'s K_TOP strongest experts at `layer`, the tally's rule (tally.py strongest): its shares largest first,
+ * ties in the router's order (a stable sort), those above 0 (fewer than K_TOP: those, none lost). */
+export function strongest(t: Pick<TokenEvent, "experts" | "expert_w" | "expert_k">, layer: number): [number, number][] {
+	return tokenExperts(t, layer).slice(0, K_TOP);
+}
+
 /** One layer's lights over a reply: feed() each token in turn. */
 export class Glow {
 	glow: Float32Array;
@@ -156,6 +156,107 @@ export class Glow {
 		const out = new Float32Array(this.E);
 		for (let e = 0; e < this.E; e++) out[e] = Math.max(this.glow[e], top > 0 ? WARM_FLOOR * Math.sqrt(this.warm[e] / top) : 0);
 		return out;
+	}
+}
+
+// -- ROUTING SPREAD AND USAGE: each layer's router weight over the reply so far, or its session --------------------
+
+/** The bins of an expert's share of its layer's router weight over the tokens counted: none, under 0.1%, 1% and 5%, and
+ * 5% or more (binOf). */
+export const USAGE_BINS = ["none", "<.1%", "<1%", "<5%", "≥5%"] as const;
+export const binOf = (share: number) => (share <= 0 ? 0 : share < 0.001 ? 1 : share < 0.01 ? 2 : share < 0.05 ? 3 : 4);
+/** How many the weight `xs[off, off + n)` is shared by: exp of the entropy of their shares of its sum (NaN: none). */
+export function sharedBy(xs: ArrayLike<number>, off = 0, n = xs.length - off): number {
+	let tot = 0, h = 0;
+	for (let i = off; i < off + n; i++) tot += xs[i];
+	if (!(tot > 0)) return NaN;
+	for (let i = off; i < off + n; i++) if (xs[i] > 0) h -= (xs[i] / tot) * Math.log(xs[i] / tot);
+	return Math.exp(h);
+}
+
+type Routed = Pick<TokenEvent, "experts" | "expert_w" | "expert_k">;
+/** A reply's router weight on each expert of `L` layers of `E`, over its tokens 0 to `upto`: each token's weights
+ * renormalised over the experts it chose at the layer, summed; `n` the tokens with routing (tokens without, or whose
+ * routing state.ts has dropped, are left out). Moved a token at a time either way (to), so the same token again costs
+ * nothing and the next one a token's routing. `hits` counts the weights summed, so an expert never chosen reads
+ * exactly 0. */
+export class Usage {
+	readonly sum: Float64Array;
+	readonly hits: Int32Array;
+	n = 0;
+	upto = -1;
+	/** Each token's routing as summed, by its place to `upto` (the token's own arrays: taken back out with them once
+	 * another token is there or its routing is dropped); undefined, none summed. */
+	private had: (Routed | undefined)[] = [];
+	private spreads?: number[];
+	private counts?: number[];
+	constructor(readonly L: number, readonly E: number) {
+		this.sum = new Float64Array(L * E);
+		this.hits = new Int32Array(L * E);
+	}
+	/** Token `t`'s routing added (`sign` 1) or taken out (-1): whether it had routing over the L layers. */
+	private feed(t: Routed, sign: number): boolean {
+		const k = t.expert_k ?? 0, ids = t.experts, w = t.expert_w, { L, E } = this;
+		if (!ids || !w || !k || ids.length !== L * k) return false;
+		for (let l = 0; l < L; l++) {
+			let s = 0;
+			for (let j = l * k; j < (l + 1) * k; j++) s += w[j];
+			if (s > 0) for (let j = l * k; j < (l + 1) * k; j++) {
+				const e = ids[j];
+				if (w[j] > 0 && e < E) (this.sum[l * E + e] += (sign * w[j]) / s), (this.hits[l * E + e] += sign);
+			}
+		}
+		this.n += sign;
+		return true;
+	}
+	/** The tally over the tokens 0 to `i` of `toks` with routing, from where it stands, however reached: each place
+	 * whose routing is not what was summed there (a token spliced in before it, its routing gone) taken back
+	 * out and the one there now added. Each place looked at (a pointer each), only those
+	 * changed summed: the same tokens again, nothing worked out. */
+	to(toks: readonly Routed[], i: number): this {
+		i = Math.min(i, toks.length - 1);
+		const had = this.had;
+		let changed = i !== this.upto;
+		for (let x = 0, e = Math.max(had.length, i + 1); x < e; x++) {
+			const t = x <= i ? toks[x] : undefined, h = had[x];
+			if (h?.experts === t?.experts) continue;
+			if (h) this.feed(h, -1);
+			had[x] = t && this.feed(t, 1) ? { experts: t.experts, expert_w: t.expert_w, expert_k: t.expert_k } : undefined;
+			changed ||= !!(h || had[x]);
+		}
+		had.length = i + 1;
+		this.upto = i;
+		if (changed) (this.spreads = this.counts = undefined), this.changes++;
+		return this;
+	}
+	/** How many times `to` has changed the tally (what a sum with it is kept by). */
+	changes = 0;
+	/** A new tally: this one's (`own`; else none of it) with `o`'s added (a session's saved replies, the server's sums: L by
+	 * E row-major, as far as they fit this one's), over both one's tokens. */
+	plus(o: { sum: ArrayLike<number>; hits: ArrayLike<number>; n: number; L: number; E: number }, own = true): Usage {
+		const u = new Usage(this.L, this.E), { L, E } = this;
+		if (own) u.sum.set(this.sum), u.hits.set(this.hits), (u.n = this.n);
+		for (let l = 0; l < Math.min(L, o.L); l++)
+			for (let e = 0; e < Math.min(E, o.E); e++) (u.sum[l * E + e] += o.sum[l * o.E + e]), (u.hits[l * E + e] += o.hits[l * o.E + e]);
+		u.n += o.n;
+		return u;
+	}
+	/** The tokens routed at layer `l`: its weights' sum, to which each such token added 1 (one with no routing there, 0). */
+	private routedAt(l: number): number {
+		return (this.counts ??= Array.from({ length: this.L }, (_, x) => Math.round(this.sum.subarray(x * this.E, (x + 1) * this.E).reduce((a, b) => a + b, 0))))[l];
+	}
+	/** Expert `e`'s share of layer `l`'s router weight over the tokens routed there: 0 where never chosen. */
+	share(l: number, e: number): number {
+		const i = l * this.E + e, n = this.routedAt(l);
+		return this.hits[i] > 0 && n ? Math.max(0, this.sum[i] / n) : 0;
+	}
+	/** Each layer's weight shared by (sharedBy), worked out once a token. */
+	spread(): number[] {
+		return (this.spreads ??= Array.from({ length: this.L }, (_, l) => sharedBy(Array.from({ length: this.E }, (_, e) => this.share(l, e)))));
+	}
+	/** Layer `l`'s experts each in its bin (binOf); empty where no token was routed. */
+	bins(l: number): Uint8Array {
+		return Uint8Array.from({ length: this.routedAt(l) ? this.E : 0 }, (_, e) => binOf(this.share(l, e)));
 	}
 }
 

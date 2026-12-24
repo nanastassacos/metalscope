@@ -1,4 +1,4 @@
-# The test suites: Python (pytest) and the Pi extension (tsc, then node --test). Neither needs a model or a server.
+# The test suites: Python (pytest) and top (tsc, then node --test). Neither needs a model or a server.
 name: test
 on:
   pull_request:
@@ -44,10 +44,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: 22
-      # The lockfile pins Pi (the tested version), esbuild and typescript; test.sh type-checks against Pi's packages.
+      # top: its own lockfile (pi-tui, esbuild, typescript), type-check and tests.
       - run: npm ci --ignore-scripts
-        working-directory: src/metalscope/frontends/pi
+        working-directory: src/metalscope/frontends/top
       - run: ./test.sh
-        working-directory: src/metalscope/frontends/pi
-        env:
-          PI_MODULES: ${{ github.workspace }}/src/metalscope/frontends/pi/node_modules
+        working-directory: src/metalscope/frontends/top

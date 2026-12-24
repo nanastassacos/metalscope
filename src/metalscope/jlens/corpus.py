@@ -1,4 +1,4 @@
-"""The windows a Jacobian lens is fitted on (``/jlens learn``; learn/lens_fit_gpu.py fits them).
+"""The windows a Jacobian lens is fitted on (``jlens learn``; learn/lens_fit_gpu.py fits them).
 
 A source is a list of documents:
 

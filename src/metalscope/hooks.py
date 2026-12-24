@@ -38,6 +38,7 @@ def _traced_class(cls: type) -> type:
         return sub
 
     def __call__(self, *args, **kwargs):
+        run_hooks(self, args, kwargs, None, before=True)
         return run_hooks(self, args, kwargs, cls.__call__(self, *args, **kwargs))
 
     sub = type(f"Traced{cls.__name__}", (cls,), {"__call__": __call__})
@@ -45,12 +46,15 @@ def _traced_class(cls: type) -> type:
     return sub
 
 
-def run_hooks(module: nn.Module, args: tuple, kwargs: dict, out: Any) -> Any:
+def run_hooks(module: nn.Module, args: tuple, kwargs: dict, out: Any, before: bool = False) -> Any:
     """``module``'s hooks on its output ``out``, as its call runs them; also for code that computes a hooked module's
-    output without calling it (omlx/patches_mtp.patch_mtp_verify). Nothing for a module without hooks."""
+    output without calling it (omlx/patches_mtp.patch_mtp_verify). Nothing for a module without hooks. ``before``:
+    those that run ahead of the call instead (add_hook), ``out`` None."""
     # A snapshot, read once: hooks are added and removed on another thread (oMLX's event loop, while its
     # executor runs the forward), and the last removal deletes the list.
-    for hook, on_error in tuple(module.__dict__.get(_HOOKS_ATTR, ())):
+    for hook, on_error, first in tuple(module.__dict__.get(_HOOKS_ATTR, ())):
+        if first != before:
+            continue
         try:
             replaced = hook(module, args, kwargs, out)
         except Exception as exc:
@@ -70,8 +74,10 @@ def run_hooks(module: nn.Module, args: tuple, kwargs: dict, out: Any) -> Any:
     return out
 
 
-def add_hook(module: nn.Module, hook: PostHook, on_error: OnError | None = None) -> Callable[[], None]:
-    """Attach ``hook`` to ``module`` (``on_error(exc)`` when it raises); returns a function that removes it."""
+def add_hook(module: nn.Module, hook: PostHook, on_error: OnError | None = None,
+             before: bool = False) -> Callable[[], None]:
+    """Attach ``hook`` to ``module`` (``on_error(exc)`` when it raises); returns a function that removes it. ``before``:
+    it runs ahead of each call, its output None, and cannot change the call."""
     hooks = module.__dict__.get(_HOOKS_ATTR)
     if hooks is None:
         # object.__setattr__ keeps these out of the module's parameter tree.
@@ -79,7 +85,7 @@ def add_hook(module: nn.Module, hook: PostHook, on_error: OnError | None = None)
         object.__setattr__(module, _HOOKS_ATTR, hooks)
         object.__setattr__(module, _ORIG_CLASS_ATTR, type(module))
         module.__class__ = _traced_class(type(module))
-    entry = (hook, on_error)
+    entry = (hook, on_error, before)
     hooks.append(entry)
 
     def remove() -> None:
@@ -91,7 +97,3 @@ def add_hook(module: nn.Module, hook: PostHook, on_error: OnError | None = None)
             del module.__dict__[_ORIG_CLASS_ATTR]
 
     return remove
-
-
-def is_hooked(module: nn.Module) -> bool:
-    return bool(module.__dict__.get(_HOOKS_ATTR))

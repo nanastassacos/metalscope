@@ -1,4 +1,4 @@
-"""Chat calibration for one concept (``concept calibrate``; ``concept learn``'s last step): /steer NAME's default
+"""Chat calibration for one concept (``concept calibrate``; ``concept learn``'s last step): steer NAME's default
 dose, from graded conversations on the served model.
 
 - Context: a built-in system prompt (SYSTEM), no tools, thinking on, in the served model's own chat format
@@ -8,7 +8,8 @@ dose, from graded conversations on the served model.
   low to set); Inkling 2 at its template's low ("Thinking effort level: 0.2"), the prompt ending where its
   template's does (the model opens its own message). oMLX hands an Inkling 2 reply back through its output parser:
   the thinking as ``<think>...</think>``, the answer after it, the channel markers and any tool call's JSON left out
-  (``opened``).
+  (``opened``). Mistral 5 Nano at its template's low (``[MODEL_SETTINGS]``), the reply opened with ``[THINK]``; its
+  requests ask llama-server to keep ``[/THINK]`` and ``[TOOL_CALLS]`` in the text (FIELDS).
 - Conversations: ARCS (casual, dinner, explain), TURNS user messages each, earlier turns in the history as each
   template renders them (``render_chat``), steered at every token (thinking included) through ``client.Session``,
   MAX_TOKENS per reply. A reply that fails (``failed``: a tool call, no answer, under SHORT characters) is asked again,
@@ -51,6 +52,7 @@ from typing import Callable, Optional
 
 from .. import config, models
 from ..hosted import host as hosted_host
+from ..think import think_split
 
 # The first TURNS user messages of the dose-ladder research's 12-turn arcs: 6 turns picked the same best dose as all
 # 12 on 8 of 8 graded runs.
@@ -80,10 +82,10 @@ ARCS = {
         "How does the insulation in a house work?",
     ],
 }
-# Each conversation's name in plain words, for Pi's Steer page (``conversations``' ``title``).
+# Each conversation's name in plain words, for top's steer screen (``conversations``' ``title``).
 ARC_TITLES = {"casual": "A casual chat", "dinner": "Planning a dinner party", "explain": "How a fridge works"}
 TURNS = 6
-FIRST =(0.2, 0.4, 0.6, 0.8)
+FIRST = (0.2, 0.4, 0.6, 0.8)
 STEP = 0.1
 LOWEST, HIGHEST = 0.1, 0.9       # where the second pass may go
 BROKEN = 2 / 3                   # share of a strength's attempts failed from which stronger ones are skipped
@@ -113,6 +115,8 @@ QWEN4_LOW = "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
 V4_EFFORT = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
 INKLING_LOW = "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>"   # its template's "low"
 
+NANO_LOW = '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'       # Mistral 5 Nano: first user turn only
+
 DS_EOS = "<｜end▁of▁sentence｜>"
 INKLING_END = "<|end_message|>"  # Inkling 2: the end of a message
 
@@ -127,7 +131,11 @@ FORMATS = {
                            "<|im_end|>\n"),                                                                    # Qwen3
     "<｜begin▁of▁sentence｜>": ("<｜User｜>", "<｜Assistant｜><think>", "</think>", DS_EOS),                    # DeepSeek V4
     "<|message_system|>": ("<|message_user|><|content_text|>", INKLING_END, None, None),                     # Inkling 2
+    "<s>[SYSTEM_PROMPT]": ("[INST]", "[/INST][THINK]", "[/THINK]", "</s>"),                                  # Mistral 5 Nano
 }
+# Request fields a format's replies need (by FORMATS' key): llama-server leaves control tokens out of a completion's
+# text unless asked, and Nano's thinking end and tool call are control tokens (config.PRESERVED_TOKENS).
+FIELDS = {"<s>[SYSTEM_PROMPT]": {"preserved_tokens": config.PRESERVED_TOKENS}}
 
 # The opening by the checkpoint's name, first match (the template comes with the weights, so every served copy of a
 # checkpoint has the same): each template's own framing of a system message without tools.
@@ -137,15 +145,22 @@ OPENINGS = (
     ("qwen3", "<|im_start|>system\n{system}<|im_end|>\n"),
     ("qwen4", QWEN4_LOW + "<|im_start|>system\n{system}<|im_end|>\n"),
     ("inkling-2", "<|message_system|><|content_text|>{system}<|end_message|>" + INKLING_LOW),
+    ("nemochonk", "<s>[SYSTEM_PROMPT]{system}[/SYSTEM_PROMPT]" + NANO_LOW),
 )
+
+
+def format_key(prefix: str) -> str:
+    """The FORMATS key of the context ``prefix`` is in."""
+    for start in FORMATS:
+        if prefix.startswith(start):
+            return start
+    raise RuntimeError("calibration knows the Qwen, DeepSeek V4, Inkling 2 and Mistral 5 Nano chat formats, and this "
+                       "context is in none of them")
 
 
 def turn_markers(prefix: str) -> tuple[str, str, Optional[str], Optional[str]]:
     """The FORMATS entry of the context ``prefix`` is in."""
-    for start, fmt in FORMATS.items():
-        if prefix.startswith(start):
-            return fmt
-    raise RuntimeError("calibration knows the Qwen, DeepSeek V4 and Inkling 2 chat formats, and this context is in none of them")
+    return FORMATS[format_key(prefix)]
 
 
 def context(model_name: str) -> str:
@@ -154,15 +169,16 @@ def context(model_name: str) -> str:
     ckpt = models.checkpoint_of(model_name)
     for start, opening in OPENINGS:
         if ckpt.lower().startswith(start):
-            return opening.format(system=SYSTEM)
-    raise RuntimeError(f"calibration knows the chat formats of Qwen3, Qwen4, DeepSeek V4.1 and Inkling 2, and {ckpt} "
-                       f"is none of them (a served copy of one: metalscope model link "
+            return opening.replace("{system}", SYSTEM)
+    raise RuntimeError(f"calibration knows the chat formats of Qwen3, Qwen4, DeepSeek V4.1, Inkling 2 and Mistral 5 "
+                       f"Nano, and {ckpt} is none of them (a served model of one: metalscope model link "
                        f"{config.short_name(model_name)} CHECKPOINT)")
 
 
-# Tool calls: Qwen's, DeepSeek V4's (ds4's DSML), Inkling 2's raw one (oMLX's parser leaves it out of the text).
+# Tool calls: Qwen's, DeepSeek V4's (ds4's DSML), Inkling 2's raw one (oMLX's parser leaves it out of the text),
+# Mistral 5 Nano's.
 INKLING_TOOL = "<|content_invoke_tool_json|>"
-TOOL_MARKS = ("<tool_call>", "<function=", "<｜DSML｜", INKLING_TOOL)
+TOOL_MARKS = ("<tool_call>", "<function=", "<｜DSML｜", INKLING_TOOL, "[TOOL_CALLS]")
 
 RENDER = 2                       # how render_chat writes the history (2: Qwen keeps earlier thinking); in plain_key
 
@@ -186,8 +202,8 @@ def render_chat(prefix: str, past: list[tuple[str, str, str]], user: str) -> str
 # ---- one reply
 
 def answer_of(text: str) -> Optional[str]:
-    """The answer: what follows the first ``</think>``; None when thinking never ended."""
-    return text.split("</think>", 1)[1] if "</think>" in text else None
+    """The answer: what follows the first thinking end (think.think_split); None when thinking never ended."""
+    return think_split(text)[1]
 
 
 def answer_text(text: str) -> Optional[str]:
@@ -199,15 +215,15 @@ def answer_text(text: str) -> Optional[str]:
 
 
 def is_tool(text: str) -> bool:
-    """A tool call in the answer: Qwen's (``<tool_call>``, ``<function=``), DeepSeek V4's DSML (``<｜DSML｜``) or
-    Inkling 2's raw one (on oMLX its parser leaves it out: an answer then too short, or none)."""
+    """A tool call in the answer (TOOL_MARKS, an escaped ``<tool_call>`` too): Qwen's, DeepSeek V4's DSML, Inkling 2's
+    raw one (on oMLX its parser leaves it out: an answer then too short, or none), Mistral 5 Nano's."""
     a = answer_of(text) or ""
-    return "<tool_call>" in a or "&lt;tool_call" in a or "<function=" in a or "｜DSML｜" in a or INKLING_TOOL in a
+    return any(m in a for m in TOOL_MARKS + ("&lt;tool_call", "｜DSML｜"))
 
 
 def failed(r: dict) -> Optional[str]:
-    """Why a reply failed, as a user would see it: "tool" (a tool call, which Pi would run), "thinking" (no answer),
-    "short" (under SHORT characters); None when it answered."""
+    """Why a reply failed, as a user would see it: "tool" (a tool call, which a client would run), "thinking" (no
+    answer), "short" (under SHORT characters); None when it answered."""
     if r["tool"]:
         return "tool"
     if r["answer"] is None:
@@ -224,8 +240,8 @@ def history_turn(user: str, text: str) -> tuple[str, str, str]:
     a = answer_text(text) or ""
     for mark in TOOL_MARKS:
         a = a.split(mark, 1)[0].strip()
-    thinking = text.split("</think>", 1)[0].strip() if "</think>" in text else ""
-    return user, thinking, a or "(no answer)"
+    thinking, answer = think_split(text)
+    return user, thinking.strip() if answer is not None else "", a or "(no answer)"
 
 
 def kept(rows) -> list[dict]:
@@ -244,8 +260,9 @@ def header(name: str, layer: int, dose: float) -> str:
 def reply(srv, model_name: str, prompt: str, steer: str, max_tokens: int = MAX_TOKENS) -> dict:
     """One completion through ``srv`` (a client.Session): its text, answer, whether it is a tool call, its time. A
     steered one is not traced: nothing reads its trace, and tracing a long steered reply is what ran oMLX out of
-    memory on a model that fills it. The plain ones are: a copy with no strength table yet has it measured on them."""
-    r = srv.complete(model_name, prompt, steer, max_tokens, traced=not steer)
+    memory on a model that fills it. The plain ones are: a copy with no strength table yet has it measured on them.
+    The prompt's format's own request fields (FIELDS) go with it."""
+    r = srv.complete(model_name, prompt, steer, max_tokens, traced=not steer, fields=FIELDS.get(format_key(prompt)))
     text = opened(prompt, r["text"])
     return dict(text=text, answer=answer_text(text), tool=is_tool(text), seconds=r["seconds"])
 
@@ -302,7 +319,7 @@ def asked(ask: Callable[[str], object], prompt: str, log: Callable[[str], None])
 def converse(ask: Callable[[str], dict], prefix: str, users: list[str], record: Callable[[dict], None],
              attempts: int = ATTEMPTS, log: Callable[[str], None] = print) -> None:
     """One conversation: each of ``users`` in turn after the replies kept so far, a failed reply asked again (as one
-    would in Pi, so one failure does not leave a stand-in in the history for every later turn), every attempt passed
+    would in a chat, so one failure does not leave a stand-in in the history for every later turn), every attempt passed
     to ``record`` with its turn, attempt, user message and why it failed. A reply the server dropped is asked again
     (``asked``), not an attempt."""
     past: list[tuple[str, str, str]] = []
@@ -351,8 +368,8 @@ ARC_ABOUT = {"dinner": " (planning a dinner party)", "explain": " (explanations 
 
 
 def style_of(meta: dict) -> str:
-    """The style the grader looks for: the first sentence of the user's own request when /learn wrote the concept,
-    else of its description (``writer.description_of``), only its target side (``target_side``)."""
+    """The style the grader looks for: the first sentence of the user's own request when ``concept learn`` wrote the
+    concept, else of its description (``writer.description_of``), only its target side (``target_side``)."""
     from .writer import description_of
     text = (description_of(meta) or meta.get("title") or "").strip()
     return target_side(text.split(". ", 1)[0].strip()).rstrip(".")
@@ -424,19 +441,19 @@ def parse_chat_grades(text: str, expected: list[tuple[int, str]], version: Optio
     coherence, useful, broken, why} (and for probes detects, names_concept); None unless one JSON value in the reply
     grades every one of them usably (style and coherence 0-3, broken true or false). With ``version``, an entry that
     names another version is skipped (a grader that grades every version in one array). Nothing is repaired."""
-    from .grade import _entries, _json_values, _score
+    from .grade import entries, json_values, score
     want = set(expected)
-    for value in _json_values(text):
+    for value in json_values(text):
         got: dict = {}
-        for g in _entries(value):
+        for g in entries(value):
             named = _version_key(g.get("version"))
             if version is not None and named and named != _version_key(version):
                 continue
             turn, kind = _turn(g.get("turn")), str(g.get("kind") or "turn")
-            style, coherence, broken = _score(g.get("style")), _score(g.get("coherence")), _flag(g.get("broken"))
+            style, coherence, broken = score(g.get("style")), score(g.get("coherence")), _flag(g.get("broken"))
             if (turn, kind) not in want or style is None or coherence is None or broken is None or (turn, kind) in got:
                 continue
-            out = dict(turn=turn, kind=kind, style=style, coherence=coherence, useful=_score(g.get("useful")), broken=broken,
+            out = dict(turn=turn, kind=kind, style=style, coherence=coherence, useful=score(g.get("useful")), broken=broken,
                        why=str(g.get("why") or "")[:120])
             if kind == "probe":
                 out.update(detects=bool(_flag(g.get("detects"))), names_concept=bool(_flag(g.get("names_concept"))))
@@ -639,7 +656,7 @@ def summary_text(cal: dict) -> str:
 
 def scored(rows: list[dict], grades: list[dict], doses) -> dict:
     """What a calibration keeps from its replies and final grading: each strength's ``tally`` (``strengths``) and
-    plain's, the default (/steer NAME's: a graded strength before one not graded, then the most good replies, then one
+    plain's, the default (steer NAME's: a graded strength before one not graded, then the most good replies, then one
     that did not run away, then the lower) with its ``good``, and ``reason``."""
     table = [tally(rows, grades, x) for x in sorted(doses)]
     default = max(table, key=lambda t: (bool(t["graded"]), t["good"], "runaway" not in t, -t["dose"]))["dose"]
@@ -663,37 +680,15 @@ def grades_of(model_name: str, name: str) -> list[dict]:
     return (rounds[-1] or {}).get("grades") or [] if rounds else []
 
 
-def sample_replies(model_name: str, name: str, dose: Optional[float], chars: int = 600) -> Optional[dict]:
-    """One user message answered plain and steered at ``dose`` (the default), from the last calibration's
-    conversations: of the turns where both answered, among the steered ones that counted as good, the middle one in
-    conversation order (typical, not the best; ``good`` True); with none good, the first (``good`` False). Its grade
-    (style, coherence) beside it. None without such a turn."""
-    rows = replies_of(model_name, name) if dose is not None else []
-    if not rows:
-        return None
-    grades = grades_of(model_name, name)
-    turns = [r for r in kept(rows) if r.get("kind", "turn") == "turn"]
-    plain = {(r["arc"], r["turn"]): r for r in turns if _same(r["dose"], 0)}
-    steered = {(r["arc"], r["turn"]): r for r in turns if _same(r["dose"], dose)}
-    order = [(arc, t) for arc in ARCS for t in range(1, TURNS + 1)]
-    both = [k for k in order if k in plain and k in steered and plain[k].get("answer") and steered[k].get("answer")
-            and not plain[k].get("tool") and not steered[k].get("tool")]
-    if not both:
-        return None
-    good = set(good_turns(rows, grades, dose))
-    hits = [k for k in both if k in good]
-    k = hits[(len(hits) - 1) // 2] if hits else both[0]
-    g = next((x for x in grades if _same(x["dose"], dose) and (x["arc"], x["turn"]) == k and x.get("kind", "turn") == "turn"), {})
-    cut = lambda s: s if len(s) <= chars else s[:chars].rsplit(" ", 1)[0] + " …"
-    return dict(arc=k[0], turn=k[1], prompt=steered[k]["user"], dose=float(dose), plain=cut(plain[k]["answer"]),
-                steered=cut(steered[k]["answer"]), good=bool(hits), style=g.get("style"), coherence=g.get("coherence"))
-
-
 def _shown(text: str) -> str:
-    """A reply's text for Pi's test chats: the template's end token cut, ``<think>`` in front when the prompt opened it
-    (Pi hides what comes before ``</think>``, or all of it when thinking never ended)."""
-    text = text.split("<|im_end|>", 1)[0].split(DS_EOS, 1)[0].split(INKLING_END, 1)[0]
-    return text if "<think>" in text else "<think>" + text
+    """A reply's text for the test chats top shows: every format's end token cut (FORMATS), the opening mark in front
+    when the prompt opened it (config.THINK_MARKS: the one whose end the text holds, else ``<think>``; top hides what
+    comes before the end, or all of it when thinking never ended)."""
+    for end in {f[3].strip() for f in FORMATS.values() if f[3]} | {INKLING_END}:
+        text = text.split(end, 1)[0]
+    if any(start in text for start, _ in config.THINK_MARKS):
+        return text
+    return next((s for s, e in config.THINK_MARKS if e in text), config.THINK_MARKS[0][0]) + text
 
 
 def conversations(model_name: str, name: str, dose: float) -> list[dict]:
@@ -719,7 +714,8 @@ def conversations(model_name: str, name: str, dose: float) -> list[dict]:
                                    grade={k: g[t].get(k) for k in ("style", "coherence", "useful", "broken", "why")} if t in g else None,
                                    good=not why.get((arc, t), ["no reply"]), why_not=why.get((arc, t), ["no reply"]))
                            for t, r in last.items()}
-        out.append(dict(arc=arc, title=ARC_TITLES.get(arc, arc), good={s: sum(1 for x in v.values() if x["good"]) for s, v in sides.items()},
+        out.append(dict(arc=arc, title=ARC_TITLES.get(arc, arc),
+                        good={s: sum(1 for x in v.values() if x["good"]) for s, v in sides.items()},
                         turns=[dict(turn=t, user=user, plain=sides["plain"].get(t), steered=sides["steered"].get(t))
                                for t, user in enumerate(users[:TURNS], 1)]))
     return out
@@ -748,8 +744,8 @@ def _held():
 def calibrate(name: str, model_name: str, server=None, max_tokens: int = MAX_TOKENS,
               on_progress: Optional[Callable[[int, int], None]] = None, log: Optional[Callable[[str], None]] = None) -> dict:
     """The procedure in the module docstring for ``name`` on the served ``model_name``; writes its calibration.json,
-    replies.jsonl and grades.json at the end. Returns what it wrote, plus its path and one turn answered plain and
-    steered (``sample``, ``sample_replies``). ``server``: a client.Client, default the server serving ``model_name``."""
+    replies.jsonl and grades.json at the end. Returns what it wrote, plus its path. ``server``: a client.Client,
+    default the server serving ``model_name``."""
     from .. import client
     from ..omlx import admin as omlx_admin
     from ..concepts.summary import norms_stamp
@@ -780,7 +776,7 @@ def calibrate(name: str, model_name: str, server=None, max_tokens: int = MAX_TOK
     prefix = context(model_name)
     if not listing.get("steer_enabled"):             # only once everything else is in hand
         server.post("/scope/api/steer", {"enabled": True})
-        log("steering was off on the server: turned on (as Pi's first /steer does)")
+        log("steering was off on the server: turned on")
     d = models.calibration_dir(model_name, name)
     d.mkdir(parents=True, exist_ok=True)
     tag = f"{os.getpid()}-{secrets.token_hex(3)}"     # this run's own: two runs on one concept never share them
@@ -830,7 +826,7 @@ def calibrate(name: str, model_name: str, server=None, max_tokens: int = MAX_TOK
         if units is None:
             units = now
         elif now != units:
-            raise RuntimeError(f"{config.short_name(model_name)}'s dose units changed during the calibration: run it again")
+            raise RuntimeError(f"{config.short_name(model_name)}'s norms changed during the calibration: run it again")
 
     def strength(dose: float) -> None:
         chat(dose, record)
@@ -929,4 +925,4 @@ def calibrate(name: str, model_name: str, server=None, max_tokens: int = MAX_TOK
     if on_progress:
         on_progress(k, k)
     log(f"calibration: {cal['reason']} -> {path}")
-    return dict(cal, path=str(path), sample=sample_replies(model_name, name, cal["default_dose"]))
+    return dict(cal, path=str(path))

@@ -126,7 +126,7 @@ def test_prune_never_removes_pins_the_strength_tables_traces_or_traces_being_wri
     assert len(norms_a) == steer.NORM_TRACES and 0 < len(norms_b) < steer.NORM_TRACES
     res = R.prune(limit=1)
     assert set(ids()) == set(norms_a) | set(norms_b) | {"t1", "t99"}
-    assert res.protected == {"pinned": 1, "the strength table's newest unsteered": len(norms_a) + len(norms_b),
+    assert res.protected == {"pinned": 1, "the norms' newest unsteered": len(norms_a) + len(norms_b),
                              "outside the traces folder": 1}
     assert writing.exists() and outside.exists()
     # The strength table, measured afresh after the prune, picks exactly the traces it had before.
@@ -309,7 +309,7 @@ def test_saved_traces_record_their_size_and_the_prune_runs_on_its_own_thread(hom
     saved = [json.loads(l) for l in config.index_path().read_text().splitlines()]
     assert [e["conversation"] for e in saved] == ["req-1", "req-2"]       # the old automated runs went first
     for e in saved:
-        assert e["bytes"] == R.folder_bytes(e["path"]) > 0
+        assert e["bytes"] == store.folder_bytes(e["path"]) > 0
 
 
 def test_under_the_budget_the_check_after_a_save_does_not_prune(home, monkeypatch):
@@ -473,8 +473,8 @@ def test_prune_adopts_a_trace_folder_the_index_lost_and_leaves_anything_else_und
     assert config.index_path().read_text() == before
     out = run(capsys, "traces", "prune")
     assert "adopted: 1 trace folders the index did not list" in out and "nothing to remove: under the budget" in out
-    assert ids() == ["t0", "t1"] and read_index()[0] == dict(lost, bytes=R.folder_bytes(lost["path"]))
-    assert lost["bytes"] == R.folder_bytes(lost["path"]) and lost["path"] == str(Path(lost["path"]).resolve())
+    assert ids() == ["t0", "t1"] and read_index()[0] == dict(lost, bytes=store.folder_bytes(lost["path"]))
+    assert lost["bytes"] == store.folder_bytes(lost["path"]) and lost["path"] == str(Path(lost["path"]).resolve())
     assert all(Path(p).exists() for p in (lost["path"], recent["path"], no_meta["path"], elsewhere, mine))
     assert "adopted" not in run(capsys, "traces", "prune") and ids() == ["t0", "t1"]      # once
 

@@ -10,6 +10,7 @@ import pytest
 from metalscope import cli, config, models, share, steer
 from metalscope import concepts as C
 from metalscope.concepts.corpus import DATA_DIR
+from metalscope.concepts.summary import norms_stamp
 
 from .helpers import fake_profile
 from .hosted_helpers import write_norms
@@ -35,7 +36,8 @@ def calibrate(served, name, dose=0.4):
     d.mkdir(parents=True, exist_ok=True)
     cal = dict(version=4, concept=name, model=models.checkpoint_of(served), served=served, layer=1, turns=18,
                default_dose=dose, good=15, strengths=[dict(dose=0.2, good=8), dict(dose=dose, good=15)],
-               profile_mtime=models.profile_path(served, name).stat().st_mtime, grader=dict(model=served))
+               profile_mtime=models.profile_path(served, name).stat().st_mtime, grader=dict(model=served),
+               norms=norms_stamp(served))
     (d / "calibration.json").write_text(json.dumps(cal))
     (d / "replies.jsonl").write_text("{}\n")
 
@@ -81,9 +83,9 @@ def test_pack_writes_the_concept_folders_a_manifest_and_a_readme(package, capsys
     assert learned == dict(writer="Claude Fable 5.1 (by hand)", date="2026-10-24")      # no local path ships
     readme = (package / "README.md").read_text()
     assert "texts: hand-written by Claude Fable 5.1 (2026-10-24)" in readme
-    assert "on the packer's copy V4-ds4: 15 of 18 replies good at dose 0.4, its best (a good one: style," in readme
+    assert "on the packer's served model V4-ds4: 15 of 18 replies good at dose 0.4, its best (a good one: style," in readme
     assert "hold" not in readme and "bar" not in readme
-    assert "fluffy" in readme and "on the packer's copies: not calibrated in conversation" in readme
+    assert "fluffy" in readme and "on the packer's served models: not calibrated in conversation" in readme
     # The model card: Hugging Face's front matter, the licence named (no placeholder), no dose given as a default.
     assert readme.startswith('---\nbase_model: "deepseek-ai/DeepSeek-V4.1-Flash"\nbase_model_relation: adapter\n'
                              'license: "mit"\nlibrary_name: metalscope\ntags:\n- steering-vectors\n')
@@ -104,14 +106,14 @@ def test_pull_places_the_concepts_for_another_served_name_of_the_same_shape(pack
     models.check_shape("Flash-mine", SHAPE)                 # served once
     cli.main(["concept", "pull", str(package), "Flash-mine"])
     out = capsys.readouterr().out
-    assert out.startswith("Flash-mine is now a copy of checkpoint V4-ds4")
+    assert out.startswith("Flash-mine is now a served model of checkpoint V4-ds4")
     assert "  placed: fluffy, wry" in out
-    assert "Flash-mine has no dose units yet: `metalscope on`, one real chat with it" in out
+    assert "Flash-mine has no norms yet: `metalscope on`, one real chat with it" in out
     assert "  the package is for deepseek-ai/DeepSeek-V4.1-Flash; you serve Flash-mine" in out
-    assert "  wry: on the packer's copy V4-ds4, 15 of 18 replies good at dose 0.4" in out
-    assert "  fluffy: not calibrated on the packer's copies" in out
-    assert "  calibrate your own: metalscope concept calibrate fluffy Flash-mine (then /steer fluffy uses your dose)" in out
-    assert "/steer wry 0.4" not in out and "good start" not in out
+    assert "  wry: on the packer's served model V4-ds4, 15 of 18 replies good at dose 0.4" in out
+    assert "  fluffy: not calibrated on the packer's served models" in out
+    assert "  calibrate your own: metalscope concept calibrate fluffy Flash-mine (then metalscope steer fluffy uses your dose)" in out
+    assert "steer wry 0.4" not in out and "good start" not in out
     # Created and linked: the package's checkpoint, with SERVED listed.
     assert models.checkpoint_of("Flash-mine") == "V4-ds4" and models.record("V4-ds4")["served"] == ["Flash-mine"]
     assert not (models.models_dir() / "Flash-mine").exists()
@@ -126,7 +128,7 @@ def test_pull_places_the_concepts_for_another_served_name_of_the_same_shape(pack
     assert models.vector_path("Flash-mine", "wry").exists()
     assert not (models.concept_dir("Flash-mine", "wry") / "reference").exists()
     assert C.calibration_of("Flash-mine", "wry") is None and models.calibrated_copies("Flash-mine", "wry") == []
-    # /steer wry 0.4 steers; /steer wry asks for a dose; a rewrite of the profile (grades) stays here.
+    # steer wry 0.4 steers; steer wry asks for a dose; a rewrite of the profile (grades) stays here.
     write_norms("Flash-mine", [0, 1, 2])
     plan = steer.build_plan(steer.parse_header("wry@0.4/1"), "Flash-mine", "r", hc_count=1)
     assert list(plan.vectors) == [1]
@@ -213,7 +215,7 @@ def test_a_package_holds_only_what_metalscope_reads(package, tmp_path, monkeypat
     out = share.pull(str(package), "Flash-mine")
     assert out["linked"] and "warning" not in out
     # The reference: the packer's copy with the most good replies at its default.
-    assert "  wry: on the packer's copy V4-ds4, 15 of 18 replies good at dose 0.4" in "\n".join(share.next_steps(out, "Flash-mine"))
+    assert "  wry: on the packer's served model V4-ds4, 15 of 18 replies good at dose 0.4" in "\n".join(share.next_steps(out, "Flash-mine"))
     (package / "wry" / "V4-ds4" / "profile.html").write_text("<html>an old page</html>")
     with pytest.raises(ValueError, match="holds profile.html, which metalscope does not read"):
         share.pull(str(package), "Flash-mine")
@@ -257,7 +259,7 @@ def test_norms_from_few_or_short_traces_warn_and_never_refuse(capsys):
     p = models.norms_path("m")
     p.write_text(json.dumps(dict(json.loads(p.read_text()), tokens=300)))      # one short trace
     cli.main(["vector", "norms", "m"])
-    assert "warning: dose units on m measured on 1 short trace (300 tokens): `metalscope vector norms m --refresh`" \
+    assert "warning: norms on m measured on 1 short trace (300 tokens): `metalscope vector norms m --refresh`" \
         in capsys.readouterr().out
 
 
@@ -274,7 +276,7 @@ def test_the_concepts_route_lists_pulled_concepts_and_warns_of_short_norms(packa
     finally:
         MANAGER.tracers.clear()
         MANAGER.norm_tables.pop("Flash-mine", None)
-    assert r["norms_note"].startswith("dose units on Flash-mine measured on 1 short trace (300 tokens)")
+    assert r["norms_note"].startswith("norms on Flash-mine measured on 1 short trace (300 tokens)")
     assert sorted(c["name"] for c in r["concepts"]) == ["fluffy", "wry"] and not any("error" in c for c in r["concepts"])
 
 
@@ -448,8 +450,6 @@ def test_pull_refuses_a_vector_in_another_format(package):
 
 def test_a_good_vector_file_passes_the_check(package):
     share.check_vector(package / "wry" / "V4-ds4" / "vector.safetensors", SHAPE, "wry")      # learn's own file
-    t = share.tensors(package / "wry" / "V4-ds4" / "vector.safetensors")
-    assert sorted(t) == ["v.0", "v.1", "v.2"] and t["v.1"] == ("F32", [64], 256)
 
 
 def hf_download(package, tmp_path, calls, commit="0123abcd", shared=False):
@@ -617,7 +617,7 @@ def test_a_concept_packed_without_texts_is_said_and_not_offered_to_calibrate(pac
     models.check_shape("Flash-mine", SHAPE)
     out = share.pull(str(tmp_path / "p2"), "Flash-mine")
     steps = share.next_steps(out, "Flash-mine")
-    assert "  calibrate your own: metalscope concept calibrate wry Flash-mine (then /steer wry uses your dose)" in steps
+    assert "  calibrate your own: metalscope concept calibrate wry Flash-mine (then metalscope steer wry uses your dose)" in steps
     assert not any("calibrate fluffy" in line for line in steps)
     for f in share.TEXTS:
         (models.concept_dir("Flash-mine", "wry") / f).unlink(missing_ok=True)
@@ -646,7 +646,7 @@ def test_a_placement_cut_short_leaves_nothing_under_the_concepts_name_and_the_ne
     def full(*a, **k):
         raise OSError(28, "No space left on device")
     with monkeypatch.context() as mp, pytest.raises(OSError):
-        mp.setattr(C, "write_profile", full)
+        mp.setattr(share, "write_profile", full)
         share.pull(str(package), "Flash-mine")
     # The earlier placement as it was, its calibration kept, no dot folder left.
     assert files() == before and (d / "Flash-mine" / "calibration.json").is_file()
@@ -679,7 +679,7 @@ def test_two_pulls_at_once_take_turns_and_keep_the_users_calibration(package, mo
     share.pull(str(package), "Flash-mine")
     calibrate("Flash-mine", "wry")
     newer(package)
-    real, second = C.write_profile, []
+    real, second = share.write_profile, []
 
     def placing(*a, **k):                    # the first pull, part way: a second pull starts
         if not second:
@@ -689,7 +689,7 @@ def test_two_pulls_at_once_take_turns_and_keep_the_users_calibration(package, mo
             th.join(0.3)
             assert th.is_alive()                                     # waiting for the first
         return real(*a, **k)
-    monkeypatch.setattr(C, "write_profile", placing)
+    monkeypatch.setattr(share, "write_profile", placing)
     assert share.pull(str(package), "Flash-mine")["placed"] == ["fluffy", "wry"]
     second[0].join()
     assert second[1]["unchanged"] == ["fluffy", "wry"]
@@ -768,7 +768,7 @@ def lens(tmp_path, monkeypatch):
     d.mkdir(parents=True)
     write_safetensors(d / "lens.safetensors", LENS_TENSORS)
     (d / "lens.json").write_text(json.dumps(dict(
-        source="metalscope /jlens learn, 9 windows", n_prompts=9, d_model=8, layers=[0, 1], checkpoint="Tiny-packer",
+        source="metalscope jlens learn, 9 windows", n_prompts=9, d_model=8, layers=[0, 1], checkpoint="Tiny-packer",
         learned_for="Tiny-packer-4bit", fit="lens-Tiny-packer-4bit-abc", fitted="2026-11-20",
         heldout=dict(hit10=0.25, logit_hit10=0.15, band=[1, 2], compared=dict(lens="their-old-lens", hit10=0.2)))))
     (d / "README.md").write_text("a model card\n")
@@ -786,9 +786,9 @@ def test_a_lens_pull_places_the_lens_which_the_model_reads_as_its_only_one(lens)
     assert jlens.find_for("Flash-mine") == dest and sorted(p.name for p in dest.iterdir()) == ["lens.json", "lens.safetensors"]
     assert (dest / "lens.safetensors").read_bytes() == (lens / "lens.safetensors").read_bytes()
     meta = jlens.lens_meta(dest)
-    assert (meta["checkpoint"], meta["fitted_on"], meta["source"]) == ("Flash-mine", "Tiny-packer", "metalscope /jlens learn, 9 windows")
+    assert (meta["checkpoint"], meta["fitted_on"], meta["source"]) == ("Flash-mine", "Tiny-packer", "metalscope jlens learn, 9 windows")
     assert (meta["d_model"], meta["layers"], meta["package"], meta["origin"]) == (8, [0, 1], f"{lens}@", dict(folder=str(lens)))
-    # The packer's own fit job and lens are not named: lens_target would take it for a fit's, Pi would print theirs.
+    # The packer's own fit job and lens are not named: lens_target would take it for a fit's, top would print theirs.
     assert "fit" not in meta and meta["heldout"] == dict(hit10=0.25, logit_hit10=0.15, band=[1, 2])
     assert jlens.candidates("Flash-mine")[0]["why"] == "in use"
     # The folder again, its lens changed: a folder has no commit, so its earlier placement is replaced. A pull's dot
@@ -956,11 +956,16 @@ def test_a_lens_of_that_name_not_from_this_source_is_never_overwritten(lens, the
     (dict(extra=[1, {"x": float("inf")}]), r"lens.json holds a number that is infinite or not a number"),
 ])
 def test_a_lens_json_its_readers_could_not_show_refuses_and_writes_nothing(lens, change, match):
-    """What jlens status, the lens routes and Pi's /jlens read of lens.json: a value of another kind would break them
-    for that model (an AttributeError, a TypeError, a 500, Pi's /jlens) until the folder was deleted by hand."""
+    """What jlens status and the lens routes read of lens.json: a value of another kind would break them
+    for that model (an AttributeError, a TypeError, a 500) until the folder was deleted by hand."""
     from metalscope import jlens
     p = lens / "lens.json"
     p.write_text(json.dumps(dict(json.loads(p.read_text()), **change)))
     with pytest.raises(ValueError, match=match):
         share.pull_lens(str(lens), "Flash-mine")
     assert not jlens.lenses_dir("Flash-mine").exists()
+
+
+def test_every_hosted_engine_has_a_weights_tag():
+    from metalscope.hosted import hosts
+    assert set(hosts()) <= set(share.ENGINE_TAGS) and share.ENGINE_TAGS["llama"] == "gguf"

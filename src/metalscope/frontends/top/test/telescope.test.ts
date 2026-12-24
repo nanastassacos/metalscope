@@ -39,7 +39,7 @@ const J: [number, [number, number][]][] = [[36, [[5, 0.3]]], [40, [[7, 0.2], [42
 const LG: [number, [number, number][]][] = [[24, [[9, 0.4]]], [44, [[7, 0.3], [42, 0.1]]], [47, [[42, 0.5]]]];
 function token(extra: Partial<TokenEvent> & Record<string, unknown> = {}): TokenEvent {
 	const t: any = {
-		i: 1056, id: 42, text: " reader", p: 0.4, entropy: 1, alts: [], n_layers: 48,
+		i: 1056, id: 42, text: " reader", p: 0.5, entropy: 1, alts: [], n_layers: 48,
 		lens: J.map(([l, top]) => [l, top[0][0], WORDS[top[0][0]]]), lens_by: "jlens",
 		lens_logit: LG.map(([l, top]) => [l, top[0][0], WORDS[top[0][0]]]),
 		lens10: lens10(J, WORDS), lens10_logit: lens10(LG, WORDS), ...extra,
@@ -182,6 +182,18 @@ test("telescope: several read layers on a line show the focused or the deepest, 
 	assert.equal(never[0], '#3 "reader" · never settles');
 });
 
+test("telescope: the logit lens's last layer is the output: the written token's probability is TOKENS' (p), not the byte", () => {
+	// p 0.975 is byte round(-ln p * 20) = 1, which reads back as 95%; TOKENS shows 98%.
+	const lg = [[44, [[7, 0.3], [42, 0.1]]], [47, [[42, 0.975]]]] as [number, [number, number][]][];
+	const t = token({ p: 0.975, lens_logit: lg.map(([l, top]) => [l, top[0][0], WORDS[top[0][0]]]), lens10_logit: lens10(lg, WORDS) });
+	assert.equal(pc(lensP(byte(0.975))), "95%");
+	const out = telescope(theme, t, 1, 44, 60, { view: "logit" }).lines.map(plain);
+	assert.match(out[2], /^│ reader +98%  │$/);                                // the eyepiece at L47
+	assert.ok(out.some((l) => /│▸L47 +reader +98%│/.test(l)), out.join("\n"));
+	const j = telescope(theme, token({ p: 0.975 }), 1, 44, 60, { focus: 46 }).lines.map(plain);
+	assert.ok(j.some((l) => /L46 +reader +20%│/.test(l)), j.join("\n"));       // a J-lens row: the byte
+});
+
 test("telescope: a short dock drops the shallow end first and says how many layers; a narrow one says what it needs", () => {
 	const p = telescope(theme, deepToken(), 1056, 44, 20).lines.map(plain);
 	assert.equal(p.length, 20);
@@ -223,7 +235,7 @@ function lensDock(words = WORDS) {
 	}
 	onEvent(live, { type: "end", rid: "r", n_tokens: 6, trace_id: "T" });
 	const renders: number[] = [];
-	const host: any = { live, captions: false, close() {}, unfocus() {}, panel: "LENS" };
+	const host: any = { live, captions: false, panel: "LENS" };
 	const d = new Dock({ terminal: { rows: 50 }, requestRender: () => renders.push(1) }, theme, host);
 	return { d, host, live, renders };
 }
@@ -380,7 +392,7 @@ test("dock, LENS on the one-panel board: the token that went in is on the lens's
 	assert.ok(!first.some((l) => l.includes(IN)), "the first token: nothing before it in the reply");
 	assert.ok(text(first).some((l) => /in: end of prompt/.test(l)));
 	d.sel = -1;
-	assert.ok(!d.render(48).some((l) => l.includes(IN)), "not inspecting: no pair");
+	assert.ok(d.render(48).some((l) => l.includes(IN) && plain(l.slice(l.indexOf(IN))).startsWith(" here")), "following: the newest's pair");
 });
 
 test("telescope: the input is the token before only where the stream's index says so (specials unpublished, a reply adopted mid-stream)", () => {
@@ -493,7 +505,7 @@ test("dock, LENS on the one-panel board: enter edits the written word (else the 
 	for (const c of "x-ray") d.handleInput(c);                                       // x and the others are letters while editing
 	d.handleInput(KEY.enter);
 	// The old word by the id of the token shown, the new one pushed at the edit's dose; this token of this reply.
-	assert.deepEqual(edited, [["tok42>x-ray@0.7", { tok42: { id: 42, text: "reader" } }, { rid: "r", at: 3, word: "reader", want: "x-ray" }]]);
+	assert.deepEqual(edited, [["tok42>x-ray@0.7", { tok42: { id: 42, text: "reader" } }, { rid: "r", at: 3, want: "x-ray" }]]);
 	assert.equal(keyLine(), LABELS.editing);
 	answer([{ text: "steer: built", level: "info" }]);
 	await tick();
@@ -553,7 +565,7 @@ test("dock, LENS on the one-panel board: a word that is no name (读者) is edit
 	d.handleInput(KEY.bs);
 	assert.match(eyeRows()[2], /^│▸读者 removed  at L15-36 /);
 	d.handleInput(KEY.enter);
-	assert.deepEqual(edited.at(-1), ["-tok8", { tok8: { id: 8, text: "读者" } }, { rid: "r", at: 3, word: "读者" }]);
+	assert.deepEqual(edited.at(-1), ["-tok8", { tok8: { id: 8, text: "读者" } }, { rid: "r", at: 3 }]);
 	await answered(d);
 	d.handleInput(KEY.enter);
 	d.handleInput(KEY.tab);
@@ -561,7 +573,7 @@ test("dock, LENS on the one-panel board: a word that is no name (读者) is edit
 	for (const c of "vague") d.handleInput(c);
 	assert.match(eyeRows()[2], /^│▸读者 → vague  at L26 /);
 	d.handleInput(KEY.enter);
-	assert.deepEqual(edited.at(-1), ["tok8>vague@0.7", { tok8: { id: 8, text: "读者" } }, { rid: "r", at: 3, word: "读者", want: "vague" }]);
+	assert.deepEqual(edited.at(-1), ["tok8>vague@0.7", { tok8: { id: 8, text: "读者" } }, { rid: "r", at: 3, want: "vague" }]);
 	// A swap into a lens word that is no name: it goes by its id too.
 	await answered(d);
 	d.handleInput(KEY.enter);
@@ -570,7 +582,7 @@ test("dock, LENS on the one-panel board: a word that is no name (读者) is edit
 	assert.match(eyeRows()[0], /^│▸reader → 读者/);
 	d.handleInput(KEY.enter);
 	assert.deepEqual(edited.at(-1), ["tok42>tok8@0.7", { tok42: { id: 42, text: "reader" }, tok8: { id: 8, text: "读者" } },
-		{ rid: "r", at: 3, word: "reader", want: "读者" }]);
+		{ rid: "r", at: 3, want: "读者" }]);
 	assert.deepEqual(asked, [undefined]);
 	// Whitespace alone is no word: refused as before, nothing sent.
 	await answered(d);
@@ -599,7 +611,7 @@ test("dock, LENS on the one-panel board: lens steps without a J-lens (no edit_ba
 		const row = text(d.render(48)).find((l) => /^│▸reader → rugby/.test(l))!;
 		assert.ok(row && !/ at L/.test(row), row);
 		d.handleInput(KEY.enter);
-		assert.deepEqual(edited, [["tok42>rugby@0.7", { tok42: { id: 42, text: "reader" } }, { rid: "r", at: 3, word: "reader", want: "rugby" }]]);
+		assert.deepEqual(edited, [["tok42>rugby@0.7", { tok42: { id: 42, text: "reader" } }, { rid: "r", at: 3, want: "rugby" }]]);
 	}
 });
 
@@ -625,14 +637,14 @@ test("dock, LENS on the one-panel board: every lens word goes by its id (a numbe
 	d.handleInput(KEY.tab);                                                          // 2025: a number, by its id
 	d.handleInput(KEY.bs);
 	d.handleInput(KEY.enter);
-	assert.deepEqual(edited.at(-1), ["-tok7", { tok7: { id: 7, text: "2025" } }, { rid: "r", at: 3, word: "2025" }]);
+	assert.deepEqual(edited.at(-1), ["-tok7", { tok7: { id: 7, text: "2025" } }, { rid: "r", at: 3 }]);
 	await answered(d);
 	d.handleInput(KEY.enter);
 	d.handleInput(KEY.down);
 	d.handleInput(KEY.down);                                                         // calm: a concept's name here, filled in
 	d.handleInput(KEY.enter);
 	assert.deepEqual(edited.at(-1), ["tok42>tok8@0.7", { tok42: { id: 42, text: "reader" }, tok8: { id: 8, text: "calm" } },
-		{ rid: "r", at: 3, word: "reader", want: "calm" }]);
+		{ rid: "r", at: 3, want: "calm" }]);
 	await answered(d);
 	d.handleInput(KEY.enter);
 	for (const c of "2025") d.handleInput(c);                                        // typed: no id
@@ -642,14 +654,13 @@ test("dock, LENS on the one-panel board: every lens word goes by its id (a numbe
 	d.handleInput(KEY.down);
 	d.handleInput(KEY.bs);                                                           // a fill typed over: by its name
 	d.handleInput(KEY.enter);
-	assert.deepEqual(edited.at(-1), ["tok42>cal@0.7", { tok42: { id: 42, text: "reader" } }, { rid: "r", at: 3, word: "reader", want: "cal" }]);
+	assert.deepEqual(edited.at(-1), ["tok42>cal@0.7", { tok42: { id: 42, text: "reader" } }, { rid: "r", at: 3, want: "cal" }]);
 	assert.equal(edited.length, 3);
 });
 
 test("dock, LENS on the one-panel board: editing while a reply streams holds its token", () => {
 	const { d, live } = lensDock();
 	live.reply!.done = false;
-	d.stepIn(-1);
 	d.handleInput(KEY.enter);
 	assert.equal(d.sel, 5);
 });
@@ -674,7 +685,7 @@ function depthDock() {
 const tabAt = (lines: string[]) => lines.findIndex((l) => /^ ?1 TOKENS +2 MAP /.test(l));
 const tubeRows = (lines: string[]) => lines.filter((l) => /^ *│[ ▸]L\d+/.test(l)).map((l) => /L\d+/.exec(l)![0]);
 
-test("dock, LENS full size on the board: - + step the layers read: pips, the count and this setting's measured speed; the tube follows", async () => {
+test("dock, LENS full size on the board: - + step the layers read: pips, the count and this lens size's measured speed; the tube follows", async () => {
 	mock.timers.enable({ apis: ["setInterval"] });
 	try {
 		const { d, asked } = depthDock();
@@ -706,7 +717,7 @@ test("dock, LENS full size on the board: - + step the layers read: pips, the cou
 		await tick();
 		const big = d.render(104);
 		lines = text(big);
-		assert.match(lines[at + 1], /^▮▮▮  large · reads 48 layers +no reply at this setting yet$/);
+		assert.match(lines[at + 1], /^▮▮▮  large · reads 48 layers +no reply at this lens size yet$/);
 		assert.ok(["L47", "L46", "L44", "L40", "L36"].every((l) => tubeRows(lines).includes(l)), "the layers read");
 		assert.ok(unread(big) > 5, "the layers wanted, not read yet: faint");
 		d.handleInput("+");                                                         // past the last: nothing

@@ -61,11 +61,9 @@ export function scopeAuth(url: string, omlx: Candidate = omlxServer()): Record<s
 	}
 }
 
-/** A served model as its server reports it (status `chat`): its thinking controls; `tested`: metalscope was run on its
- * family on this engine; `edit`: the server takes the dock's one-token edit for it. */
+/** A served model as its server reports it (status `chat`): `tested`: metalscope was run on its family on this engine;
+ * `edit`: the server takes top's one-token edit for it. */
 export interface ModelFlags {
-	reasoning?: boolean;
-	thinking_format?: string | null;
 	tested?: boolean;
 	edit?: boolean;
 }
@@ -73,5 +71,55 @@ export interface ModelFlags {
 /** A server's address without its scheme: "127.0.0.1:8008". */
 export const hostOf = (base: string) => base.replace(/^https?:\/\//, "");
 
+/** What a stopped server's computing actions say. */
+export const notRunning = (name: string) => `${name} is not running`;
+
+/** A server's engine (web.py `engine`): its last status's, else its name where that is one. */
+export const engineOf = (s: Server): string | undefined => s.status?.engine ?? (["omlx", "ds4", "llama"].includes(s.name) ? s.name : undefined);
+
+const hostname = (base: string) => URL.parse(base)?.hostname ?? base;
+
+/** Where each server's saved replies are read while it is stopped (Live.reads): a server that answers on its host, for
+ * one whose engine is known (engineOf: the other lists its replies by it); none while it answers or its stream is
+ * `connected` (one writing a reply is not probed). */
+export const readsFor = (list: Server[], connected: boolean[]): (string | undefined)[] =>
+	list.map((s, i) => (s.up || connected[i] || !engineOf(s) ? undefined : list.find((h) => h.up && hostname(h.base) === hostname(s.base))?.base));
+
+/** Where server `s`'s route `path` is read: at its address, or while it is stopped at `reads`, its engine's sessions or
+ * replies (web.py `engine`). */
+export const readAt = (s: Server, reads: string | undefined, path: string): [string, string] =>
+	!reads ? [s.base, path] : [reads, /^\/api\/(sessions|replies)\?/.test(path) ? `${path}&engine=${encodeURIComponent(engineOf(s) ?? "")}` : path];
+
+/** ctrl+n: the server after `at`, in the picker's order (a stopped one too); none while none answers. */
+export const nextServer = (list: Server[], at: number) => (list.some((s) => s.up) ? (at + 1) % list.length : undefined);
+
+/** The model on server `s` a reply of `model` shows: that, else the server's first; its short name. */
+export const shownModelOf = (s: Server, model?: string) => (model ?? s.status?.models?.[0]?.name ?? "").split("/").pop() ?? "";
+
+/** The model watched on server `s` (the Steer page's, the `:` line's): none while it is stopped; the shown one
+ * (shownModelOf) while the server has it loaded or has none loaded, else the server's first. */
+export function watchedOf(s: Server, stopped: boolean, model?: string): string {
+	if (stopped) return "";
+	const names: string[] = (s.status?.models ?? []).map((m: any) => String(m?.name ?? "").split("/").pop());
+	const shown = shownModelOf(s, model);
+	return !names.length || names.includes(shown) ? shown : names[0];
+}
+
 /** A server's caps as its status gives them; none without a status. */
 export const capsOf = (st: { caps?: unknown } | undefined): string[] => (Array.isArray(st?.caps) ? st.caps : []);
+
+/** JSON from metalscope's routes at `base` (`${base}/scope${path}`), POSTed with `body` where given, given up after
+ * `ms` (or on `ms`, a signal); a refusal as { error: the server's detail }, a 404 as { error, missing }. */
+export async function scopeJson(base: string, path: string, ms: number | AbortSignal = 5000, body?: unknown): Promise<any> {
+	const res = await fetch(`${base}/scope${path}`, {
+		headers: { ...scopeAuth(base), ...(body === undefined ? {} : { "content-type": "application/json" }) },
+		signal: typeof ms === "number" ? AbortSignal.timeout(ms) : ms, ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }) });
+	if (res.status === 404) return { error: "no such route", missing: true };
+	if (!res.ok) return { error: (await res.json().catch(() => ({})))?.detail ?? `HTTP ${res.status}` };
+	return res.json();
+}
+
+/** A server's status (GET /scope/api/status, `json` asking: scopeJson), given up after `ms`; undefined where it does not
+ * answer or refuses. */
+export const statusOf = (base: string, ms = 1500, json = scopeJson): Promise<any> =>
+	json(base, "/api/status", ms).then((st) => (st && !st.error ? st : undefined), () => undefined);

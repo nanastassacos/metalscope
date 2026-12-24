@@ -1,5 +1,5 @@
 """The jobs' state: one directory per job under ``<home>/learn/``, its ``state.json`` rewritten atomically at every
-step (job.py), which the server's ``/scope/api/jobs`` serves to Pi and ``metalscope jobs`` prints. A job without
+step (job.py), which the server's ``/scope/api/jobs`` serves to top and ``metalscope jobs`` prints. A job without
 an outcome whose process no longer holds its live lock (``hold``) reads as "interrupted"; one at a time (``busy``).
 """
 from __future__ import annotations
@@ -18,7 +18,6 @@ from .decide import CANT_STEER
 LAST_LINE = 200                 # a dead job's last printed line, as its error: at most this many characters
 LIVE = "live.lock"              # in the job's directory: held while the job runs (hold)
 INHERITED = "METALSCOPE_JOB_LOCK"   # the descriptor of the live lock spawn passed to the job's process
-SEEN = "seen"                   # in the job's directory: Pi has announced its result (mark_seen)
 
 
 def span(seconds: float) -> str:
@@ -77,7 +76,7 @@ def _alive(job: str) -> bool:
 
 def _last_line(job: str) -> Optional[str]:
     """The last line a job printed (spawn's stdout.txt), without an ``error:`` in front, at most LAST_LINE characters
-    and its control characters shown as "·" (it reaches the dock); None without one."""
+    and its control characters shown as "·" (it reaches top); None without one."""
     from ..share import CONTROL
     try:
         lines = (job_dir(job) / "stdout.txt").read_text(errors="replace").splitlines()
@@ -96,7 +95,6 @@ def read_state(job: str) -> Optional[dict]:
     st = config.read_json(job_dir(job) / "state.json")
     if not isinstance(st, dict):         # missing, or a list or a number in the file
         return None
-    st["seen"] = (job_dir(job) / SEEN).exists() or bool(st.get("seen"))    # or an older state.json's own flag
     if st.get("outcome") is None and not _alive(job):
         st["outcome"], st["phase"] = "interrupted", "interrupted"
         st["error"] = (st.get("error") or ("steps" not in st and _last_line(job))
@@ -128,22 +126,13 @@ def outcome_text(st: dict) -> str:
         return CANT_STEER
     if "windows" in r:
         h = r.get("heldout") or {}
-        return f"{r['windows']} windows" + (f", hit@10 {h['hit10']:.3f} vs logit {h['logit_hit10']:.3f}" if h.get("hit10") is not None else "")
+        return f"{r['windows']} windows" + (f", hit@10 {h['hit10']:.3f} vs logit {h['logit_hit10']:.3f}"
+                                            if h.get("hit10") is not None else "")
     cal = r.get("calibration") if isinstance(r.get("calibration"), dict) else {}
     if not cal.get("error") and all(isinstance(cal.get(k), (int, float)) for k in ("default_dose", "good", "turns")):
         from .calibrate import summary_text
         return summary_text(cal)
     return cal.get("error") or "done"
-
-
-def mark_seen(job: str) -> bool:
-    """A file of its own, not a field in state.json: the job rewrites that whole from what it holds, which would undo
-    the mark."""
-    d = job_dir(job)
-    if not (d / "state.json").exists():
-        return False
-    (d / SEEN).touch()
-    return True
 
 
 def busy(exclude: Optional[str] = None) -> Optional[str]:
@@ -163,7 +152,7 @@ def running(exclude: Optional[str] = None) -> Optional[dict]:
 
 
 def running_text(st: dict) -> str:
-    return f"a job is running: {doing(st)} (/scope jobs)"
+    return f"a job is running: {doing(st)} (metalscope jobs)"
 
 
 def busy_with(concept: str) -> Optional[str]:
@@ -181,9 +170,14 @@ def doing(st: dict) -> str:
     return f"{DOING.get(st['kind'], st['kind'])} {st.get('name')}"
 
 
+def on_sigterm(*_):
+    """SIGTERM as Ctrl-C (``cancel``, or a plain kill): the run unwinds, its cleanup done."""
+    raise KeyboardInterrupt("SIGTERM")
+
+
 def cancel(job: str) -> bool:
-    """Stop a running job: SIGTERM, which runs its ``finally`` (child stopped,
-    lock released, model reloaded). False when it is not running, or is starting and has no pid yet."""
+    """Stop a running job: SIGTERM (``on_sigterm``), which runs its ``finally`` (child stopped, lock released,
+    model reloaded). False when it is not running, or is starting and has no pid yet."""
     st = read_state(job)
     if not st or st.get("outcome") is not None or not st.get("pid"):   # no outcome: its process holds the lock
         return False

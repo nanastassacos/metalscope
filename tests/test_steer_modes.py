@@ -177,14 +177,16 @@ def test_mtp_reconcile_marks_steered_requests_partial(home):
     patches_mtp.patch_mtp_reconcile(bg)
     omlx_patches._current.scheduler = SimpleNamespace(uid_to_request_id={7: "steered", 8: "plain"})
     try:
-        for outer in (False, True):                                       # outside and inside a row-set MTP next()
+        for outer in (None, [7, 8]):                                     # outside and inside a row-set MTP next()
             mgr.requests["steered"].steer_partial = False
             omlx_patches._current.outer_rows = outer
             assert bg._reconcile_mtp_to_standard(SimpleNamespace(uids=[7, 8]), None) == "reconciled"
             assert mgr.requests["steered"].steer_partial and not getattr(mgr.requests["plain"], "steer_partial", False)
+            # A trace is marked either way; with no rows selected its records have a gap there (a rejected draft's go).
+            assert len(mgr.requests["plain"].partial) == (1 if outer is None else 2) and mgr.requests["plain"].gap
     finally:
         omlx_patches._current.scheduler = None
-        omlx_patches._current.outer_rows = False
+        omlx_patches._current.outer_rows = None
         mgr.finish("steered", [], [])
         mgr.finish("plain", [], [])
 

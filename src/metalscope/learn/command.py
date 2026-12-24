@@ -11,16 +11,12 @@ from ..omlx import admin as omlx_admin
 from . import calibrate as K
 from .job import CalibrateJob, LearnJob
 from .plan import learn_plan
-from .state import job_dir
-
-
-def _sigterm(*_):
-    raise KeyboardInterrupt("stopped")
+from .state import job_dir, on_sigterm
 
 
 def run_calibrate_job(name: str, model_name: str, job: str, origin: str = "cli", **kwargs) -> dict:
     """``concept calibrate --job``: a ``CalibrateJob``, SIGTERM its cancel."""
-    signal.signal(signal.SIGTERM, _sigterm)
+    signal.signal(signal.SIGTERM, on_sigterm)
     return CalibrateJob(name, model_name, job, origin, **kwargs).run()
 
 
@@ -42,7 +38,7 @@ def _main(args, make_job, report, copy: bool = True, words=None) -> None:
     """A job from the command line: SIGTERM its cancel, the model path by default the served model's own (``copy``:
     the job loads one; else ``make_job(None)``); prints the outcome and ``report(state)`` as JSON, and exits 1 unless
     it is done. With ``words``: a job done prints ``words(state)`` instead, and one not done exits with its error."""
-    signal.signal(signal.SIGTERM, _sigterm)
+    signal.signal(signal.SIGTERM, on_sigterm)
     try:                                            # what can be checked before a job folder exists
         if args.job:
             job_dir(args.job)
@@ -91,18 +87,21 @@ def learn_words(result: dict, concept: str, model_name: str) -> str:
     lines = [f"learned {concept} on {model_name}" + (f": steer layer L{result['layer']}" if result.get("layer") is not None else "")]
     if not cal or cal.get("error") or cal.get("default_dose") is None:
         why = (cal or {}).get("error") or "no calibration"
-        return "\n".join(lines + [f"in chat: not calibrated ({why})", f"next: metalscope concept calibrate {concept} {model_name}"])
+        return "\n".join(lines + [f"in chat: not calibrated ({why})",
+                                  f"next: metalscope concept calibrate {concept} {model_name}"])
     return "\n".join(lines + [f"in chat: {K.summary_text(cal)}",
-                              f"next: metalscope steering on, then send the header X-Scope-Steer: {concept} (in Pi: /steer {concept})",
+                              f"next: metalscope steering on, then send the header X-Scope-Steer: {concept} "
+                              f"(or metalscope steer {concept})",
                               f"details: metalscope concept show {concept} {model_name}"])
 
 
 def main(args) -> None:
     """``concept learn CONCEPT NAME``: a ``LearnJob`` on ``--engine`` (auto: mlx with ``--model``, else ``pick_engine``),
-    its corpus written by ``--writer``, read from ``--corpus``, or CONCEPT's existing texts (learn_plan's ``source``). It ends with the chat count in
-    words and the next command (``learn_words``); Pi reads the job's state, not this. The model is checked first, as
-    Pi's routes do (every later check is about it), then ``learn_plan``'s, all before a job folder exists."""
-    if not (args.model or args.url or args.job):     # a job Pi started: its server checked the model
+    its corpus written by ``--writer``, read from ``--corpus``, or CONCEPT's existing texts (learn_plan's ``source``).
+    It ends with the chat count in words and the next command (``learn_words``); top reads the job's state, not this.
+    The model is checked first, as the server's routes do (every later check is about it), then ``learn_plan``'s, all
+    before a job folder exists."""
+    if not (args.model or args.url or args.job):     # a job the server started: it checked the model
         from .. import backends
         try:
             backends.require_served(args.name)

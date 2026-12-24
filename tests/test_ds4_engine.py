@@ -287,7 +287,7 @@ def test_a_capture_that_never_ends_is_an_error(make_engine, monkeypatch):
         self.end = None
         return out
     monkeypatch.setattr(ScopeReader, "poll", never)
-    monkeypatch.setattr(ds4_engine, "END_WAIT", 0.05)
+    monkeypatch.setattr(ds4_engine, "END_WAIT_S", 0.05)
     with pytest.raises(RuntimeError, match="ended early"):
         eng.generate([5, 6], None, 8)
 
@@ -312,7 +312,7 @@ def test_v41s_rows_fed_one_at_a_time_read_as_one_answer_and_each_tells_how_far(m
     fake.one_row = True
     ids, fed = [5, 6, 7, 8, 9, 10], []
     for lookup in (True, False):
-        got = eng.next_logprobs(ids, 2, lookup, threading.Event(), lambda rows, chunk: fed.append((rows, chunk)))
+        got = eng.next_logprobs(ids, 2, lookup, stop=threading.Event(), fed=lambda rows, chunk: fed.append((rows, chunk)))
         np.testing.assert_allclose(got.lp, [next_lp(p, lookup) for p in range(1, 5)], rtol=1e-6)
         want_ids, want_top = next_top(list(range(1, 5)), ids, lookup)
         np.testing.assert_array_equal(got.ids, want_ids)

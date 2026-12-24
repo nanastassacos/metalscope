@@ -101,7 +101,7 @@ class OmlxWindow:
 
     def memory_ready(self, job: "GpuJob") -> None:
         """No load in flight (one that passed oMLX's guard before the lock keeps going) and enough memory free."""
-        if not gpulock.wait_no_loading(self.admin, timeout=300, log=job.log):
+        if not omlx_admin.wait_no_loading(self.admin, timeout=300, log=job.log):
             raise RuntimeError("a model is still loading on the server")
         if not gpulock.wait_available(self.need_gb, timeout=120, log=job.log):
             raise RuntimeError(f"not enough free memory for the run ({self.need_gb:.0f} GB needed)")
@@ -183,7 +183,7 @@ class OmlxWindow:
                 job.summarize("reload", "could not reload; the next chat loads it")
 
 
-# The served window's steps (a kind's ``SERVED_STEPS``). A label's {engine} is the window's engine ("hold llama"); Pi's
+# The served window's steps (a kind's ``SERVED_STEPS``). A label's {engine} is the window's engine ("hold llama"); top's
 # jobs.ts knows "hold " labels.
 HOLD = ("hold", "hold {engine}", ("locking", "connecting"))
 FREE = ("release", "release", ("releasing",))

@@ -20,7 +20,8 @@ def test_lens_reads_take_one_head_call_under_row_exact(monkeypatch):
     """40 lens reads (more than row-exact's 16 rows) are one batched head call with the patch, not one call per row;
     the forward's flags are as they were after."""
     qmm.apply_verify_qmm_patch()
-    monkeypatch.setattr(CaptureSession, "_lens_reads", CaptureSession._lens_reads)        # put back after the test
+    for name in ("_lens_reads", "_stream_reductions"):
+        monkeypatch.setattr(CaptureSession, name, getattr(CaptureSession, name))        # put back after the test
     monkeypatch.setattr(CaptureSession, "_metalscope_patched_patch_mtp_readout", False, raising=False)
     monkeypatch.setattr(patches, "APPLIED", set())
     calls, real = [], nn.QuantizedLinear.__call__
@@ -44,4 +45,36 @@ def test_lens_reads_take_one_head_call_under_row_exact(monkeypatch):
 
     assert read() == 41                 # unpatched: the batched call, then one per row
     patches_mtp.patch_mtp_readout(qmm)
-    assert read() == 1 and len(session._pending) == 80        # ids and log-p for each of the 40 reads
+    assert read() == 1 and [(r.kind, len(r.layers)) for r in session._pending] == [("lens_ids", 40), ("lens_logp", 40)]
+
+
+def test_the_streams_mixer_takes_one_call_a_projection_under_row_exact(monkeypatch):
+    """The layers' streams (40 layers x a verify window's 3 rows) are mixed to their residuals in one batched call of
+    each of the mixer's projections with the patch, not a call per row."""
+    qmm.apply_verify_qmm_patch()
+    for name in ("_lens_reads", "_stream_reductions"):
+        monkeypatch.setattr(CaptureSession, name, getattr(CaptureSession, name))        # put back after the test
+    monkeypatch.setattr(CaptureSession, "_metalscope_patched_patch_mtp_readout", False, raising=False)
+    monkeypatch.setattr(patches, "APPLIED", set())
+    calls, real = [], nn.QuantizedLinear.__call__
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", lambda self, x: calls.append(x.shape) or real(self, x))
+    session = CaptureSession(CaptureConfig())
+    session.hc_count = 4
+    session.streams_to_resid = nn.QuantizedLinear.from_linear(nn.Linear(2048, 512, bias=False), group_size=64, bits=8)
+    S = mx.random.normal((40, 1, 3, 2048))
+
+    def mix() -> int:
+        calls.clear()
+        session._pending = []
+        qmm.set_verify_qmm_armed(True, row_exact=True)
+        try:
+            session._stream_reductions(list(range(40)), S)
+            mx.eval([r.value for r in session._pending])
+            assert qmm.is_row_exact_armed()
+        finally:
+            qmm.set_verify_qmm_armed(False)
+        return len(calls)
+
+    assert mix() == 121                 # unpatched: the batched call, then one per row
+    patches_mtp.patch_mtp_readout(qmm)
+    assert mix() == 1

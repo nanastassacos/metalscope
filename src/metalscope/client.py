@@ -3,8 +3,8 @@ serve``, ``metalscope llama serve``).
 
 One place for which servers there are and which one serves a model, and for the requests every caller makes: JSON
 under ``/scope/api``, a rendered prompt as the server's own token ids, and completions traced under one client id
-with that client's per-token events from the live feed (``Session``). Pi's provider.ts mirrors ``candidates`` in
-TypeScript for oMLX and ds4 (not llama yet). oMLX's admin API (load, unload, restart) is omlx/admin.py's.
+with that client's per-token events from the live feed (``Session``). top's server.ts mirrors ``candidates`` in
+TypeScript. oMLX's admin API (load, unload, restart) is omlx/admin.py's.
 
     candidates()      METALSCOPE_URL when set, else oMLX's URL (~/.omlx/settings.json), then the ds4 and llama proxies'
     serving()         those answering with a served model, as Clients with their status
@@ -26,15 +26,14 @@ from . import config
 from .hosted import TOKENIZE, hosts
 from .omlx import admin as omlx_admin
 
-DS4_URL = "http://127.0.0.1:8009"     # metalscope ds4 serve's default port
-LLAMA_URL = "http://127.0.0.1:8011"   # metalscope llama serve's
 # A request that never got a whole answer: refused or reset, timed out, or its reply cut short (IncompleteRead).
 BROKEN = (OSError, ValueError, http.client.HTTPException)
 
 
 # A job's own request (its grader, its writer, a steered calibration reply): not traced whatever the server's mode, so
-# it costs no trace's memory and is no chat in the tally.
-UNTRACED = {config.HEADER: "off"}
+# it costs no trace's memory and is no chat in the tally, and unsteered (a blank steer header) whatever standing steer
+# the model has.
+UNTRACED = {config.HEADER: "off", config.STEER_HEADER: ""}
 
 
 class ServerError(RuntimeError):
@@ -59,8 +58,8 @@ def _where(url: str) -> tuple:
 
 
 def omlx_key(url: str) -> Optional[str]:
-    """oMLX's API key when ``url`` is oMLX's own address, else None: whatever listens on another port (the ds4 proxy's
-    while ds4 is down, METALSCOPE_URL's) never gets it."""
+    """oMLX's API key when ``url`` is oMLX's own address, else None: whatever listens on another port (a hosted engine's
+    proxy's, even while that engine is down, METALSCOPE_URL's) never gets it."""
     settings = omlx_admin.read_settings()
     if _where(url) != _where(omlx_admin.server_url(settings)):
         return None
@@ -115,7 +114,7 @@ class Client:
         except BROKEN as exc:
             raise ServerError(f"{method} {path}: the reply broke off ({exc})") from exc
         # Leniently: ds4-server sends a reply cut at max_tokens as its bytes, which can end inside a UTF-8 character,
-        # and the ds4 proxy passes them through.
+        # and its proxy passes them through.
         text = raw.decode("utf-8", "replace")
         if as_text:
             return text
@@ -186,7 +185,7 @@ def serving() -> list[Client]:
 
 def for_model(name: Optional[str]) -> Client:
     """The server serving ``name`` (by short name); for a name none serves, the first candidate (oMLX's, which loads
-    a model on demand; a running ds4 proxy serves only its own); with no name, the first serving one."""
+    a model on demand; a running hosted engine's proxy serves only its own); with no name, the first serving one."""
     found = serving()
     if name:
         want = config.short_name(name)
@@ -204,8 +203,8 @@ class Session:
     def __init__(self, server: Client, client: str, wait: float = 10.0, experts: bool = False, lens: bool = False,
                  feed: bool = True, writes: bool = False):
         """``wait``: how long to wait for the live feed to connect; ``experts``, ``lens``, ``writes``: the feed's
-        routing, top 10s and layer writes too, as the dock asks for them (web.live); ``feed`` False: the replies' text
-        only, no feed subscribed (the server then publishes nothing for it)."""
+        routing, top 10s and raw layer contributions too, as top asks for them (web.live); ``feed`` False: the
+        replies' text only, no feed subscribed (the server then publishes nothing for it)."""
         self.server, self.client = server, client
         self.asks = "".join(f"&{k}=true" for k, on in (("experts", experts), ("lens", lens), ("writes", writes)) if on)
         self.token_prompts = "token_prompts" in server.caps()
@@ -242,14 +241,14 @@ class Session:
                 time.sleep(1.0)
 
     def complete(self, model: str, prompt: str, steer: str, max_tokens: int, timeout: float = 900,
-                 temperature: Optional[float] = None, traced: bool = True) -> dict:
+                 temperature: Optional[float] = None, traced: bool = True, fields: Optional[dict] = None) -> dict:
         """The reply's text and its token events: their texts, entropies and probabilities, and the events
         themselves (``events``) with the reply's request id (``rid``). ``steer`` blank: unsteered; ``temperature`` None:
-        the server's default, as Pi sends none; ``traced`` False: the text only, the server keeps no trace of it.
-        ServerError when the server refuses."""
+        the server's default, as Pi sends none; ``traced`` False: the text only, the server keeps no trace of it;
+        ``fields``: more of the request body (a chat format's own). ServerError when the server refuses."""
         with self.lock:
             start = len(self.events)
-        body = dict(model=model, prompt=self.server.tokenize(prompt) if self.token_prompts else prompt,
+        body = dict(fields or {}, model=model, prompt=self.server.tokenize(prompt) if self.token_prompts else prompt,
                     max_tokens=max_tokens, stream=False)
         if temperature is not None:
             body["temperature"] = temperature

@@ -1,8 +1,7 @@
 """Activate metalscope inside oMLX without editing oMLX.
 
-``metalscope omlx install`` drops a .pth file into the user site-packages of oMLX's
-bundled Python (shared by every Python 3.11 on the Mac). Python runs its guarded line
-at startup, which imports this module only inside oMLX.app (install.pth_line).
+``metalscope omlx install`` writes a sitecustomize.py that oMLX's bundled Python runs at
+startup (install.site_text), which imports this module only inside oMLX.app.
 It only registers an import hook (no mlx, no oMLX imports here), so it costs
 nothing in oMLX's other processes. When oMLX imports one of the modules below, the
 matching patch runs right after the module body executes.
@@ -26,7 +25,6 @@ _TARGETS = {
     "omlx.engine.batched": "patch_batched_engine",
     "omlx.engine_core": "patch_engine_core",
     "omlx.scheduler": "patch_scheduler",
-    "omlx.cache.prefix_cache": "patch_prefix_cache",
     "omlx.engine_pool": "patch_engine_pool",
     "omlx.server": "patch_server",
 }

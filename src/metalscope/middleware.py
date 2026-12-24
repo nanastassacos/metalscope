@@ -1,9 +1,9 @@
-"""The request side every backend shares: the local-only guard (``_local_only`` on the /scope routes, ``from_other_site``
-in the ds4 proxy too), the ASGI middleware that reads a request's trace and steer headers into ``REQUEST_CTX``, and
-ending the live streams when uvicorn shuts down.
+"""The request side every backend shares: the local-only guard (``local_only`` on the /scope routes, ``from_other_site``
+in the hosted engines' proxy too), the ASGI middleware that reads a request's trace and steer headers into
+``REQUEST_CTX``, and ending the live streams when uvicorn shuts down.
 
 oMLX's app gets the middleware inside its own (omlx/patches.py patch_server) and its EngineCore patch reads
-``REQUEST_CTX``; the ds4 proxy wraps its app in it (hosted/proxy.py) and reads it in its relay.
+``REQUEST_CTX``; a hosted engine's proxy wraps its app in it (hosted/proxy.py) and reads it in its relay.
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ def from_other_site(headers) -> bool:
                 or (headers.get("sec-fetch-site") or "").lower() == "cross-site")
 
 
-def _local_only(request: Request) -> None:
+def local_only(request: Request) -> None:
     client = request.client.host if request.client else ""
     if client not in LOOPBACK:
         raise HTTPException(status_code=403, detail="metalscope is only available from this machine")
@@ -108,6 +108,35 @@ def conversation_meta(body: dict) -> dict:
     )
 
 
+def served_model(name, resolve_model):
+    """The served copy's name for the model a client names: ``resolve_model``'s (oMLX: an alias to its model id), else
+    the name as sent (a resolver that knows nothing, or raises)."""
+    if name and resolve_model is not None:
+        try:
+            return resolve_model(name) or name
+        except Exception:
+            pass
+    return name
+
+
+class Refused(ValueError):
+    """A steer or edit header refused before the request is scheduled: the 400's message."""
+
+
+def checked_steer(name: str, value: str, model: str):
+    """``_steer_of`` with the header path's refusals (Refused). The standing steer's route (web.py) checks with it too."""
+    from . import steer
+    if not models.NAME_RE.fullmatch(config.short_name(model)):
+        # Not one file name (``..``, ``qwen3:8b``): metalscope files no data under it, so it has none.
+        raise Refused(f"metalscope has no steering data for model {model!r}")
+    try:
+        return _steer_of(name, value, model)
+    except steer.NotReady as exc:
+        raise Refused(f"metalscope cannot steer yet: {exc}") from None
+    except ValueError as exc:
+        raise Refused(f"bad {name} header: {exc}") from None
+
+
 def _steer_of(name: str, value: str, model: str):
     """A steer header's spec or an edit header's edit, read and checked (ValueError, steer.NotReady): every part's
     vector exists, and the served copy has its strength table. Run off the event loop: it reads profiles and vectors."""
@@ -133,8 +162,10 @@ class TraceContextMiddleware:
     layers included (``SteerSpec.accepted``), in ``X-Scope-Steer-Accepted``. ``resolve_model`` maps the body's model
     to the served copy's name (oMLX: an alias to its model id) before any of that. An edit header (``X-Scope-Edit``,
     steer.parse_edit) is checked as a steer is, into ``REQUEST_CTX["edit"]``; refused with 400
-    unless ``edits``: True, the app answers it (the ds4 proxy); a function, it does
-    (``edits(scope, body, receive, send, app)``, the body a JSON object: oMLX's, omlx/edit.py).
+    unless ``edits``: True, the app answers it (a hosted engine's proxy); a function, it does
+    (``edits(scope, body, receive, send, app)``, the body a JSON object: oMLX's, omlx/edit.py). A request that sends
+    no steer header (a blank one is "no steer") runs under its model's standing steer (MANAGER.standing_steer) while
+    steering is on, as if it had sent it, trace mode off and no scope header included.
     """
 
     def __init__(self, app, resolve_model=None, edits=False):
@@ -146,7 +177,7 @@ class TraceContextMiddleware:
         if scope["type"] != "http" or scope.get("method") != "POST" or not scope["path"].startswith(TRACED_PATHS):
             return await self.app(scope, receive, send)
         header = client = steer_header = edit_header = None
-        ours = False
+        ours = steered = False          # steered: a steer header was sent, blank or not
         for k, v in scope.get("headers") or []:
             name = k.decode("latin-1").lower()
             ours = ours or name.startswith("x-scope-")
@@ -155,7 +186,9 @@ class TraceContextMiddleware:
             elif name == config.CLIENT_HEADER:
                 client = v.decode("latin-1")[:128]
             elif name == config.STEER_HEADER:
-                # A blank value means "no steer" (/replay's unsteered column sends one), not a bad header.
+                # A blank value means "no steer", not a bad header (metalscope's own requests send one: no standing
+                # steer applies).
+                steered = True
                 steer_header = v.decode("latin-1").strip() or None
             elif name == config.EDIT_HEADER:
                 edit_header = v.decode("latin-1").strip() or None
@@ -171,7 +204,8 @@ class TraceContextMiddleware:
         # hooks installed (a J-lens load, seconds); a steer's strength table measured (check_spec); the hooks a
         # traced or steered request needs (MANAGER.prepare). The engine's register then finds them done.
         mode = await anyio.to_thread.run_sync(MANAGER.mode)
-        if header is None and steer_header is None and edit_header is None and mode == "off":
+        standing = not steered and bool(MANAGER.standing)       # the body names the model it may apply to
+        if header is None and steer_header is None and edit_header is None and mode == "off" and not standing:
             return await self.app(scope, receive, send)
 
         # The body, as the messages it came in (the app gets them again below). No size limit of our own: oMLX's
@@ -194,34 +228,32 @@ class TraceContextMiddleware:
             parsed = None
         # Not a JSON object (a list, a number): no metadata here; the engine answers it.
         meta = conversation_meta(parsed) if isinstance(parsed, dict) else {}
-        if meta.get("model") and self.resolve_model is not None:
+        if meta.get("model"):
             # An alias the server lists (oMLX's model aliases) names the served copy its vectors, doses and traces
             # are filed under; the conversation anchor above keeps the name the client sent.
-            try:
-                meta["model"] = self.resolve_model(meta["model"]) or meta["model"]
-            except Exception:
-                pass
+            meta["model"] = served_model(meta["model"], self.resolve_model)
         if client:
             meta["client"] = client
+        on = MANAGER.standing_steer(meta.get("model")) if standing else None
+        stood = bool(on) and MANAGER.steer_enabled()
+        if stood:
+            steer_header = on
 
         spec = edit = None
         if steer_header is not None or edit_header is not None:
-            from . import steer
             if not MANAGER.steer_enabled():
                 return await _reject(send, 403, "steering is off; `metalscope steering on` enables it")
             model = meta.get("model") or ""
-            if not models.NAME_RE.fullmatch(config.short_name(model)):
-                # Not one file name (``..``, ``qwen3:8b``): metalscope files no data under it, so it has none.
-                return await _reject(send, 400, f"metalscope has no steering data for model {model!r}")
             for name, value in ((config.STEER_HEADER, steer_header), (config.EDIT_HEADER, edit_header)):
                 if value is None:
                     continue
                 try:
-                    got = await anyio.to_thread.run_sync(_steer_of, name, value, model)
-                except steer.NotReady as exc:
-                    return await _reject(send, 400, f"metalscope cannot steer yet: {exc}")
-                except ValueError as exc:
-                    return await _reject(send, 400, f"bad {name} header: {exc}")
+                    got = await anyio.to_thread.run_sync(checked_steer, name, value, model)
+                except Refused as exc:
+                    if stood and name == config.STEER_HEADER:      # no longer holds (its vector gone): dropped, not
+                        MANAGER.set_standing(model, None)          # every client of the model refused
+                        continue
+                    return await _reject(send, 400, str(exc))
                 spec, edit = (got, edit) if name == config.STEER_HEADER else (spec, got)
         if MANAGER.resolve_level(header) is not None or spec is not None or edit is not None:
             await anyio.to_thread.run_sync(MANAGER.prepare, meta.get("model"))
@@ -247,7 +279,7 @@ class TraceContextMiddleware:
 
 def patch_uvicorn_shutdown() -> None:
     """End live SSE streams when uvicorn starts shutting down; otherwise its
-    graceful shutdown waits forever on a client (Pi's dock) that keeps /scope/api/live
+    graceful shutdown waits forever on a client (top) that keeps /scope/api/live
     open (and a second SIGTERM does not force it)."""
     try:
         from uvicorn.server import Server

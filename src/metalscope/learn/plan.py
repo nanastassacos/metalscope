@@ -1,5 +1,5 @@
 """What ``concept learn NAME`` would do, or why it cannot (``learn_plan``): one set of checks for the command line,
-Pi's confirm and start, and the job's own start.
+top's confirm and start, and the job's own start.
 """
 from __future__ import annotations
 
@@ -64,12 +64,12 @@ def dose_units_note(model_name: str) -> Optional[str]:
     return norms_note(config.read_json(models.norms_path(model_name)))
 
 
-# Words a new concept may not be named (Pi's RESERVED_NAMES): /concept and /steer would read them as their own.
+# Words a new concept may not be named (top's RESERVED_NAMES): concept and steer would read them as their own.
 RESERVED_NAMES = {"list", "show", "learn", "calibrate", "status", "cancel", "jobs", "replay", "help",
                   "off", "none"}
 
 
-# A name JavaScript's Number() reads as a number (Pi's parseNumber): /steer takes it as a dose, never as a concept.
+# A name JavaScript's Number() reads as a number (top's parseNumber): steer takes it as a dose, never as a concept.
 NUMBER_RE = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?|0x[0-9a-f]+|0b[01]+|0o[0-7]+", re.I)
 
 
@@ -79,21 +79,21 @@ def check_new_name(name: str) -> None:
     if name.lower() in RESERVED_NAMES:
         raise ValueError(f"{name!r} is a command word, so it cannot name a concept: pick another name")
     if NUMBER_RE.fullmatch(name):
-        raise ValueError(f"{name!r} reads as a number, and /steer takes a number as a dose, so it cannot name a concept: "
+        raise ValueError(f"{name!r} reads as a number, and steer takes a number as a dose, so it cannot name a concept: "
                          "pick a name with a letter in it")
 
 
 def learn_plan(name: str, model_name: str, description: Optional[str] = None, corpus: Optional[str] = None,
                writer: Optional[str] = None, engine: Optional[str] = None, url: Optional[str] = None) -> dict:
     """What ``concept learn NAME`` would do on the served ``model_name``: the one set of checks and the one choice of
-    where the texts come from, for the command line, Pi's confirm and start, and the job's own start.
+    where the texts come from, for the command line, top's confirm and start, and the job's own start.
 
     The texts (``source``): the model's own (``own``: a re-run, learned as they are), else the ones in ``corpus``
     (``corpus``: a folder written elsewhere), else the shipped ones (``shipped``: copied into the model's folder), else
     the writer (``writer``, default the served model) writes them (``write``) from ``description`` or NAME's stored
     definition. ``texts``: who wrote existing ones (``concepts.corpus.texts_line``). ``read``: the existing or
     supplied texts as read (``writer.write``'s shape), None when they are to be written. ``description`` and
-    ``writer``: what the job uses. ``description`` None: not known yet (Pi's confirm), so not asked for; the stored
+    ``writer``: what the job uses. ``description`` None: not known yet (top's confirm), so not asked for; the stored
     definition, if any, is in the plan's. ``engine``: mlx, a hosted engine's name (ds4, llama), or auto
     (``pick_engine``, asking at ``url``, after every other check); None: not known.
 

@@ -1,4 +1,4 @@
-"""omlx/patches.py's wrappers on stand-ins for oMLX's classes (their signatures oMLX 0.8.0's: test_omlx_contract.py
+"""omlx/patches.py's wrappers on stand-ins for oMLX's classes (their signatures oMLX's: test_omlx_contract.py
 checks the real ones), what a failed registration leaves, and what oMLX internals that moved cost."""
 import asyncio
 import sys
@@ -92,19 +92,22 @@ def stand_ins(ran=None):
         def _step(self):
             return "stepped"
 
+        def extend(self, batch):
+            self.uids += batch.uids
+
     class EngineCore:
         model = "model"
         refuse = None                                  # add_request raises this (a capacity check, a failed insert)
 
         def __init__(self):
             self.scheduler = Scheduler()
-            self.outputs, self.added, self.skip_store, self.prompts = {}, [], {}, []
+            self.outputs, self.added, self.bypass, self.prompts = {}, [], {}, []
 
         async def add_request(self, prompt, sampling_params=None, request_id=None, images=None, videos=None,
-                              skip_cache_store=False, tools=None):
+                              bypass_prefix_cache=False, tools=None):
             self.added.append(request_id)
             self.prompts.append(prompt)
-            self.skip_store[request_id] = skip_cache_store
+            self.bypass[request_id] = bypass_prefix_cache
             self.outputs[request_id] = []
             if self.refuse is not None:
                 self._cleanup_request(request_id)      # oMLX cleans up after a refused insert, then re-raises
@@ -181,9 +184,18 @@ def hooked(monkeypatch):
     """oMLX as fully patched; the stand-in model has a tracer (a steered request on a model without one is refused),
     its hooks in and its steering plans not built."""
     monkeypatch.setattr(patches, "APPLIED", patches.APPLIED | patches._CORE)
-    tracer = types.SimpleNamespace(name="m", installed=True, mtp=False, adapter_name="generic",
-                                   install=lambda manager: None, lens_step=2, use_lens_step=lambda step: None,
-                                   read_layers=lambda: ([], [0, 1]))
+    class Hooked(live.Tracer):
+        name, adapter_name, lens_step = "m", "generic", 2
+
+        def install(self, manager):
+            pass
+
+        def use_lens_step(self, step):
+            pass
+
+        def read_layers(self):
+            return [], [0, 1]
+    tracer = Hooked()
     monkeypatch.setitem(MANAGER.tracers, id("model"), tracer)
     monkeypatch.setattr(MANAGER, "_ensure_plan", lambda rt, t: None)
     return tracer
@@ -225,7 +237,7 @@ def test_a_registered_request_is_tracked():
         MANAGER.requests.pop(rid, None)
 
 
-class Tracer:
+class Tracer(live.Tracer):
     """A tracer whose install fails: register must leave no entry and announce nothing."""
     def install(self, manager):
         raise RuntimeError("hook")
@@ -393,7 +405,6 @@ def test_a_request_refused_after_it_registered_is_not_left_active(tracked, steer
     with pytest.raises(RuntimeError, match="prefill capacity"):
         add(core, ctx)
     assert len(tracked["released"]) == 1 and not MANAGER.is_traced(tracked["released"][0])
-    assert MANAGER.kv_isolated(tracked["released"][0]) == steered    # a steered one keeps its KV guard
 
 
 def test_a_finished_request_is_saved_and_not_released_too(tracked):
@@ -564,6 +575,17 @@ def test_every_prefill_chunk_of_a_traced_request_is_selected_wherever_omlx_runs_
     assert rows == []
 
 
+def test_a_traced_prefill_past_a_prefix_from_omlxs_cache_starts_where_omlx_says(rows):
+    """oMLX's request.cached_tokens (the prompt prefix it served from its prefix cache) is the position the first
+    forward is filed at where its cache tells none (live.TraceManager.note_prompt)."""
+    sched, _ = prefill_scheduler()
+    MANAGER.register("t1", "on", {})
+    state = prefill_state("t1")
+    state.request.cached_tokens = 2
+    sched._step_prefill_chunk(state)
+    assert MANAGER.requests["t1"].prompt_len == 3 and MANAGER.requests["t1"].pos_end == 2
+
+
 def test_a_packed_forward_is_left_as_it_runs_and_a_steered_row_in_it_is_marked_partial(rows):
     sched, ran = prefill_scheduler()
     MANAGER.register("s1", None, {}, steer=steer.parse_header("calm@1.0"))
@@ -573,19 +595,24 @@ def test_a_packed_forward_is_left_as_it_runs_and_a_steered_row_in_it_is_marked_p
     MANAGER.register("t1", None, {})                          # traced, unsteered: its missing records are said too
     sched._run_prefill_chunks([plan("t1"), plan("u1")])
     assert MANAGER.requests["t1"].partial and not MANAGER.requests["t1"].steer_partial
+    assert MANAGER.requests["t1"].prompt_len                  # its prompt noted all the same
 
 
-def test_traced_requests_are_kept_out_of_packed_prefill(rows):
+def test_steered_requests_are_kept_out_of_packed_prefill_and_traced_ones_are_not(rows):
+    """A pack's rows can't be steered apart, so a steered request prefills alone; a traced one takes oMLX's own path
+    (packed as any other, its rows there left empty)."""
     sched, _ = prefill_scheduler()
     MANAGER.register("t1", "on", {})
+    MANAGER.register("s1", None, {}, steer=steer.parse_header("calm@1.0"))
 
     def request(rid, **flag):
         return types.SimpleNamespace(request_id=rid, **flag)
-    traced, other = request("t1", packed_prefill_excluded=False), request("u1", packed_prefill_excluded=False)
-    for r in (traced, other):
+    traced, steered, other = (request(rid, packed_prefill_excluded=False) for rid in ("t1", "s1", "u1"))
+    for r in (traced, steered, other):
         sched.add_request(r)
-    assert traced.packed_prefill_excluded and not other.packed_prefill_excluded
-    assert set(sched.requests) == {"t1", "u1"}
+    assert steered.packed_prefill_excluded and not traced.packed_prefill_excluded
+    assert not other.packed_prefill_excluded
+    assert set(sched.requests) == {"t1", "s1", "u1"}
 
 
 def test_traced_and_steered_requests_prefill_here_not_on_a_prefill_accelerator(rows):
@@ -597,55 +624,6 @@ def test_traced_and_steered_requests_prefill_here_not_on_a_prefill_accelerator(r
     assert took == {"t1": False, "s1": False, "u1": True}
 
 
-def test_steered_kv_stored_under_a_suffixed_id_is_refused(home):
-    """oMLX stores a request's KV under ``<id>#requeue<n>`` (memory-pressure requeue) and ``<id>#system``
-    (0.7.3's shared system-prompt tail, which first fetches the grid under that id): for a steered request both are
-    refused, during and after it; a traced or untraced request's go through."""
-    MANAGER.register("s1", None, {}, steer=steer.parse_header("calm@1.0"))
-    MANAGER.register("t1", "on", {})
-
-    class FakeCache:
-        def fetch_cache(self, request_id, tokens, extra_keys=None, *, record_stats=True):
-            return "hit", []
-
-        def store_cache(self, request_id, tokens, cache_data, model_cache_config=None, **kw):
-            return "stored"
-
-        def fetch_exact_prefix(self, request_id, tokens):
-            return "hit"
-
-    patches.patch_prefix_cache(types.SimpleNamespace(BlockAwarePrefixCache=FakeCache))
-    c = FakeCache()
-    try:
-        for _ in range(2):                                    # live, then after the request ended (its tombstone)
-            assert c.fetch_cache("s1#system", [1], record_stats=False) == (None, [1])
-            assert c.store_cache("s1#system", [1], None, _store_shared_tail=True) is None
-            assert c.store_cache("s1#requeue1", [1], None) is None
-            MANAGER.release("s1")
-        assert c.fetch_cache("t1#system", [1], record_stats=False) == ("hit", [])
-        assert c.store_cache("t1#system", [1], None) == "stored" and c.store_cache("u1#requeue1", [1], None) == "stored"
-        assert c.fetch_cache("t1", [1]) == (None, [1])         # a traced request's own prefill still skips reuse
-    finally:
-        MANAGER.requests.pop("t1", None)
-
-
-def test_mtp_priming_takes_the_candidate_0_7_3_passes(home):
-    """0.7.3 publishes a replaced off-grid candidate (the shared system tail) as ``_publish_boundary_candidate(ctx,
-    previous)``: a steered request's is still skipped."""
-    MANAGER.register("s1", None, {}, steer=steer.parse_header("calm@1.0"))
-    calls = []
-    pp = types.SimpleNamespace(
-        _publish_boundary_candidate=lambda ctx, candidate=None: calls.append((ctx.request_id, candidate)) or "published")
-    patches_mtp.patch_mtp_priming(pp)
-    try:
-        assert pp._publish_boundary_candidate(types.SimpleNamespace(request_id="s1"), "previous") is None
-        assert pp._publish_boundary_candidate(types.SimpleNamespace(request_id="u1"), "previous") == "published"
-        assert pp._publish_boundary_candidate(types.SimpleNamespace(request_id="u1")) == "published"
-        assert calls == [("u1", "previous"), ("u1", None)]
-    finally:
-        MANAGER.release("s1")
-
-
 def test_mtp_lens_reads_run_with_the_verify_routing_off(monkeypatch):
     """A verify forward arms oMLX's routing of QuantizedLinear calls, and the lens reads run inside it (the step
     closer): row-exact made a 40-row read of the LM head 40 reads of it. The reads run disarmed; the forward's own
@@ -654,7 +632,8 @@ def test_mtp_lens_reads_run_with_the_verify_routing_off(monkeypatch):
     import mlx.core as mx
     from metalscope.capture import CaptureSession
     from metalscope.config import CaptureConfig
-    monkeypatch.setattr(CaptureSession, "_lens_reads", CaptureSession._lens_reads)        # put back after the test
+    for name in ("_lens_reads", "_stream_reductions"):
+        monkeypatch.setattr(CaptureSession, name, getattr(CaptureSession, name))        # put back after the test
     monkeypatch.setattr(CaptureSession, "_metalscope_patched_patch_mtp_readout", False, raising=False)
     monkeypatch.setattr(patches, "APPLIED", set())
     qmm = types.SimpleNamespace(_ROUTE_ARMED=threading.local())
@@ -715,10 +694,10 @@ def test_an_engine_call_outside_an_api_request_is_never_traced(monkeypatch):
         MANAGER.requests.pop(rid, None)
 
 
-def test_a_steered_request_sets_omlx_skip_cache_store(tracked):
+def test_a_steered_request_bypasses_omlxs_prefix_stores(tracked):
     core = omlx()
     s, t = start(core, STEERED), start(core)
-    assert core.skip_store == {s: True, t: False}
+    assert core.bypass == {s: True, t: False}
 
 
 def test_a_steered_request_on_a_model_without_hooks_is_refused(monkeypatch):
@@ -730,14 +709,14 @@ def test_a_steered_request_on_a_model_without_hooks_is_refused(monkeypatch):
 
 
 def test_nothing_is_tracked_while_a_core_patch_is_missing(monkeypatch):
-    """Without the prefix-cache patch a steered request's KV would be stored for others."""
+    """Without the scheduler's patch a tracked request's forwards run with no rows selected."""
     core, calls = engine_core()
-    monkeypatch.setattr(patches, "APPLIED", {"patch_scheduler", "patch_engine_core"})
+    monkeypatch.setattr(patches, "APPLIED", {"patch_engine_core"})
     rid = add(core, TRACED)
     assert calls == [rid] and not MANAGER.is_traced(rid)
     with pytest.raises(HTTPException) as exc:
         add(core, STEERED)
-    assert "not fully patched (missing patch_prefix_cache)" in exc.value.detail and calls == [rid]
+    assert "not fully patched (missing patch_scheduler)" in exc.value.detail and calls == [rid]
 
 
 @pytest.mark.parametrize("patch,cls,name", [("patch_scheduler", "Scheduler", "fail_all_requests"),
@@ -793,6 +772,40 @@ def test_mtp_next_selects_the_rows_once_for_the_whole_call(rows, hooked, monkeyp
     finally:
         patches._current.scheduler = None
     assert rows == [(("t1",), "decode"), "clear"] and MANAGER.requests["t1"].prompt_len == 3
+
+
+def test_mtp_next_selects_the_one_request_a_forward_runs_alone(rows, hooked, monkeypatch):
+    """With two requests at once oMLX's MTP next() also runs one alone (a window of another width, a block's boundary
+    token), naming it to _set_singleton_mrope_delta just before: the capture selected the batch's rows for it, so the
+    first request's records were the other's."""
+    core = omlx()
+    batch_cls, ran = core.module.GenerationBatch, []
+    bg = types.SimpleNamespace(_set_singleton_mrope_delta=lambda batch: ran.append(batch.uids),
+                               _set_batched_mrope_deltas=lambda batch, uids: ran.append(uids))
+    patches_mtp.patch_mtp_rows(bg)
+
+    def next(self):
+        bg._set_batched_mrope_deltas(self, self.uids)           # the rows next() selected: nothing to do
+        bg._set_singleton_mrope_delta(batch_cls([2]))
+        bg._set_singleton_mrope_delta(batch_cls([2]))
+        bg._set_batched_mrope_deltas(self, [2, 1])              # a group in its own order
+        return self._step()                                     # the standard step, every row
+    batch_cls.next = next
+    monkeypatch.setitem(sys.modules, "mlx_lm.generate", types.SimpleNamespace(GenerationBatch=batch_cls))
+    patches_mtp.patch_mtp_next()
+    hooked.mtp = True
+    MANAGER.register("t1", "on", {})
+    core.scheduler.uid_to_request_id = {1: "t1", 2: "u2"}
+    bg._set_singleton_mrope_delta(batch_cls([2]))                # outside next(): the step's own selection stands
+    assert rows == []
+    patches._current.scheduler = core.scheduler
+    try:
+        assert batch_cls([1, 2]).next() == "stepped"
+    finally:
+        patches._current.scheduler = None
+    assert rows == [(("t1", "u2"), "decode"), (("u2",), "decode"), (("u2", "t1"), "decode"), (("t1", "u2"), "decode"),
+                    "clear"]
+    assert ran == [[2], [1, 2], [2], [2], [2, 1]]
 
 
 def test_a_moved_uid_map_leaves_the_step_running_and_says_so_on_tracked_requests(tracked):
@@ -883,7 +896,7 @@ def test_the_middleware_is_inside_omlx_body_limit(monkeypatch, home):
     assert seen[-1]["header"] == "on" and parsed == [{"model": "m"}]
     r = client.post("/v1/chat/completions", json={"model": "m", "pad": "x" * 100}, headers=traced)
     assert r.status_code == 413 and len(seen) == 1 and len(parsed) == 1          # refused before ours read a byte
-    app.dependency_overrides[middleware._local_only] = lambda: None
+    app.dependency_overrides[middleware.local_only] = lambda: None
     assert "patch_server" in client.get("/scope/api/status").json()["patches"]["applied"]    # the routes are mounted
     with pytest.raises(RuntimeError, match="too late"):                           # a started app takes no middleware
         late = FastAPI()
@@ -1302,6 +1315,27 @@ def test_the_status_says_inkling_takes_the_edit_and_another_parsed_model_does_no
     assert {m: c["edit"] for m, c in backend.chat_formats().items()} == dict(ink=True, dsv4=False, odd=False, plain=True)
 
 
+def test_a_template_whose_switch_off_only_lowers_the_effort_thinks_at_that_effort():
+    """Mistral 5 Nano's template reads ``enable_thinking`` but maps off to effort low: thinking off asks for that
+    effort and no thinking budget (oMLX's budget of 0 writes the close tag alone, and Nano garbles after it), and
+    the model counts as one that thinks anyway."""
+    from metalscope.learn import grade
+    nano = ("{%- if reasoning_effort is defined and reasoning_effort is not none -%}\n    {%- set effort = reasoning_effort"
+            " -%}\n{%- elif enable_thinking is defined and not enable_thinking -%}\n    {%- set effort = 'low' -%}\n"
+            "{%- else -%}\n    {%- set effort = 'high' -%}\n{%- endif -%}{{- '[THINK]' -}}")
+    got = backend.chat_format(nano)
+    assert got == dict(reasoning=True, thinking_format=None, efforts=["low"])
+    assert backend.chat_format("{% if enable_thinking %}<think>{% endif %}")["thinking_format"] == "qwen-chat-template"
+    # Muse Glimmer's: no switch, a message to itself (its efforts are a Jinja map, not read: grade.EFFORT_OFF).
+    glimmer = "{{- '<|start|>assistant to=self<|message|>' -}}{{- esc(reasoning) -}}{{- '<|eom|>' -}}"
+    assert backend.chat_format(glimmer) == dict(reasoning=True, thinking_format=None)
+    server = types.SimpleNamespace(status=lambda: {"chat": {"nano": got}})
+    assert grade.thinking_fields("nano", False, server) == dict(chat_template_kwargs={"enable_thinking": False},
+                                                                reasoning_effort="low")
+    assert grade.thinking_fields("nano", True, server) == dict(chat_template_kwargs={"enable_thinking": True})
+    assert grade.thinks_anyway("nano", server)
+
+
 def test_a_tokenizer_that_renders_chats_in_python_has_its_thinking_switch_read_from_its_source(tmp_path):
     """Qwen4 ships no Jinja template: its tokenizer (tokenizer_config's auto_map) renders the chat in Python and takes
     ``enable_thinking``. Its source is read as the template (never run) only when it reads that switch; a Jinja
@@ -1313,6 +1347,9 @@ def test_a_tokenizer_that_renders_chats_in_python_has_its_thinking_switch_read_f
         {"auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]}}))
     (q4 / "tokenization_qwen4.py").write_text("def apply_chat_template(self, c, enable_thinking=None): ...\n")
     assert backend.chat_format(backend._chat_template_text(str(q4))) == dict(reasoning=True, thinking_format="qwen-chat-template")
+    # The efforts it names are reported (Pi's thinking level sent as one), "off" left to the switch.
+    assert backend.chat_format('def f(enable_thinking=None,\n  reasoning_effort: Literal["xhigh", "high", "low", "off"] | None = None): ...')[
+        "efforts"] == ["xhigh", "high", "low"]
     (q4 / "chat_template.jinja").write_text("{{ '<think>' }}")
     backend._chat_template_text.cache_clear()
     assert backend.chat_format(backend._chat_template_text(str(q4))) == dict(reasoning=True, thinking_format=None)
@@ -1381,18 +1418,10 @@ def test_an_edits_detokenizer_is_dropped_when_omlx_never_takes_its_request(track
 
 def test_edit_at_is_advertised_only_once_what_the_edit_needs_took(monkeypatch):
     """oMLX's status lists edit_at only when the ids reach its engine, its replies are kept (patch_engine_core,
-    patch_scheduler) and its scheduler keeps a detokenizer a request; else the dock says the server cannot."""
-    monkeypatch.setattr(patches, "_DETOKENIZERS", patches._DETOKENIZERS)      # put back afterwards
+    patch_scheduler)."""
     monkeypatch.setattr(patches, "APPLIED", {"patch_engine_core", "patch_scheduler", "patch_server"})
-    module = stand_ins()
-    patches.patch_scheduler(module)                      # a scheduler with per-request detokenizers
     assert backend.BACKEND.can() == {"load_copy", "edit_at"}
     monkeypatch.setattr(patches, "APPLIED", {"patch_engine_core", "patch_server"})
-    assert backend.BACKEND.can() == {"load_copy"}
-    monkeypatch.setattr(patches, "APPLIED", {"patch_engine_core", "patch_scheduler", "patch_server"})
-    old = stand_ins()
-    del old.Scheduler._get_detokenizer                   # an oMLX without them
-    patches.patch_scheduler(old)
     assert backend.BACKEND.can() == {"load_copy"}
 
 
@@ -1404,3 +1433,17 @@ def test_a_traced_reply_is_kept_with_the_prompt_it_came_with(tracked):
                                 requeued_output_tokens=2)
     patches._keep("requeued", req)
     assert asyncio.run(MANAGER.kept.get("requeued", lambda rid: False, 0)) == ([1, 2, 3], [11, 12, 13])
+
+
+def test_a_requeued_reply_is_saved_with_the_prompt_it_came_with(tracked, monkeypatch):
+    """A reply requeued under memory pressure has its tokens so far folded into oMLX's prompt and kept in its output:
+    its trace is saved with the prompt as it came and the reply once (before, the reply's first tokens twice, every
+    later token one position per folded token off its records, the prompt that much longer)."""
+    got = []
+    monkeypatch.setattr(MANAGER, "finish", lambda rid, prompt, output, tracer=None: got.append((rid, prompt, output)))
+    core = omlx()
+    rid = start(core)
+    req = core.scheduler.requests[rid]
+    req.prompt_token_ids, req.output_token_ids, req.requeued_output_tokens = [1, 2, 3, 11, 12], [11, 12, 13], 2
+    core.scheduler._cleanup_finished({rid})
+    assert [(r, list(p), list(o)) for r, p, o in got] == [(rid, [1, 2, 3], [11, 12, 13])]

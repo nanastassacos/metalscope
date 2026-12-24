@@ -2,7 +2,8 @@
  * The dock as one screen (the board). The header (◆ metalscope, the steer on the right), the reply strip, then on the
  * left TOKENS (the token's top 10 choices), MAP (the whole reply by confidence) and LENS (the telescope, telescope.ts,
  * and over it SETTLING, how deep each recent token settled); on the right EXPERTS (layers of lights, lights.ts) and
- * STREAM (what each layer changed in the residual stream, a key a layer), sharing its height; then one key line. tab
+ * STREAM (what each layer changed in the residual stream, a key a layer), sharing its height (the large layout,
+ * largeFits, on a model with experts: ROUTING SPREAD AND USAGE under EXPERTS, STREAM under MAP); then one key line. tab
  * moves the focus (an orange title) through the panels, and the panel in focus takes the arrows; its number (PANEL_KEY) opens a panel over
  * the dock under the reply strip. 6 is the Steer page (the concepts by the chat test, the cursor's dose curve and test
  * chats, steerpage.ts; the whole dock) and m the mini dock (lights, MAP, SETTLING and STREAM under them, MINI_WIDTH
@@ -12,8 +13,8 @@
  */
 
 import { colorToRgb, indexedColor, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { COLOURS, EXPLAIN, LABELS, type Rgb, UNSURE, ansiInverse, bar, bold, centre, colourCode, confColor, cut, fit, label, lensSettle, lpad, offTop, padTo, pct, replyCounts, streamExplain } from "./draw.ts";
-import { type Palette, type Grid, type Stops, STOPS, colourMode, halfBlocks, mix, rampAt, rgbBlocks } from "./lights.ts";
+import { COLOURS, CONTRIB_SHORT, type ColourSource, EXPLAIN, LABELS, RECIPE, type PanelTheme, type Rgb, UNSURE, ansiInverse, bar, bold, centre, colourCode, colourMode, confColor, cut, finePct, fit, label, lensSettle, lpad, offTop, padTo, pct, replyCounts, streamExplain } from "./draw.ts";
+import { type Palette, type Stops, STOPS, USAGE_BINS, gridCells, halfBlocks, mix, rampAt, reshapeGrid, rgbBlocks } from "./lights.ts";
 import type { Specialists } from "./expert.ts";
 import { type MapReply, type Reply, type TokenEvent, WRITE_BEAM, mapPlace, unpackLargest } from "./state.ts";
 import { type DoseRow, type ExampleTurn, type Examples, type LinkOffer, type Note, type Side, type SteerList, block, doseLine, fmt, linkLabel, reading,
@@ -43,7 +44,7 @@ export const BOARD_TOP = 5;            // TOKENS in the board's column: its firs
 export const MIDDLE_MIN = 22;
 // The header, a rule, the reply (title and rows), a rule; under the middle a rule and the key line.
 const FIXED = 1 + 1 + (1 + REPLY_ROWS) + 1 + 1 + 1;
-/** The narrowest dock (the overlay's columns, its edge and pad included) and the shortest (its lines) the board is
+/** The narrowest dock (the screen's columns, its edge and pad included) and the shortest (its lines) the board is
  * drawn in: the left column at its narrowest beside the right one; the fixed parts (12), the middle at its shortest
  * (22) and two lines for ? (its explanation and the layout's keys). Below either, the one-panel board. */
 export const BOARD_MIN_WIDTH = 3 + LEFT_MIN + 3 + RIGHT_W;   // 100
@@ -53,8 +54,7 @@ export const boardFits = (width: number, height: number) => width >= BOARD_MIN_W
 
 /** The one-panel board: the reply strip's lines, and the panel's least lines under the tab row (TOKENS whole). */
 export const ONE_REPLY_ROWS = 3, ONE_BODY = 1 + TOP_N + 1;
-/** The smallest dock drawn (the one-panel board; smaller, one line says so): 44 columns, the full dock's least
- * (widget.ts), where LENS's column (41 text columns) still reads; the header, a rule, the reply strip and a rule, the
+/** The smallest dock drawn (the one-panel board; smaller, one line says so): 44 columns, where LENS's column (41 text columns) still reads; the header, a rule, the reply strip and a rule, the
  * tab row and the panel, a rule, two key lines. */
 export const DOCK_MIN_WIDTH = 44;
 export const DOCK_MIN_ROWS = 1 + 1 + (1 + ONE_REPLY_ROWS) + 1 + 1 + ONE_BODY + 1 + 2;   // 23
@@ -64,17 +64,50 @@ export const DOCK_MIN_ROWS = 1 + 1 + (1 + ONE_REPLY_ROWS) + 1 + 1 + ONE_BODY + 1
 export const replyRows = (height: number, left: number, right: number) =>
 	REPLY_ROWS + Math.max(0, Math.min(left, right, Math.floor(height / 3) - REPLY_ROWS));
 
-/** The large layout (a board with room for it: largeFits): the right column RIGHT_L wide (three of EXPERTS' grids of 32
- * lights two apart; two STREAM views of PAIR_W, PAIR_GAP apart); the left one two columns, the token in focus (TOKENS
- * over the telescope, SCOPE_L wide) beside the reply over time (MAP over SETTLING through both lenses). The least text
- * columns and middle lines (under the key line alone) it is drawn in: a terminal of 223 by 60. */
-export const RIGHT_L = 101, SCOPE_L = 62, LARGE_W = 220, LARGE_ROWS = 48, PAIR_W = 49, PAIR_GAP = 3;
+/** The large layout (a board with room for it: largeFits): the right column RIGHT_L wide and the full height (three of
+ * EXPERTS' grids of 32 lights two apart; on a model with experts ROUTING SPREAD AND USAGE under them, spreadPanel;
+ * without, RESIDUAL STREAM's views, pairW, PAIR_GAP apart); the left one the reply strip over two columns, the token
+ * in focus (TOKENS over the telescope and SETTLING, SCOPE_L wide) beside the reply over time (MAP; under it RESIDUAL
+ * STREAM on a model with experts, else blank). The least text columns and middle lines (under the key line and the
+ * full-width reply strip alone) it is drawn in: a terminal of 223 by 60. */
+export const RIGHT_L = 101, SCOPE_L = 62, LARGE_W = 220, LARGE_ROWS = 48, PAIR_GAP = 3;
+/** Each of RESIDUAL STREAM's `n` views in `w` columns. */
+export const pairW = (w: number, n = 2) => Math.floor((w - (n - 1) * PAIR_GAP) / n);
+/** The most columns a view of RESIDUAL STREAM takes in the large layout, for `L` layers: the board's (RIGHT_W), or a
+ * column a layer where the model has more, so a wide terminal does not stretch a layer over many columns. */
+export const streamCap = (L: number) => Math.max(RIGHT_W, L);
+/** The views of RESIDUAL STREAM side by side in `w` columns, for `L` layers: as many as fit whole at streamCap, two at
+ * least (narrower, sharing the columns). */
+export const pairFit = (w: number, L: number) => Math.max(2, Math.floor((w + PAIR_GAP) / (streamCap(L) + PAIR_GAP)));
+/** EXPERTS' share of the large layout's right column on a model with experts (its title to its legend; whole rows of
+ * grids, dock.ts largeExperts), ROUTING SPREAD AND USAGE the lines it leaves. */
+export const EXPERTS_SHARE = 0.65;
 export const largeFits = (w: number, mid: number) => w >= LARGE_W && mid >= LARGE_ROWS;
 /** The large layout's TOKENS and MAP, side by side: a title, TOP_N choices and the written one under them. */
 export const LARGE_TOP = 1 + TOP_N + 1;
+/** The large layout's left column, `rows` lines (the right one takes them all): the reply strip (its title, `reply`
+ * lines, a rule), TOKENS beside MAP and a rule, then LENS's `room`. The reply as much text as the full-width strip's
+ * REPLY_ROWS (`w` wide, it `lw`), more where LENS has its `most`, fewer (to REPLY_ROWS) where LENS would have under its
+ * `least`; `extra`, the lines ? takes past the key line, off the reply first. */
+export function largeLeft(rows: number, w: number, lw: number, least: number, most: number, extra = 0): { reply: number; room: number } {
+	const fixed = 2 + LARGE_TOP + 1, all = rows + extra, want = Math.round((REPLY_ROWS * w) / lw);
+	const reply = Math.max(REPLY_ROWS, Math.max(Math.min(want, all - fixed - least), all - fixed - most) - extra);
+	return { reply, room: rows - fixed - reply };
+}
+/** LENS in the large layout's `room` lines: the telescope's box (its title included; [least, most]) over a blank and
+ * SETTLING, the lens in view: SETTLING its `settle` (the board's most) before the telescope passes its least, then the
+ * telescope up to its most, SETTLING the rest (and what a smaller step's telescope leaves of its box: dock.ts).
+ * [telescope, settling]. */
+export function largeLens(room: number, scope: [number, number], settle: number): [number, number] {
+	const t = Math.max(Math.min(scope[0], room), Math.min(scope[1], room - 1 - settle));
+	return [t, Math.max(0, room - t - 1)];
+}
 
-/** The middle's two columns in `w` text columns: the right one RIGHT_W wide, the left the rest, " │ " between. */
-export const columns = (w: number) => ({ lw: w - 3 - RIGHT_W, rw: RIGHT_W });
+/** What side() puts between two columns (in the rule colour), and its width. */
+const SIDE_SEP = " │ ";
+export const SIDE_GAP = SIDE_SEP.length;
+/** The middle's two columns in `w` text columns: the right one RIGHT_W wide, the left the rest, SIDE_SEP between. */
+export const columns = (w: number) => ({ lw: w - SIDE_GAP - RIGHT_W, rw: RIGHT_W });
 
 /** The middle's two columns: on a model with experts (`experts`) TOKENS, MAP and LENS on the left, EXPERTS on the
  * right; without, MAP and LENS on the left, TOKENS on the right. STREAM under the right column's top where it is drawn
@@ -83,40 +116,42 @@ export const arrange = (experts: boolean, stream: boolean): { left: Panel[]; rig
 	const top: Panel = experts ? "EXPERTS" : "TOKENS";
 	return { left: experts ? LEFT : LEFT.slice(1), right: stream ? [top, "STREAM"] : [top] };
 };
-/** The Steer page's two halves: the concept list (two columns of 25, a space between) and the dose curve; where the
- * curve would have under STEER_DETAIL columns, `stacked`: the list over it, each the width, the list one column where
- * two do not fit (`across`). */
+/** `w` text columns in two halves, SIDE_SEP between (the left the narrower by one where they differ). */
+export const halves = (w: number) => ({ lw: Math.floor((w - SIDE_GAP) / 2), rw: w - SIDE_GAP - Math.floor((w - SIDE_GAP) / 2) });
+/** The Steer page's two halves: the concept list (two columns of 25, a space between) and the dose curve, split at the
+ * middle (halves; the list its 51 where a half is narrower); where the curve would have under STEER_DETAIL columns,
+ * `stacked`: the list over it, each the width, the list one column where two do not fit (`across`). */
 const STEER_DETAIL = 30;
 export const steerColumns = (w: number) => {
-	const stacked = w - 51 - 3 < STEER_DETAIL;
-	return { sl: stacked ? w : 51, sr: stacked ? w : w - 51 - 3, stacked, across: w >= 51 ? 2 : 1 };
+	const stacked = w - 51 - SIDE_GAP < STEER_DETAIL, sl = Math.max(51, halves(w).lw);
+	return { sl: stacked ? w : sl, sr: stacked ? w : w - sl - SIDE_GAP, stacked, across: w >= 51 ? 2 : 1 };
 };
 
 // -- lines ------------------------------------------------------------------------------------------------------------
 
 /** Two columns side by side, " │ " between them (in the rule colour), each line exactly its column's width. */
-export function side(th: any, a: string[], b: string[], wa: number, wb: number): string[] {
+export function side(th: PanelTheme, a: string[], b: string[], wa: number, wb: number): string[] {
 	const out: string[] = [];
-	for (let i = 0; i < Math.max(a.length, b.length); i++) out.push(fit(a[i] ?? "", wa) + th.fg("rule", " │ ") + fit(b[i] ?? "", wb));
+	for (let i = 0; i < Math.max(a.length, b.length); i++) out.push(fit(a[i] ?? "", wa) + th.fg("rule", SIDE_SEP) + fit(b[i] ?? "", wb));
 	return out;
 }
 
 /** A panel's title: orange, and drawn inverse when the panel is in focus (tab). */
-export function title(th: any, name: string, focused: boolean): string {
+export function title(th: PanelTheme, name: string, focused: boolean): string {
 	return focused ? th.fg("accent", bold(th, ansiInverse(` ${name} `))) : th.fg("accent", bold(th, name));
 }
 
-export const rule = (th: any, w: number) => th.fg("rule", "─".repeat(w));
+export const rule = (th: PanelTheme, w: number) => th.fg("rule", "─".repeat(w));
 /** A rule `w` wide with a dim line in it (engram inspection's legend): the first of `texts` that fits whole, else the
  * last cut to fit. */
-export function ruleText(th: any, texts: readonly string[], w: number): string {
+export function ruleText(th: PanelTheme, texts: readonly string[], w: number): string {
 	const room = Math.max(1, w - 4), t = texts.find((x) => visibleWidth(x) <= room) ?? cut(texts[texts.length - 1], room);
 	return th.fg("rule", "── ") + th.fg("dim", t) + th.fg("rule", " " + "─".repeat(Math.max(0, w - 4 - visibleWidth(t))));
 }
 
 /** The tab row of a full-size panel: the panels that can be opened (`shown`), each with its number, the one in focus
  * inverse; its number again back to the board where it fits (`one`, the one-panel board: nothing to go back to). */
-export function tabRow(th: any, focus: Panel, w: number, shown: readonly Panel[], one = false): string {
+export function tabRow(th: PanelTheme, focus: Panel, w: number, shown: readonly Panel[], one = false): string {
 	const names = shown.map((p) => {
 		const s = ` ${PANEL_KEY[p]} ${p} `;
 		return p === focus ? th.fg("accent", bold(th, ansiInverse(s))) : th.fg("dim", s);
@@ -144,19 +179,15 @@ export function panelNums(shown: readonly Panel[], steer = false): string {
 }
 /** What ? adds on the board under the explanation: the layout's keys (`nums`: the panels' numbers, panelNums; none on
  * the one-panel board, whose tab row shows them), and how to get the key line back. */
-export const layoutKeys = (nums = "", steer = true) => `${nums && `${nums} open a panel · `}${steer ? `${STEER_KEY} steer page · ` : ""}m mini · ? keys`;
+export const layoutKeys = (nums = "", steer = true, cmd = false) => `${nums && `${nums} open a panel · `}${steer ? `${STEER_KEY} steer screen · ` : ""}${cmd ? ": command · " : ""}m mini · ? explain`;
 
-/** The mini dock: MINI_WIDTH columns (the overlay's: its edge, the right column's width, a pad). */
+/** The mini dock: MINI_WIDTH columns (its edge, the right column's width, a pad). */
 export const MINI_WIDTH = 3 + RIGHT_W;
-/** The mini dock's key line, `w` wide (MINI_WIDTH's text): stepped in, its keys, `g` engram inspection's where offered
- * (boardKeys; short where that keeps another key), ctrl+\ closes, then [ ] more, then f live going first where they do
- * not all fit; else how to reach them (until then they go to Pi's editor), g among them where offered and it fits.
+/** The mini dock's key line, `w` wide (MINI_WIDTH's text): its keys, `g` engram inspection's where offered (boardKeys;
+ * short where that keeps another key), then [ ] more, then f live going first where they do not all fit.
  * `full`: m the full dock (not in a terminal too short for it). */
-export const miniKeys = (inspecting: boolean, held = false, g = "", w = MINI_WIDTH - 3, full = true, closes = true) => !inspecting && !held
-	? stepOut((x) => `ctrl+\\ steps in${full ? ", then m" : ""} · [ ]${x}`, " · g", g, w)
-	: gCut([held ? "f live" : "", full ? "m full" : "", "[ ] more", g, held || !closes ? "" : "ctrl+\\ closes"].filter(Boolean), ["ctrl+\\ closes", "[ ] more", "f live"], w, g, true);
-/** The narrowest terminal the dock (full or mini) is shown in (widget.ts). */
-export const DOCK_MIN_COLS = 100;
+export const miniKeys = (held = false, g = "", w = MINI_WIDTH - 3, full = true) =>
+	gCut([held ? "f live" : "", full ? "m full" : "", "[ ] more", g].filter(Boolean), ["[ ] more", "f live"], w, g, true);
 /** The mini dock drawn: chosen (m), or the terminal (`rows` lines; undefined: not known) too short (DOCK_MIN_ROWS) for
  * the full one. */
 export const miniAt = (mini: boolean | undefined, rows?: number) => !!mini || (typeof rows === "number" && rows < DOCK_MIN_ROWS);
@@ -183,36 +214,55 @@ export function miniSplit(rows: number, block: number, grids: number, map: MiniR
 
 /** The mini dock's line for the token stepped to (one line, `w` wide): its index and text in its confidence colour,
  * then its probability. */
-export function miniToken(th: any, t: { text: string; p: number | null }, sel: number, w: number): string {
+export function miniToken(th: PanelTheme, t: { text: string; p: number | null }, sel: number, w: number): string {
 	return fit(th.fg(confColor(t.p), cut(`#${sel} ${label(t.text)}`, Math.max(1, w - 7))) + th.fg("dim", ` ${pct(t.p)}`), w);
 }
 
 /** The widest key line the board draws: its text columns at BOARD_MIN_WIDTH (the edge, a space and a pad off). */
 export const KEYS_W = BOARD_MIN_WIDTH - 3;
 
+/** boardKeys' options, each optional (its doc says what each is). */
+export interface BoardKeysOpts {
+	windowed?: boolean;
+	order?: readonly Panel[];
+	held?: boolean;
+	steered?: boolean;
+	layers?: boolean;
+	edit?: boolean;
+	to?: string;
+	w?: number;
+	g?: string;
+	one?: boolean;
+	shut?: "" | "off" | "none";
+	swap?: boolean;
+	views?: boolean;
+	open?: readonly Panel[];
+	split?: boolean;
+	attn?: boolean;
+	steer?: boolean;
+	sessions?: boolean;
+}
 /** The key line for the panel in focus: only keys that do something there, the next panel tab goes to named from `order`
  * (the panels shown), the numbers that do something (`open`'s and 6 the Steer page's, panelNums) as one "N panel". The
- * parts first in `spare` go first where the line would pass the text width `w`, N panel last. `windowed`: EXPERTS drawn
- * as its layer window (full size). `held`: a token stepped to (not the newest, followed): f live after the token keys.
- * `steered`: a steer on (LENS: x off). `edit`: the LENS word edit offered (not where the server refuses the model one).
- * `to`: EXPERTS' window shows one source, `a` switching to `to` (LABELS.source). `g`: engram inspection's key
+ * parts first in `spare` go first where the line would pass the text width `w`, N panel last. The rest are options
+ * (BoardKeysOpts). `windowed`: EXPERTS drawn as its layer window (full size). `held`: a token stepped to (not the
+ * newest, followed): f live after the token keys. `steered`: a steer on (LENS: x off). `layers`: the server's lens
+ * steps in hand (-/+ layers). `edit`: the LENS word edit offered (not where the server refuses the model one).
+ * `to`: the scope `a` switches EXPERTS' window to (LABELS.scope). `g`: engram inspection's key
  * (LABELS.engramKey or engramClose; "" where the server lists none), on every panel's line before N panel, the last
- * spare part to go; before stepping in, short, the first. `one`: the one-panel board, the keys on up to two lines
- * (wrapKeys) before any goes, -/+ layers spare before N panel so two lines always hold the rest. `shut`: LENS dulled,
- * its reading keys left out: the lenses "off" (+ lenses), or "none" read for the reply. `swap`: the token LENS shows
- * has both lenses (s other lens). `views`: STREAM has more than one (s view). `open`: the panels a number opens; before
- * stepping in their numbers (panelNums) and 6 steer in words, none on the one-panel board. */
-export function boardKeys(focus: Panel, inspecting: boolean, windowed = false, order: readonly Panel[] = PANELS, held = false,
-	steered = false, layers = false, edit = true, to = "", w = KEYS_W, g = "", one = false, shut: "" | "off" | "none" = "", swap = true, views = true, open: readonly Panel[] = order, split = false,
-	attn = false, steer = true): string {
+ * spare part to go. `one`: the one-panel board, the keys on up to two lines (wrapKeys) before any goes, -/+ layers
+ * spare before N panel so two lines always hold the rest. `shut`: LENS dulled, its reading keys left out: the lenses
+ * "off" (+ lenses), or "none" read for the reply. `swap`: the token LENS shows has both lenses (s other lens). `views`:
+ * STREAM has more than one (s view). `open`: the panels a number opens. `split`: { } moves the divider. `attn`: the
+ * reply has attention (v). `steer`: the Steer page's number among them. `sessions`: MAP's o, top's session picker. */
+export function boardKeys(focus: Panel, { windowed = false, order = PANELS, held = false, steered = false, layers = false, edit = true, to = "", w = KEYS_W, g = "",
+	one = false, shut = "", swap = true, views = true, open = order, split = false, attn = false, steer = true, sessions = false }: BoardKeysOpts = {}): string {
 	const lines = one ? 2 : 1, step = !layers ? "" : shut === "off" ? LABELS.lensOn : LABELS.layersKey;
-	const nums = one || !open.length ? "" : `${panelNums(open)} open, `, pk = `${panelNums(open, steer)} panel`;
-	if (!inspecting) return stepOut((x) => `ctrl+\\ steps in: tab a panel, ? explain, ${nums}${x}${STEER_KEY} steer · /scope help dock`,
-		`${g === LABELS.engramKey ? LABELS.engramShort : g}, `, g, w, lines);
+	const pk = `${panelNums(open, steer)} panel`;
 	const next = `tab ${order[(Math.max(0, order.indexOf(focus)) + 1) % order.length].toLowerCase()}`;
 	const parts: Record<Panel, string[]> = {
 		LENS: [next, "←/→ token", shut ? "" : "↑/↓ layer", step, edit && !shut ? "enter edit" : "", steered ? "x off" : "", shut || !swap ? "" : "s other lens", g, pk, "? explain", "esc back"],
-		MAP: [next, "←/→ token", "u/U unsure", g, pk, "? explain", "esc back"],
+		MAP: [next, "←/→ token", "u/U unsure", sessions ? "o sessions" : "", g, pk, "? explain", "esc back"],
 		EXPERTS: windowed ? [next, "←/→ token", "↑/↓ layer", "enter open", to && `a ${to}`, g, pk, "? explain", "esc back"]
 			: [next, "←/→ token", "[ ] layers", split ? SPLIT_KEY : "", g, pk, "? explain", "esc back"],
 		TOKENS: [next, "←/→ token", "↑/↓ unsure token", g, pk, "? explain", "esc back"],
@@ -244,10 +294,6 @@ export function wrapKeys(text: string, w: number, sep = " · "): string[] {
 /** Whether key line `text` fits `lines` lines `w` wide (wrapKeys). */
 const fitsIn = (text: string, w: number, lines: number) => (lines === 1 ? visibleWidth(text) <= w : wrapKeys(text, w).length <= lines);
 
-/** A key line before stepping in: `line(x)` with g's part `x` where engram inspection's key `g` is offered and the line
- * fits `lines` lines `w` wide, else without it. */
-const stepOut = (line: (x: string) => string, x: string, g: string, w: number, lines = 1) => (g && fitsIn(line(x), w, lines) ? line(x) : line(""));
-
 /** spareCut with engram inspection's key `g` whole, in its short form where whole it would go (`keep`: where whole it
  * costs another key). */
 function gCut(keys: string[], spare: string[], w: number, g: string, keep = false, lines = 1): string {
@@ -259,13 +305,13 @@ function gCut(keys: string[], spare: string[], w: number, g: string, keep = fals
 }
 
 /** The key lines of the full-size EXPERTS' pages: one layer (enter opens `e`, the pick) and one expert. `a` names the
- * source it switches to (`to`, LABELS.source; none: both shown); `g` engram inspection's key where it works. */
+ * scope it switches to (`to`, LABELS.scope); `g` engram inspection's key where it works. */
 export const layerKeys = (to: string, e?: number, g = "") =>
 	`←→ token  ↑↓ pick  tab other list  enter open${e === undefined ? "" : ` #${e}`}  [ ] layer${to ? `  a ${to}` : ""}${g && `  ${g}`}  esc back`;
 export const expertKeys = (to: string, g = "") => `←→ token  ↑↓ pick  enter go  [ ] layer${to && `  a ${to}`}${g && `  ${g}`}  b back  esc layer`;
 
 /** `keys` joined with " · ", the ones in `spare` dropped in order while they pass `lines` lines `w` wide. */
-function spareCut(keys: string[], spare: string[], w: number, lines = 1): string {
+export function spareCut(keys: string[], spare: string[], w: number, lines = 1): string {
 	for (const s of spare) {
 		if (fitsIn(keys.join(" · "), w, lines)) break;
 		const i = keys.indexOf(s);
@@ -280,31 +326,30 @@ const EDIT_KEYS = ["⌫ remove", "type or ↑/↓ a word", "tab next", "enter ap
 export const editKeys = (w: number, lines = 1) => fitsIn(EDIT_KEYS.join(" · "), w, lines) ? EDIT_KEYS.join(" · ")
 	: spareCut(EDIT_KEYS.map((k) => k.replace(", redo from here", "")), ["tab next", "type or ↑/↓ a word"], w, lines);
 
-/** The Steer page's key line, `w` wide on up to `lines` lines: esc back, then d delete go first where it does not fit.
- * `tested`: the cursor's concept was chat-tested (else no doses or chats to step through, and enter only turns a steer
- * `on` off). Not `inspecting`: how to step in. */
-export const steerKeys = (w: number, lines = 1, tested = true, on = false, inspecting = true, link = false) => !inspecting
-	? `ctrl+\\ steps in: ${link ? "l link" : "↑/↓ concept"}, ${STEER_KEY} board · /scope help dock`
-	: link ? spareCut(["l link", "x off", "? explain", `${STEER_KEY} board`, "esc back"], ["esc back", "? explain"], w, lines)
-	: spareCut(["↑/↓ concept", tested ? "←/→ dose" : "", tested ? "enter steer" : on ? "enter off" : "", "x off", "d delete", tested ? "n/N turn" : "",
-		"? explain", `${STEER_KEY} board`, "esc back"].filter(Boolean), ["esc back", "d delete", "? explain"], w, lines);
+/** The Steer page's key line, `w` wide on up to `lines` lines: esc back, then d delete, then c calibrate go first where
+ * it does not fit. `tested`: the cursor's concept was chat-tested (else no doses or chats to step through, and enter
+ * only takes it out of the steer, `here`: it is in it; x too). `link`: the link offer's keys. `calibrate`: c. */
+export const steerKeys = (w: number, lines = 1, tested = true, here = false, link = false, calibrate = false) => link
+	? spareCut(["l link", "x off", "? explain", `${STEER_KEY} board`, "esc back"], ["esc back", "? explain"], w, lines)
+	: spareCut(["↑/↓ concept", tested ? "←/→ dose" : "", tested ? "enter steer" : here ? "enter remove" : "", here ? "x remove" : "x off", calibrate ? "c calibrate" : "",
+		"d delete", tested ? "n/N turn" : "", "? explain", `${STEER_KEY} board`, "esc back"].filter(Boolean), ["esc back", "d delete", "c calibrate", "? explain"], w, lines);
 
-/** What ? says for the panel in focus, where the key line is (draw.ts EXPLAIN): the EXPERTS window's own; STREAM's by
- * what the model has (`s`, streamExplain): its line, then the line of `view`, the view drawn. */
-export function explainOf(focus: Panel, windowed = false, s?: { k: number; rk: number }, split = false, view?: StreamView): string {
-	if (focus === "LENS") return EXPLAIN.BOARD_LENS;
+/** What ? says for the panel in focus on the board, where the key line is (draw.ts EXPLAIN): the EXPERTS window's own
+ * (`large`: the large board, ROUTING SPREAD AND USAGE under it, its RECIPE too; LENS SETTLING's); STREAM's by what the
+ * model has (`s`, streamExplain): its line, then the line of `view`, the view drawn. */
+export function explainOf(focus: Panel, windowed = false, s?: { k: number; rk: number }, split = false, view?: StreamView, large = false): string {
+	if (focus === "LENS") return EXPLAIN.BOARD_LENS + (large ? `\n${RECIPE.SETTLING}` : "");
 	if (focus === "STREAM") {
 		const [k, rk] = [s?.k ?? 0, s?.rk ?? 0], [shared, views] = streamExplain(k, rk);
 		return view ? `${shared}\n${views[viewName(view, k, rk)] ?? ""}`.trimEnd() : shared;
 	}
-	if (focus === "EXPERTS") return windowed ? EXPLAIN.EXPERTS_WINDOW : EXPLAIN.EXPERTS + (split ? EXPLAIN.SPLIT : "");
+	if (focus === "EXPERTS") return windowed ? EXPLAIN.EXPERTS_WINDOW + (large ? `\n${RECIPE.SPREAD}` : "") : EXPLAIN.EXPERTS + (split ? EXPLAIN.SPLIT : "");
 	return EXPLAIN[focus];
 }
 /** The board's key moving the divider between EXPERTS and STREAM (both drawn). */
 export const SPLIT_KEY = "{ } split";
 
 // -- the panels -------------------------------------------------------------------------------------------------------
-
 
 /** EXPERTS for reply token `sel`: what dock.ts worked out (or a reason there is nothing to show). `layer` the layer
  * in focus ([ ] on the board). */
@@ -313,6 +358,7 @@ export interface ExpertsView {
 	L: number;              // MoE layers
 	E: number;              // experts a layer
 	k: number;              // mixed for each token
+	ids?: readonly number[];   // each MoE layer's model layer (Reply.moeLayers); none: named by MoE index (LABELS.layerName)
 	reason?: string;           // set: nothing else is drawn but this
 }
 
@@ -334,14 +380,14 @@ export function stackLayers(L: number, m: number, n = 3): number[] {
  * focus layer first), each a dim heading over its grid (lights.ts reshapeGrid: the column's width), the focus layer's
  * marked ▸ in accent. Only the lights: full size (4) for the experts themselves. `noMap`: the checkpoint has no expert
  * map, said on a line of its own under the layers where one is free, else in place of the title's note. */
-export function expertsStack(th: any, v: ExpertsView, layers: LayerLights[], pal: Palette, w: number, rows: number, focused: boolean,
+export function expertsStack(th: PanelTheme, v: ExpertsView, layers: LayerLights[], pal: Palette, w: number, rows: number, focused: boolean,
 	noMap = false): string[] {
 	const head = title(th, "EXPERTS", focused);
 	if (v.reason) return [head, ...wrapTextWithAnsi(th.fg("dim", v.reason), w).slice(0, Math.max(1, rows - 1))];
 	const cols = Math.max(1, ...layers.map((l) => l.cols));
 	if (cols > w) return [head, th.fg("dim", `needs ${cols} columns`)];
 	const blocks = layers.map((l) => {
-		const on = l.layer === v.layer, name = cut(`${on ? "▸ " : "  "}layer ${l.layer + 1} of ${v.L}`, w);
+		const on = l.layer === v.layer, name = cut(`${on ? "▸ " : "  "}${LABELS.span(l.layer, l.layer, v.L, v.ids)}`, w);
 		return [on ? th.fg("accent", bold(th, name)) : th.fg("dim", name), ...halfBlocks(l.cells, l.cols, l.rows, pal)].map((x) => fit(x, w));
 	});
 	// As many as fit (the first always, cut where it must be): the focus layer first, then the nearest to it.
@@ -361,43 +407,28 @@ export function expertsStack(th: any, v: ExpertsView, layers: LayerLights[], pal
 	return out.slice(0, Math.max(1, rows));
 }
 
-/** A share as a percentage: a decimal under 10% (the busiest over a window are a few percent each). */
-export const sharePct = (s: number) => (s < 0.095 ? `${(s * 100).toFixed(1)}%` : `${Math.round(s * 100)}%`);
 /** Where listRow's `said` starts: after the cursor's slot and the number (7), the bar and `num` (`numW` wide) where
  * there is a bar, and two spaces. */
 export const saidAt = (bw: number, numW: number) => 9 + (bw ? 1 + bw + numW : 0);
-/** A token column's least width (the tally's three tokens: 19-20 characters at the median, whole in 7 of 10 rows at
- * 22): narrower, the lists show one source and `a` switches it. The first of two at most SAID_MAX (whole in 95%). */
-export const SAID_MIN = 22, SAID_MAX = 32;
-/** The token columns in `room` (from saidAt on): one, or two (all chats, this session) two spaces apart. */
-export const saidWidths = (room: number, n: number) => {
-	const a = Math.min(SAID_MAX, Math.floor((room - 2) / 2));
-	return n > 1 ? [a, room - 2 - a] : [room];
-};
-/** Where the second of two token columns starts in a list `w` wide (listRow's `bw` and `num` width). */
-export const secondAt = (w: number, bw: number, numW: number) => saidAt(bw, numW) + saidWidths(w - saidAt(bw, numW), 2)[0] + 2;
 /** EXPERTS FOR's bar, `w` wide. */
 const bandBar = (w: number) => Math.max(4, Math.min(12, w - 34));
-/** Whether EXPERTS FOR `w` wide shows both sources' tokens, each column SAID_MIN at least. */
-export const bothSources = (w: number) => w - saidAt(bandBar(w), 5) >= 2 * SAID_MIN + 2;
 /** One expert in the experts' lists (EXPERTS FOR, a layer's experts, MIXED WITH), `w` wide, the same columns in each:
  * a cursor's slot (`on`: ▸ and its number inverse; "mark": ▸ and its number in accent, the other list's cursor), its
- * number, a bar of `bw` at `frac` and a number (`num`) where `bw` is not 0, then `said` (saidAt; two: saidWidths) dim
- * (`on` brighter, "-" faint). `tone` "hit": in accent, the number too; "dim": the number dim. */
-export function listRow(th: any, e: number, frac: number, bw: number, num: string, said: string | string[], w: number, on: boolean | "mark" = false,
+ * number, a bar of `bw` at `frac` and a number (`num`) where `bw` is not 0, then `said` (saidAt) dim (`on` brighter,
+ * "-" faint). `tone` "hit": in accent, the number too; "dim": the number dim. */
+export function listRow(th: PanelTheme, e: number, frac: number, bw: number, num: string, said: string, w: number, on: boolean | "mark" = false,
 	tone: "" | "hit" | "dim" = ""): string {
 	const n = padTo(`#${e}`, 5), hit = tone === "hit" || on === "mark";
 	const head = on ? th.fg("accent", "▸ ") + th.fg("accent", bold(th, on === true ? ansiInverse(n) : n)) : "  " + th.fg(hit ? "accent" : tone || "text", n);
 	const mid = bw ? " " + th.fg("accent", padTo(bar(frac, bw), bw)) + th.fg("dim", num) : "";
-	const room = w - saidAt(bw, visibleWidth(num)), cols = typeof said === "string" ? [said] : said, ws = saidWidths(room, cols.length);
-	const col = (s: string, i: number) => th.fg(s === "-" ? "faint" : hit ? "accent" : on ? "text" : "dim", i < cols.length - 1 ? padTo(cut(s, ws[i]), ws[i] + 2) : cut(s, ws[i]));
-	return head + mid + (room > 0 && cols.some(Boolean) ? "  " + cols.map(col).join("") : "");
+	const room = w - saidAt(bw, visibleWidth(num));
+	return head + mid + (room > 0 && said ? "  " + th.fg(said === "-" ? "faint" : hit ? "accent" : on ? "text" : "dim", cut(said, room)) : "");
 }
 /** `left` with `right` at the end of the line, `w` wide, where both fit; else `left` alone. */
 export const rightOf = (left: string, right: string, w: number) =>
 	visibleWidth(left) + 2 + visibleWidth(right) <= w ? fit(left, w - visibleWidth(right)) + right : left;
 /** The token in focus, for the right of a heading line: `token #212 " not"`. */
-export const tokenTag = (th: any, sel: number, text: string) => th.fg("dim", `${LABELS.token(sel)} `) + bold(th, cut(label(text), 24));
+export const tokenTag = (th: PanelTheme, sel: number, text: string) => th.fg("dim", `${LABELS.token(sel)} `) + bold(th, cut(label(text), 24));
 /** What the lights show, two short lines: token `sel`'s experts (`held`: paused on it), else the glow of the newest tokens. */
 export const gridLegend = (held: boolean, sel: number): string[] => (held ? LABELS.legend.lit(sel) : [...LABELS.legend.glow]);
 /** The widest legend line either way: what a grid leaves beside it, so pausing or following never resizes it. */
@@ -414,17 +445,17 @@ export const tokensText = (top: string[] | undefined) => top?.map(label).join(" 
 export const saidOf = (tops: Tops, e: number) => (tops ? tokensText(tops.get(e)) : "");
 
 /** EXPERTS FOR, `w` wide, 1 + LIST_ROWS lines: its heading (the token's text, cut to end before the words, then
- * LABELS.its over them and `source`, the source alone where both do not fit; with two sources each one's name over its
- * column) and a row for each of the token's experts at a layer (`mine`, blank where fewer): a bar of its share of the
- * mix against the largest's, the share, and its tokens (saidOf) by each source in `tops` (one, or all chats and this
- * session: bothSources); `on` the cursor's row (-1: none; `mark`: the other list has the cursor). */
-export function forTokenBand(th: any, text: string, mine: [number, number][], tops: Tops[], w: number, on = -1, source = "", mark = false): string[] {
+ * LABELS.its over them and `scope`, what they were counted over (LABELS.counted), the scope, then its name alone, where they do not
+ * fit) and a row for each of the token's experts at a layer (`mine`, blank where fewer): a bar of its share of the mix
+ * against the largest's, the share, and its tokens (saidOf `tops`); `on` the cursor's row (-1: none; `mark`: the other
+ * list has the cursor). */
+export function forTokenBand(th: PanelTheme, text: string, mine: [number, number][], tops: Tops, w: number, on = -1, scope = "", mark = false): string[] {
 	const bw = bandBar(w), top = Math.max(0, ...mine.map(([, x]) => x)), at = saidAt(bw, 5);
 	const name = (room: number) => th.fg("accent", bold(th, LABELS.forToken(cut(label(text), Math.max(3, room - LABELS.forToken("").length)))));
-	const one = [LABELS.its, source].filter(Boolean).join(" · ");
-	const heads = tops.length > 1 ? padTo(LABELS.source.all, secondAt(w, bw, 5) - at) + LABELS.source.session : at + visibleWidth(one) <= w ? one : source || one;
+	const one = [LABELS.its, scope].filter(Boolean).join(" · ");
+	const heads = [one, scope, scope.split(" · ")[0]].filter(Boolean).find((x) => at + visibleWidth(x) <= w) ?? one;
 	const head = at + visibleWidth(heads) <= w ? padTo(name(at - 2), at) + th.fg("dim", heads) : name(w);
-	const out = mine.slice(0, LIST_ROWS).map(([e, s], i) => listRow(th, e, top > 0 ? s / top : 0, bw, lpad(sharePct(s), 5), tops.map((t) => saidOf(t, e)), w,
+	const out = mine.slice(0, LIST_ROWS).map(([e, s], i) => listRow(th, e, top > 0 ? s / top : 0, bw, lpad(finePct(s), 5), saidOf(tops, e), w,
 		i === on && (mark ? "mark" : true)));
 	if (!out.length) out.push(th.fg("dim", "  no routing kept for this token"));
 	while (out.length < LIST_ROWS) out.push("");
@@ -475,34 +506,137 @@ const GAP = 2;
  * layers (`layers`, windowCount of them) as half-block grids in whole rows, three across where they fit (windowAcross),
  * each under its label, the focus layer's (`v.layer`) ▸ in accent; under them, after a blank, the band (BAND_LINES,
  * the same lines whatever the token or the reply): EXPERTS FOR, the token's own experts at the focus layer (`mine`)
- * with their tokens from the tally (`tops`: by `source`, named in the heading, or both). The band gives way to the
+ * with their tokens (`tops`, over `scope`, named in the heading: LABELS.counted). The band gives way to the
  * first row of grids where both do not fit. `noMap`: the checkpoint has no expert map, said on the naming line's place
  * under it where a line is free. */
-export function expertsLayers(th: any, v: ExpertsView, layers: LayerLights[], pal: Palette, w: number, mine: [number, number][],
-	sel: number, text: string, held: boolean, rows: number, tops: Tops[] = [undefined], source: "all" | "session" = "all", noMap = false): string[] {
+export function expertsLayers(th: PanelTheme, v: ExpertsView, layers: LayerLights[], pal: Palette, w: number, mine: [number, number][],
+	sel: number, text: string, held: boolean, rows: number, tops: Tops = undefined, scope = "", noMap = false): string[] {
 	if (v.reason) return wrapTextWithAnsi(th.fg("dim", v.reason), w).slice(0, rows);
 	const cw = Math.max(1, ...layers.map((l) => l.cols)), across = windowAcross(w, cw);
 	if (across < 1) return [th.fg("dim", fit(`the grids need ${cw} columns`, w))].slice(0, rows);
 	const gh = 1 + Math.max(0, ...layers.map((l) => Math.ceil(l.rows / 2)));
 	const shown = layers.slice(0, across * gridRowsFit(rows, gh * 2 - 2));
 	const first = shown[0]?.layer ?? v.layer, last = shown.at(-1)?.layer ?? v.layer;
-	const span = first === last ? `layer ${first + 1}` : `layers ${first + 1}-${last + 1}`;
-	const tag = tokenTag(th, sel, text), names = [`${span} of ${v.L} · ${v.E} experts · ${v.k} mixed for each token`, `${span} of ${v.L} · ${v.E} experts · ${v.k} a token`, `${span} of ${v.L}`];
+	const span = LABELS.span(first, last, v.L, v.ids);
+	const tag = tokenTag(th, sel, text), names = [`${span} · ${v.E} experts · ${v.k} mixed for each token`, `${span} · ${v.E} experts · ${v.k} a token`, span];
 	const name = names.find((x) => visibleWidth(x) + 2 + visibleWidth(tag) <= w) ?? names.find((x) => visibleWidth(x) <= w) ?? cut(names[2], w);
 	const out = [rightOf(th.fg("dim", name), tag, w)];
 	const block = (l: LayerLights): string[] => {
-		const on = l.layer === v.layer, name = cut((on ? "▸ " : "  ") + LABELS.layerName(l.layer + 1), cw);
+		const on = l.layer === v.layer, name = cut((on ? "▸ " : "  ") + LABELS.layerName(l.layer, v.ids), cw);
 		return [on ? th.fg("accent", bold(th, name)) : th.fg("dim", name), ...halfBlocks(l.cells, l.cols, l.rows, pal)];
 	};
 	for (let at = 0; at < shown.length; at += across) {
 		const blocks = shown.slice(at, at + across).map(block);
 		for (let i = 0; i < gh; i++) out.push(blocks.map((b) => fit(b[i] ?? "", cw)).join(" ".repeat(GAP)));
 	}
-	out.push("", ...forTokenBand(th, text, mine, tops, w, -1, tops.length > 1 ? "" : LABELS.source[source]));
+	out.push("", ...forTokenBand(th, text, mine, tops, w, -1, scope));
 	const [a, b] = gridLegend(held, sel);
 	if (out.length + 2 <= rows) out.push("", th.fg("faint", fit(`${a}${held ? " " : " · "}${b}`, w)));
 	if (noMap && out.length < rows) out.push(th.fg("dim", cut(LABELS.noMap, w)));
 	return out.slice(0, rows).map((l) => fit(l, w));
+}
+
+// -- ROUTING SPREAD AND USAGE: each layer's router weight over the reply or its session (the large layout, under EXPERTS) -
+
+/** ROUTING SPREAD AND USAGE for the reply up to the token in focus or its session, as dock.ts gathers it (lights.ts Usage), or why
+ * there is nothing to show (EXPERTS' reason). */
+export interface SpreadView {
+	L: number;
+	E: number;
+	ids?: readonly number[];       // each layer's model layer (ExpertsView's)
+	layer: number;                 // EXPERTS' layer: the panel's too
+	window: [number, number];      // the layers EXPERTS shows [first, past the last]
+	spread: number[];              // each layer's weight shared by (lights.ts sharedBy; NaN: no routing)
+	bins: ArrayLike<number>;       // the focus layer's experts, each its bin (lights.ts binOf); empty: no routing
+	shape: { cols: number; rows: number; pos: number[] | null };   // the focus layer's grid, as EXPERTS draws it
+	counted: string;               // what it counted (LABELS.counted: the scope, its replies and tokens)
+	reason?: string;               // why nothing is drawn (EXPERTS' reason; over all chats none counted, LABELS.allNone)
+}
+/** The histogram: a bar SPREAD_BAR wide a bin, SPREAD_STEP apart, at most SPREAD_BARS lines tall; the columns it takes
+ * at the panel's right. */
+const SPREAD_BAR = 6, SPREAD_STEP = 8, SPREAD_BARS = 12, SPREAD_HIST = USAGE_BINS.length * SPREAD_STEP;
+/** The bins' colours: none a grey, then the lights' amber ramp. */
+const BIN_RGB: Rgb[] = [[72, 80, 92], ...[0.3, 0.5, 0.72, 0.95].map((v) => rampAt(STOPS, v))];
+/** Behind the list: a bar's ground, EXPERTS' layers, the focus layer. */
+const GROUND: Rgb = [20, 24, 30], WIN: Rgb = [16, 19, 24], ROW: Rgb = [26, 31, 39];
+/** "~N of E", how many share a layer's weight; "–" without routing. */
+const sharedText = (v: number, E: number) => (Number.isNaN(v) ? "–" : `~${Math.round(v)} of ${E}`);
+
+/** ROUTING SPREAD AND USAGE's list in a panel `w` by `rows` for `L` layers of `E` experts: `n` rows a column from line
+ * `top`, two columns `cw` wide (at 0 and `x2`), layer `first` + 1 first, down the left, then the right; each row a
+ * label `lw` wide, a bar `bw` and the number `nw`. All the layers (ceil(L / 2) rows): under the title and the scale,
+ * with a blank and the all row under them, where the lines hold that; else `compact`, straight under the title (the
+ * scale and the mean in it); else, compact, 2n round EXPERTS' window `win`, holding `layer`. */
+export function spreadList(L: number, E: number, w: number, rows: number, layer: number, win: [number, number], ids?: readonly number[]) {
+	const nw = visibleWidth(sharedText(E, E)), lw = Math.max(3, LABELS.layerName(L - 1, ids).length), cw = Math.floor((w - SPREAD_HIST - 4 - 3) / 2);
+	const half = Math.ceil(L / 2), compact = rows < half + 4, top = compact ? 1 : 2, n = Math.max(1, Math.min(half, rows - top));
+	let first = 0;
+	if (2 * n < L) first = Math.min(layer, Math.max(layer - 2 * n + 1, Math.min(L - 2 * n, Math.max(0, Math.floor((win[0] + win[1]) / 2) - n))));
+	return { n, first, top, compact, cw, x2: cw + 3, lw, bw: Math.max(1, cw - lw - 2 - nw), nw };
+}
+/** The layer of the list row at column `x`, line `y` of the panel (spreadList's arguments; the click), else undefined. */
+export function spreadRowAt(L: number, E: number, w: number, rows: number, layer: number, win: [number, number], x: number, y: number): number | undefined {
+	const { n, first, top, cw, x2 } = spreadList(L, E, w, rows, layer, win), r = y - top, c = x >= 0 && x < cw ? 0 : x >= x2 && x < x2 + cw ? 1 : -1;
+	const l = first + c * n + r;
+	return c >= 0 && r >= 0 && r < n && l < L ? l : undefined;
+}
+
+/** ROUTING SPREAD AND USAGE, `w` by `rows`: its title and what it counted (`counted`: the reply to the token in focus,
+ * or the session); on the left each layer's weight shared by
+ * (exp of the entropy of its experts' shares of its router weight over those tokens) as a bar from 0 to E/2 and
+ * "~N of E", in two columns (spreadList), the focus layer's row in accent, EXPERTS' layers shaded, and under them the
+ * mean of the layers (compact: the bars' scale and the mean in the title, no lines between); on the right the focus
+ * layer's experts by their share of its weight (USAGE_BINS) as bars, a
+ * count over each, and under them its grid (EXPERTS' layout) lit in the bins' colours. The bars give way to the grid,
+ * the grid where the bars would be under two lines. */
+export function spreadPanel(th: PanelTheme, v: SpreadView, w: number, rows: number): string[] {
+	const head = title(th, "ROUTING SPREAD AND USAGE", false);
+	if (v.reason) return [head + (v.counted ? th.fg("dim", `  ${v.counted}`) : ""), ...wrapTextWithAnsi(th.fg("dim", v.reason), w).slice(0, Math.max(1, rows - 1))].map((l) => fit(l, w));
+	const { L, E, layer } = v, mode = colourMode(th), B = (c: Rgb) => colourCode(c, mode, true), full = E / 2;
+	const { n, first, compact, cw, x2, lw, bw, nw } = spreadList(L, E, w, rows, layer, v.window, v.ids), hx = w - SPREAD_HIST;
+	const row = (name: string, s: number, on: boolean, bg?: Rgb) => {
+		const back = bg ? B(bg) : "\x1b[49m", num = lpad(sharedText(s, E), nw), b = Number.isNaN(s) ? "" : bar(Math.min(s, full) / full, bw), lab = padTo(name, lw);
+		return (bg ? back : "") + (on ? th.fg("accent", bold(th, lab)) : th.fg("dim", name === "all" ? bold(th, lab) : lab)) + " " +
+			B(GROUND) + th.fg("accent", padTo(b, bw)) + back + " " + (on ? th.fg("accent", bold(th, num)) : th.fg("text", num)) + (bg ? "\x1b[49m" : "");
+	};
+	const scale = th.fg("faint", " ".repeat(lw + 1) + "0" + lpad(String(full), bw - 1));
+	const left = compact ? [] : [scale + " ".repeat(Math.max(0, x2 - visibleWidth(scale))) + scale];
+	for (let r = 0; r < n; r++)
+		left.push([0, 1].map((c) => {
+			const l = first + c * n + r;
+			if (l >= L) return "";
+			const bg = l === layer ? ROW : l >= v.window[0] && l < v.window[1] ? WIN : undefined;
+			return fit(row(LABELS.layerName(l, v.ids), v.spread[l], l === layer, bg), c ? cw : x2);
+		}).join(""));
+	const got = v.spread.filter((s) => !Number.isNaN(s)), mean = got.length ? got.reduce((a, b) => a + b, 0) / got.length : NaN;
+	if (!compact) left.push("", row("all", mean, false) + th.fg("dim", ` mean of ${got.length || L} MoE layers`));
+	// The focus layer: its experts counted by bin (all E), the bars over the grid.
+	const counts = USAGE_BINS.map(() => 0);
+	for (let e = 0; e < v.bins.length; e++) counts[v.bins[e]]++;
+	const top = Math.max(1, ...counts), shape = v.shape.cols > SPREAD_HIST ? reshapeGrid(E, v.shape, SPREAD_HIST) : v.shape, gl = Math.ceil(shape.rows / 2);
+	let bh = Math.min(SPREAD_BARS, rows - 9 - gl);
+	const grid = bh >= 2;
+	if (!grid) bh = Math.max(1, Math.min(SPREAD_BARS, rows - 7));
+	const right = [th.fg("accent", bold(th, `▸ ${LABELS.layerName(layer, v.ids)} · ${E} experts`)), th.fg("accent", `weight shared by ${sharedText(v.spread[layer], E)}`)];
+	const eighths = counts.map((c) => Math.round((bh * 8 * c) / top)), gap = " ".repeat(SPREAD_STEP - SPREAD_BAR);
+	for (let j = 0; j <= bh; j++)   // top first: each bar its count on the line over it, its top an eighth at a time
+		right.push(counts.map((c, b) => {
+			const up = Math.ceil(eighths[b] / 8), h = bh - j;
+			return (h === up ? th.fg(c ? "text" : "faint", centre(v.bins.length ? String(c) : "–", SPREAD_BAR))
+				: h < up ? colourCode(BIN_RGB[b], mode) + block(Math.min(8, eighths[b] - 8 * h) / 8).repeat(SPREAD_BAR) + "\x1b[39m" : " ".repeat(SPREAD_BAR)) + gap;
+		}).join(""));
+	right.push(th.fg("rule", "─".repeat(SPREAD_HIST - 2)), th.fg("dim", USAGE_BINS.map((b) => centre(b, SPREAD_BAR)).join(gap)),
+		th.fg("faint", `share of router weight · even ${(100 / E).toFixed(2)}%`));
+	if (grid) {
+		const cells = gridCells(v.bins, shape).map((b) => (b === null ? null : BIN_RGB[b]));
+		right.push("", th.fg("dim", `${LABELS.layerName(layer, v.ids)} · ${shape.pos ? "laid out as in EXPERTS" : `experts by id, ${shape.cols} a row`}`), ...rgbBlocks(cells, shape.cols, shape.rows, mode));
+	}
+	const said = compact ? [`weight shared by (bars 0-${full}) · ${v.counted} · mean ${sharedText(mean, E)}`,
+		`bars 0-${full} · ${v.counted} · mean ${sharedText(mean, E)}`, v.counted]
+		: [`weight shared by, a layer · ${v.counted}`, v.counted];
+	const out = [head + th.fg("dim", "  " + (said.find((x) => visibleWidth(head) + 2 + visibleWidth(x) <= w) ?? said.at(-1)!))];
+	for (let i = 1; i < rows; i++) out.push(fit(left[i - 1] ?? "", hx) + (right[i - 1] ?? ""));
+	return out.map((l) => fit(l, w));
 }
 
 /** A token's likeliest choices, likeliest first, at most TOP_N: [text, probability, the one written]. The written
@@ -516,18 +650,17 @@ export function topChoices(t: Pick<TokenEvent, "text" | "p" | "alts">): { rows: 
 	return { rows, rank: k < 0 ? null : k + 1 };
 }
 
-/** TOKENS, `w` wide: the token in focus (`#i`, its probability, its rank when another was likelier, the entropy,
- * "off-top" when sampling chose it),
- * then its top choices with a bar and the percentage each, ▸ the one written in its confidence colour (an extra row
- * under them when it was not among them; in `lines` too few for it, the last choice gives way). `titled`: false
- * under the full-size panels' tab row. */
 /** The first `room` of `rows`, the one at `at` (the written token's) in the last place where it is not among them:
  * TOKENS' ▸ row kept however few lines (tokensPanel, the engram inspection's lookupTokens). */
 export function keepRow<T>(rows: T[], room: number, at: number): T[] {
 	return at >= room && room > 0 ? [...rows.slice(0, room - 1), rows[at]] : rows.slice(0, Math.max(0, room));
 }
 
-export function tokensPanel(th: any, t: TokenEvent, sel: number, w: number, focused: boolean, titled = true, lines = Infinity, top = TOP_N): string[] {
+/** TOKENS, `w` wide: the token in focus (`#i`, its probability, its rank when another was likelier, the entropy,
+ * "off-top" when sampling chose it), then its top choices with a bar and the percentage each, ▸ the one written in its
+ * confidence colour (an extra row under them when it was not among them; in `lines` too few for it, the last choice
+ * gives way). `titled`: false under the full-size panels' tab row. */
+export function tokensPanel(th: PanelTheme, t: TokenEvent, sel: number, w: number, focused: boolean, titled = true, lines = Infinity, top = TOP_N): string[] {
 	const { rows, rank } = topChoices(t);
 	const col = confColor(t.p);
 	const where = rank === null ? ` · not in the top ${TOP_N}` : rank > 1 ? ` · rank ${rank}` : "";
@@ -549,7 +682,7 @@ export function tokensPanel(th: any, t: TokenEvent, sel: number, w: number, focu
 	const room = Math.min(n, Math.max(0, lines - 1 - (outside ? 1 : 0) - (sent ? 1 : 0)));
 	for (const [text, p, mine] of keepRow(rows, room, outside ? -1 : rank! - 1)) out.push(row(text, p, mine));
 	if (outside) out.push(rank === null ? row(t.text, t.p, true) : row(...rows[rank - 1]));
-	if (sent) out.push(th.fg("faint", `  the stream sent ${rows.length} choices for this token`));
+	if (sent) out.push(th.fg("faint", `  live feed sent ${rows.length} choices for this token`));
 	return out.slice(0, lines);
 }
 
@@ -573,7 +706,7 @@ export function lensSplit(rows: number, scope: [number, number], settle: [number
 export const DULL = 0.6;
 /** `line` with every colour, its plain text's too, `t` of the way to the dock's background: each part where it was,
  * quieter (24-bit or 256 colours, foreground and background). */
-export function dull(th: any, line: string, t: number): string {
+export function dull(th: ColourSource, line: string, t: number): string {
 	const mode = colourMode(th), to = (rgb: Rgb, bg = false) => colourCode(mix(rgb, COLOURS.bg, t), mode, bg), ink = to(COLOURS.text);
 	const indexed = (n: string): Rgb => { const { r, g, b } = colorToRgb(indexedColor(+n)); return [r, g, b]; };
 	return ink + line.replace(/\x1b\[([34])8;(?:2;(\d+);(\d+);(\d+)|5;(\d+))m|\x1b\[39m/g, (_, k, r, g, b, n) =>
@@ -589,7 +722,7 @@ export function dullPace(n: number): { rows: number; ticks: number } {
 }
 /** LENS's `lines` `step` ticks of dullPace's into going off (dulled, DULL, where they are; back on, the same ticks the
  * other way round): the first (its title or the step's line) kept, one edge up from the bottom. dock.ts lensLines. */
-export function dullLines(th: any, lines: string[], step: number): string[] {
+export function dullLines(th: ColourSource, lines: string[], step: number): string[] {
 	const edge = lines.length - step * dullPace(lines.length - 1).rows;
 	return lines.map((l, i) => (i && i >= edge ? dull(th, l, DULL) : l));
 }
@@ -631,12 +764,12 @@ export function settleLayers(toks: TokenEvent[], k: number, view: LensName | und
  * filled, no more layers than lines a band of whole lines each, else of half lines; not (the mini dock's) two a line,
  * more to a half line evenly where the lines are too few. Each lit by settleLevels on SETTLE_STOPS; a faint label on
  * the line a band starts, its deepest layer. None read on these tokens: the step's layers (`want`), every cell unlit.
- * `inspecting`: `k` is the token in focus; its column is marked (its unlit cells grey, as MAP's focus is white) and
- * held near the middle while later tokens exist. `swap`: during the lens swap, the cells dimmed toward the unlit colour
- * by `fog` (1 or 2) except the deepest `clear` share (0-1) of the half lines, as the telescope's tube clears from the
- * deep end; the focus mark kept. */
-export function settlingPanel(th: any, toks: TokenEvent[], k: number, view: LensName | undefined, w: number, rows: number, _pal: Palette,
-	inspecting = false, swap: { fog?: number; clear?: number } = {}, want?: number[], fill = true): string[] {
+ * `k` is the token in focus; its column is marked (its unlit cells grey, as MAP's focus is white) and held near the
+ * middle while later tokens exist. `swap`: during the lens swap, the cells dimmed toward the unlit colour by `fog` (1
+ * or 2) except the deepest `clear` share (0-1) of the half lines, as the telescope's tube clears from the deep end; the
+ * focus mark kept. */
+export function settlingPanel(th: PanelTheme, toks: TokenEvent[], k: number, view: LensName | undefined, w: number, rows: number,
+	swap: { fog?: number; clear?: number } = {}, want?: number[], fill = true): string[] {
 	const read = settleLayers(toks, k, view, want), none = !read.length, layers = none ? [...(want ?? [])].sort((a, b) => b - a) : read;
 	const head = th.fg("lens", bold(th, "SETTLING"));
 	if (!layers.length) return [head, th.fg("dim", "no lens read on these tokens")];   // none read and no step's layers: say so
@@ -649,9 +782,9 @@ export function settlingPanel(th: any, toks: TokenEvent[], k: number, view: Lens
 	};
 	const starts = (h: number) => h === 0 || at(h) !== at(h - 1);
 	const cells: (Rgb | null)[] = new Array(half * cols).fill(null);
-	const end = inspecting ? Math.min(toks.length - 1, Math.max(k + (cols >> 1), cols - 1)) : k;
+	const end = Math.min(toks.length - 1, Math.max(k + (cols >> 1), cols - 1));
 	for (let c = 0; c < cols; c++) {
-		const i = end - cols + 1 + c, t = toks[i], mark = inspecting && i === k;
+		const i = end - cols + 1 + c, t = toks[i], mark = i === k;
 		if (mark) for (let h = 0; h < half; h++) cells[h * cols + c] = SETTLE_MARK;
 		if (t && none) for (let h = 0; h < half; h++) cells[h * cols + c] = mark ? SETTLE_MARK : rampAt(SETTLE_STOPS, 0);   // none read: unlit
 		if (!t || !lensOf(t, view).top1.length) continue;
@@ -688,23 +821,27 @@ const shadeOf = (p: number, think: boolean): Rgb => {
 	return MAP_SHADE[think ? "think" : "answer"][c === "success" ? 0 : c === "warning" ? 1 : 2];
 };
 
-/** One reply in MAP's cells: its `n` tokens' probabilities (`p`), where its thinking ends (-1: none), its model;
- * `shade` each token's colour instead (engram inspection's, lookup.ts; undefined for a token: its own). */
+/** One reply in MAP's cells: its `n` tokens' probabilities (`p`), where its thinking ends (-1: none), its model, its
+ * turn in its session; `shade` each token's colour instead (engram inspection's, lookup.ts; undefined for a token: its own). */
 export interface MapRun {
 	n: number;
 	p: (i: number) => number;
 	think: number;
 	model?: string;
+	turn?: number;
 	shade?: (i: number) => Rgb | undefined;
 }
 /** MAP in engram inspection (lookup.ts): each token's colour, the engram's tokens [first, past the last] on its
- * block and the token it predicted (-1 none) marked (paintMarks), the count in the title instead of the unsure one. */
+ * block and the token it predicted (-1 none) marked (paintMarks), the count in the title instead of the unsure one;
+ * full size, `kept`: a kept reply's colours, its token 0 `shift` tokens on from the reply's along MAP (the sweep
+ * crosses them all). */
 export interface MapPaint {
 	shade: (i: number) => Rgb | undefined;
 	engram: [number, number];
 	pred: number;
 	block: Rgb;
 	count?: string;
+	kept?: (m: MapReply, shift: number) => (i: number) => Rgb | undefined;
 }
 /** MAP's `cells` (the window from cell `a`, the reply's token 0 at cell `at0`) with a MapPaint's marks: the engram's
  * tokens in its block colour, the token it predicted in the text colour. */
@@ -714,9 +851,10 @@ function paintMarks(cells: Rgb[], p: MapPaint | undefined, at0: number, a: numbe
 	if (p && p.pred >= 0) put(p.pred, COLOURS.text);
 	return cells;
 }
-/** A reply's tokens as a MAP run, and its unsure count (draw.ts replyCounts: counted as it grows). */
-function tokenRun(toks: { text: string; p: number | null }[], model?: string): { run: MapRun; unsure: number } {
-	const c = replyCounts(toks);
+/** A reply's tokens as a MAP run, and its unsure count (draw.ts replyCounts: counted as it grows; `open` the prompt's
+ * thinking state, Reply.thinkOpen). */
+function tokenRun(toks: { text: string; p: number | null }[], model?: string, open?: boolean): { run: MapRun; unsure: number } {
+	const c = replyCounts(toks, open);
 	return { run: { n: toks.length, p: (i) => toks[i].p ?? 0, think: c.think, model }, unsure: c.unsure.length };
 }
 /** A kept reply's unsure count, by its probabilities (a kept reply never changes: counted once). */
@@ -730,34 +868,36 @@ function keptRun(m: MapReply): { run: MapRun; unsure: number } {
 		for (let i = 0; i < m.p.length; i++) if (p(i) < UNSURE) unsure++;
 		keptUnsure.set(m.p, unsure);
 	}
-	return { run: { n: m.p.length, p, think: m.think, model: m.model }, unsure };
+	return { run: { n: m.p.length, p, think: m.think, model: m.model, turn: m.turn }, unsure };
 }
 
 /** Where MAP's replies `rs` start in its cells, rows `w` cells wide: each on a row of its own (the rest of the row
- * before it unlit), after an amber cell (`marks`) where its model is not the last one known before it; `end` the cell
- * past the last token. */
-export function mapStarts(rs: MapRun[], w: number): { starts: number[]; marks: number[]; end: number } {
-	const starts: number[] = [], marks: number[] = [];
+ * before it unlit), under a grey row (`rules`: its first cell) where its turn is not the one before it,
+ * after an amber cell (`marks`) where its model is not the last one known before it; `end` the cell past the last token. */
+export function mapStarts(rs: MapRun[], w: number): { starts: number[]; marks: number[]; rules: number[]; end: number } {
+	const starts: number[] = [], marks: number[] = [], rules: number[] = [];
 	let at = 0, known: string | undefined;
 	rs.forEach((r, k) => {
 		if (k) {
 			at = Math.ceil(at / w) * w;
+			if (r.turn !== undefined && rs[k - 1].turn !== undefined && r.turn !== rs[k - 1].turn) rules.push(at), (at += w);
 			if (r.model !== undefined && known !== undefined && r.model !== known) marks.push(at++);
 		}
 		if (r.model !== undefined) known = r.model;
 		starts.push(at);
 		at += r.n;
 	});
-	return { starts, marks, end: at };
+	return { starts, marks, rules, end: at };
 }
 
 /** MAP's cells, `n` of them from cell `a`, rows `w` wide: replies `rs` laid out by mapStarts, a token a cell in its
  * confidence colour (its reply's thinking darker; its `shade` where it has one), cell `focus` (-1: none) in the text
  * colour, the rest unlit. Only the cells asked for are worked out. */
 export function mapCells(rs: MapRun[], w: number, a: number, n: number, focus = -1): Rgb[] {
-	const cells: Rgb[] = new Array(n).fill(BLANK), { starts, marks, end } = mapStarts(rs, w);
+	const cells: Rgb[] = new Array(n).fill(BLANK), { starts, marks, rules, end } = mapStarts(rs, w);
 	const put = (c: number, rgb: Rgb) => { if (c >= a && c < a + n) cells[c - a] = rgb; };
 	for (const c of marks) put(c, COLOURS.accent);
+	for (const c of rules) for (let x = Math.max(c, a), to = Math.min(c + w, a + n); x < to; x++) cells[x - a] = COLOURS.faint;
 	rs.forEach((r, k) => {
 		const at = starts[k];
 		for (let i = Math.max(0, a - at), to = Math.min(r.n, a + n - at); i < to; i++) cells[at + i - a] = r.shade?.(i) ?? shadeOf(r.p(i), i <= r.think);
@@ -798,11 +938,11 @@ export function scrollWindow(n: number, lines: number, at: number, prev = 0, mar
  * line `first` (mapWindow) the reply a token half a character (mapCells, rgbBlocks) in `rows` - 1 lines, the lines past it
  * unlit, the title naming the tokens shown when that is not the whole reply; `focus` the token marked (-1 none).
  * `paint`: engram inspection's colours and marks instead, the token it predicted marked in place of the white focus
- * (MapPaint; a token not read keeps it). */
-export function mapPanel(th: any, toks: { text: string; p: number | null }[], focus: number, w: number, rows: number, focused: boolean, titled = true,
-	first = 0, paint?: MapPaint): string[] {
-	const name = titled ? title(th, "MAP", focused) + "  " : "", lines = Math.max(1, rows - 1), n = 2 * w * lines, a = first * 2 * w;
-	const { run, unsure } = tokenRun(toks);
+ * (MapPaint; a token not read keeps it). `open`: the prompt's thinking state (Reply.thinkOpen). */
+export function mapPanel(th: PanelTheme, toks: { text: string; p: number | null }[], focus: number, w: number, rows: number, focused: boolean,
+	first = 0, paint?: MapPaint, open?: boolean): string[] {
+	const name = title(th, "MAP", focused) + "  ", lines = Math.max(1, rows - 1), n = 2 * w * lines, a = first * 2 * w;
+	const { run, unsure } = tokenRun(toks, undefined, open);
 	const parts = [`${toks.length} tok`, paint?.count ?? `${unsure} unsure`,...(a > 0 || a + n < toks.length ? [`${a + 1}-${Math.min(toks.length, a + n)}`] : [])];
 	// Where the width is short: unsure goes first, then the range.
 	while (parts.length > 1 && visibleWidth(name) + visibleWidth(parts.join(" · ")) > w) parts.splice(1, 1);
@@ -810,29 +950,42 @@ export function mapPanel(th: any, toks: { text: string; p: number | null }[], fo
 	return [name + th.fg("dim", parts.join(" · ")), ...rgbBlocks(paintMarks(cells, paint, 0, a), w, 2 * lines, colourMode(th))];
 }
 
-/** MAP full size, `w` by `rows`: every reply of this session, oldest first (Live.map's, `r`, the one shown, where
- * state.ts mapPlace puts it), a token half a character (mapCells, rgbBlocks) in the `rows` - 1 lines under its title
- * (the replies, tokens and unsure ones). It fills from the top; once full, from line `prev` moved the least that keeps
- * token `sel` of `r` in view (-1: the newest line last; mapWindow). The lines, the first line shown and `r`'s tokens in
- * view [first, past the last] (none: [0, 0]). A frame's work follows the replies kept and the cells shown, not their
- * tokens. `paint`: `r` in engram inspection (MapPaint; the title kept). */
-export function sessionMap(th: any, map: MapReply[] = [], r: Reply, sel: number, w: number, rows: number, prev = 0,
-	paint?: MapPaint): { lines: string[]; first: number; shown: [number, number] } {
-	const kept = map.map(keptRun), { at, replace } = mapPlace(map, r), runs = kept.map((k) => k.run), lines = Math.max(1, rows - 1);
+/** MAP full size, `w` by `rows`: every reply of `r`'s session, oldest first (Live.map's: state.ts sessionOf; `r`, the
+ * one shown, where state.ts mapPlace puts it), a token half a character (mapCells, rgbBlocks), a rule row over each
+ * turn's first (mapStarts), in the `rows` - 1 lines under its title (the replies, turns, tokens and unsure ones). It fills from the top; once full, from line `prev` moved the least that keeps
+ * token `sel` of `r` in view (-1: the newest line last; mapWindow). The lines, the first line shown, `r`'s tokens in
+ * view [first, past the last] (none: [0, 0]) and every reply's (`swept`, counted along MAP from `r`'s token 0). A
+ * frame's work follows the replies kept and the cells shown, not their tokens. `paint`: `r` in engram inspection
+ * (MapPaint; its count for the unsure one), and the kept replies' colours. */
+export function sessionMap(th: PanelTheme, map: MapReply[] = [], r: Reply, sel: number, w: number, rows: number, prev = 0,
+	paint?: MapPaint): { lines: string[]; first: number; shown: [number, number]; swept: [number, number] } {
+	const kept = map.map(keptRun), { at, replace } = mapPlace(map, r), lines = Math.max(1, rows - 1);
+	const runs = kept.map((k) => k.run), of: (MapReply | undefined)[] = [...map];
 	let unsure = kept.reduce((s, k) => s + k.unsure, 0);
 	if (at >= 0) {
-		const shown = tokenRun(r.tokens, r.model);
+		const shown = tokenRun(r.tokens, r.model, r.thinkOpen);
+		shown.run.turn = r.turn;
 		if (replace) unsure -= kept[at].unsure;
 		runs.splice(at, replace ? 1 : 0, paint ? { ...shown.run, shade: paint.shade } : shown.run);
+		of.splice(at, replace ? 1 : 0, undefined);
 		unsure += shown.unsure;
 	}
-	const { starts, end } = mapStarts(runs, w), tok = runs.reduce((s, x) => s + x.n, 0);
+	// Each reply's first token along MAP (`off`); from `r`'s, the kept replies' shift (MapPaint.kept).
+	const off: number[] = [], tok = runs.reduce((s, x, j) => ((off[j] = s), s + x.n), 0), r0 = at >= 0 ? off[at] : 0;
+	if (paint?.kept) of.forEach((m, j) => m && (runs[j] = { ...runs[j], shade: paint.kept!(m, off[j] - r0) }));
+	const { starts, end } = mapStarts(runs, w);
 	const focus = sel < 0 || at < 0 ? -1 : starts[at] + sel, first = mapWindow(end, w, lines, focus, prev), n = runs.length;
-	const parts = [`${n} repl${n === 1 ? "y" : "ies"}`, `${tok} tok`, `${unsure} unsure`];
+	const turns = new Set(runs.flatMap((x) => (x.turn === undefined ? [] : [x.turn]))).size;
+	const parts = [`${n} repl${n === 1 ? "y" : "ies"}`, ...(turns ? [`${turns} turn${turns === 1 ? "" : "s"}`] : []), `${tok} tok`, paint?.count ?? `${unsure} unsure`];
 	while (parts.length > 1 && visibleWidth(parts.join(" · ")) > w) parts.pop();
 	const per = 2 * w, shown = at >= 0 ? paint : undefined, cs = mapCells(runs, w, first * per, per * lines, shown && shown.pred >= 0 ? -1 : focus);
 	const a = at < 0 ? 0 : Math.max(0, Math.min(r.tokens.length, first * per - starts[at])), b = at < 0 ? 0 : Math.max(a, Math.min(r.tokens.length, (first + lines) * per - starts[at]));
-	return { lines: [th.fg("dim", parts.join(" · ")), ...rgbBlocks(paintMarks(cs, shown, starts[at], first * per), w, 2 * lines, colourMode(th))], first, shown: [a, b] };
+	let swept: [number, number] | undefined;
+	runs.forEach((x, j) => {
+		const i0 = Math.max(0, first * per - starts[j]), i1 = Math.min(x.n, (first + lines) * per - starts[j]);
+		if (i0 < i1) swept = [swept?.[0] ?? off[j] + i0 - r0, off[j] + i1 - r0];
+	});
+	return { lines: [th.fg("dim", parts.join(" · ")), ...rgbBlocks(paintMarks(cs, shown, starts[at], first * per), w, 2 * lines, colourMode(th))], first, shown: [a, b], swept: swept ?? [a, b] };
 }
 
 /** The Steer page's list and detail, `w` wide: on the left the concepts by the chat test, two columns of `rows`, ★ the
@@ -848,7 +1001,6 @@ export interface SteerView {
 	on: Map<string, number>;
 	nLayers?: number;
 	note?: Note;
-	focused: boolean;
 	offer?: LinkOffer | null;   // l's link offer, shown on an empty list (offerLines)
 }
 
@@ -862,34 +1014,34 @@ function twoLines(th: any, s: string, w: number, col: string): string[] {
 /** A note's colour where it stands alone on the page: an error or warning as itself, else dim. */
 const noteColour = (n: Note) => (n.level === "error" || n.level === "warning" ? n.level : "dim");
 
-/** How many of the link offer's candidates the Steer page lists (the pick list has them all). */
+/** How many of the link offer's candidates the Steer page lists (l steps through them all). */
 const OFFER_MOST = 5;
 
 /** The Steer page with nothing learned on the served model and same-shape models with data (`o`): the model, what it
  * has, the candidates, then what l does; the note under it, on up to two lines. */
-function offerLines(th: any, o: LinkOffer, w: number, titled: boolean, focused: boolean, note?: Note): string[] {
+function offerLines(th: any, o: LinkOffer, w: number, note?: Note): string[] {
 	const one = o.candidates.length === 1, more = o.candidates.length - OFFER_MOST;
 	const shape = o.shape ? ` (${o.shape.n_layers} layers, width ${o.shape.width})` : "";
 	const dim = (s: string) => wrapTextWithAnsi(s, w).map((l) => th.fg("dim", l));
-	return [(titled ? title(th, "STEER", focused) + th.fg("dim", "· ") : "") + o.model, "", ...wrapTextWithAnsi("Nothing learned on this model yet.", w), "",
+	return [title(th, "STEER", true) + th.fg("dim", "· ") + o.model, "", ...wrapTextWithAnsi("Nothing learned on this model yet.", w), "",
 		...dim(`Same shape as ${one ? "a model" : "models"} you have${shape}:`),
 		...o.candidates.slice(0, OFFER_MOST).map((c) => cut(`  ${linkLabel(c)}`, w)), ...(more > 0 ? dim(`  and ${more} more`) : []),
-		"", ...dim(`l link to ${one ? "it" : "one"} · /concept learn NAME starts fresh`),
+		"", ...dim(`l link to ${one ? "it" : "one"} · :concept learn NAME starts fresh`),
 		...(note ? ["", ...twoLines(th, note.text, w, noteColour(note))] : [])];
 }
 
-export function steerPanel(th: any, v: SteerView, w: number, titled = true, rows = STEER_ROWS): string[] {
+export function steerPanel(th: any, v: SteerView, w: number, rows: number): string[] {
 	const { sl, sr, stacked, across } = steerColumns(w);
-	const left = [(titled ? title(th, "STEER", v.focused) + "  " : "") + th.fg("dim", "by the chat test · ★ top five")];
+	const left = [title(th, "STEER", true) + "  " + th.fg("dim", "by the calibration · ★ top five")];
 	const C = v.list?.concepts;
 	if (v.offer && v.list && !C?.length) {
-		const out = offerLines(th, v.offer, w, titled, v.focused, v.note);
+		const out = offerLines(th, v.offer, w, v.note);
 		while (out.length < rows + 2) out.push("");
 		return out.map((l) => fit(l, w));
 	}
 	if (!C || !C.length) {
 		const say = v.error ? th.fg("error", v.error) : !v.list ? th.fg("dim", `asking for ${v.model || "the model"}'s concepts…`)
-			: th.fg("dim", `no learned concepts on ${v.list.model || "this model"}: /concept learn NAME teaches one`);
+			: th.fg("dim", `no learned concepts on ${v.list.model || "this model"}: :concept learn NAME learns one`);
 		const out = [left[0], ...wrapTextWithAnsi(say, w).slice(0, 2)];
 		if (v.note) out.push(...twoLines(th, v.note.text, w, noteColour(v.note)));
 		while (out.length < rows + 2) out.push("");
@@ -904,22 +1056,22 @@ export function steerPanel(th: any, v: SteerView, w: number, titled = true, rows
 			const me = i === cur, on = v.on.has(x.name);
 			const tag = x.chat ? `${x.good}/${x.turns} @${fmt(x.pick)}` : "untested";
 			const text = (me ? "▸ " : starred(x) ? "★ " : "  ") + nameTag(x.name, tag, x.chat ? `${x.good}/${x.turns}` : "");
-			const paint = me && v.focused ? (s: string) => th.fg("accent", bold(th, ansiInverse(s))) : on ? (s: string) => th.fg("accent", s)
-				: me ? (s: string) => bold(th, s) : x.chat ? (s: string) => s : (s: string) => th.fg("faint", s);
+			const paint = me ? (s: string) => th.fg("accent", bold(th, ansiInverse(s))) : on ? (s: string) => th.fg("accent", s)
+				: x.chat ? (s: string) => s : (s: string) => th.fg("faint", s);
 			line += paint(text) + " ";
 		}
 		left.push(line);
 	}
 	const nText = C.filter((x) => !x.chat).length, end = Math.min(C.length, top + page);
 	const range = C.length > page ? `${top + 1}-${end} of ${C.length} · ` : "";
-	const count = (nText ? [`${nText} not calibrated on this build`, `${nText} not calibrated here`, `${nText} not calibrated`] : [`${C.length} chat-tested`])
+	const count = (nText ? [`${nText} not calibrated on this served model`, `${nText} not calibrated here`, `${nText} not calibrated`] : [`${C.length} calibrated`])
 		.map((x) => `  ${range}${x}`);
 	left.push(th.fg("faint", cut(count.find((x) => visibleWidth(x) <= sl) ?? count.at(-1)!, sl)));
 
 	const c = C[cur], k = Math.max(0, Math.min(c.doses.length - 1, v.dose)), d = c.doses[k];
 	const onDose = v.on.get(c.name);
-	const right = [bold(th, cut(c.title, Math.max(8, sr - 24))) + th.fg("dim", c.layer === null ? " · no layer: /steer refuses it"
-		: ` · pushes at L${c.layer}${v.nLayers ? ` of ${v.nLayers}` : ""}`) + (onDose !== undefined ? th.fg("accent", `  on at ${fmt(onDose)}`) : "")];
+	const right = [bold(th, cut(c.title, Math.max(8, sr - 24))) + th.fg("dim", c.layer === null ? " · no layer: can't steer"
+		: ` · steers at L${c.layer}${v.nLayers ? ` of ${v.nLayers}` : ""}`) + (onDose !== undefined ? th.fg("accent", `  on at ${fmt(onDose)}`) : "")];
 	const desc = c.description ? wrapTextWithAnsi(c.description, sr) : [];
 	right.push(th.fg("dim", desc[0] ?? ""), th.fg("dim", desc.length > 2 ? cut(desc[1] + " " + desc[2], sr) : desc[1] ?? ""));
 	if (c.chat) {      // the dose curve and the dose under the cursor (a concept never chat-tested has none)
@@ -962,7 +1114,7 @@ export function examplesPanel(th: any, ex: Examples, i: number, scroll: number, 
 	if (!t0) return { lines: [th.fg("dim", "no test chats saved for this concept")], maxScroll: 0 };
 	const run = [t0];
 	for (let j = i + 1; j < ex.turns.length && ex.turns[j].conv === t0.conv && ex.turns[j].n > ex.turns[j - 1].n; j++) run.push(ex.turns[j]);
-	const { lw, rw } = columns(w), stacked = steerColumns(w).stacked;
+	const { lw, rw } = halves(w), stacked = steerColumns(w).stacked;
 	const score = (s: Side) => (s.style === null ? "not graded" : `style ${s.style} · sense ${s.sense ?? "–"}`);
 	const plainHead = (t: ExampleTurn) => th.fg("dim", bold(th, "no steering")) + th.fg("faint", "  " + score(t.plain));
 	// Every turn whole: the line each starts on (`starts`), so the heading can say which are in view.
@@ -1003,27 +1155,31 @@ export function examplesPanel(th: any, ex: Examples, i: number, scroll: number, 
  * (a write far above its usual, the largest) and unit (a layer's whole write, or each hyper-connection stream's). */
 export const STREAM_VIEWS = ["spikes (hc)", "largest (hc)", "spikes (layers)", "largest (layers)", "spikes (reads)"] as const;
 export type StreamView = (typeof STREAM_VIEWS)[number];
-/** A remembered view (pi.json), undefined for anything else. */
-export const storedView = (x: unknown): StreamView | undefined => (STREAM_VIEWS.includes(x as StreamView) ? (x as StreamView) : undefined);
 /** The views a model's data allows: spikes (layers) with writes (into `k` streams), the hc views with writes into
  * more than one, largest (layers) with the writes' `shares`, spikes (reads) with reads (from `rk` sources). */
 export const streamViews = (k: number, rk: number, shares: boolean): StreamView[] =>
 	STREAM_VIEWS.filter((v) => (v === "spikes (layers)" ? k > 0 : v === "largest (layers)" ? shares : v === "spikes (reads)" ? rk > 0 : k > 1));
 /** A view's name on a model writing `k` streams and reading `rk` sources: one stream has no hc views, so no
- * "(layers)"; one with reads (Inkling 2) spikes (writes) beside spikes (reads). */
+ * "(layers)"; one with reads (Inkling 2) spikes (raw contribution: CONTRIB_SHORT) beside spikes (reads). */
 export const viewName = (v: StreamView, k: number, rk = 0) =>
-	(k > 1 ? v : rk && v === "spikes (layers)" ? "spikes (writes)" : v.replace(" (layers)", ""));
-/** The large layout's two views side by side, of those the model has (`views`): the `stored` ones where it has them
- * and they differ; else its first (spikes, by stream where it writes several) beside largest (layers), or its next.
- * One view: that one alone. */
-export function streamPair(stored: readonly (StreamView | undefined)[] | undefined, views: StreamView[]): StreamView[] {
+	(k > 1 ? v : rk && v === "spikes (layers)" ? `spikes (${CONTRIB_SHORT})` : v.replace(" (layers)", ""));
+/** The large layout's views side by side, `n` of those the model has (`views`), none twice: the `stored` ones where
+ * it has them; else its first (spikes, by stream where it writes several) beside largest (layers), or its next, then
+ * the rest in their order. One view: that one alone. */
+export function streamPair(stored: readonly (StreamView | undefined)[] | undefined, views: StreamView[], n = 2): StreamView[] {
 	if (views.length < 2) return views.slice(0, 1);
-	const a = viewOf(stored?.[0], views), rest = views.filter((v) => v !== a), b = stored?.[1];
-	return [a, b && rest.includes(b) ? b : rest.includes("largest (layers)") ? "largest (layers)" : rest[0]];
+	const row = [viewOf(stored?.[0], views)];
+	for (let i = 1; i < Math.min(n, views.length); i++) {
+		const rest = views.filter((v) => !row.includes(v)), s = stored?.[i];
+		row.push(s && rest.includes(s) ? s : i === 1 && rest.includes("largest (layers)") ? "largest (layers)" : rest[0]);
+	}
+	return row;
 }
-/** What a view of the pair shows, beside its name. */
+/** What a view of the pair shows, beside its name; PAIR_SHORT where that does not fit (the views under MAP). */
 export const PAIR_NOTE: Record<StreamView, string> = { "spikes (hc)": "a stream far above its usual", "largest (hc)": "each layer's largest stream",
-	"spikes (layers)": "a write far above its usual", "largest (layers)": "how much each layer wrote", "spikes (reads)": "a read far above its usual" };
+	"spikes (layers)": `a ${CONTRIB_SHORT} far above its usual`, "largest (layers)": `each layer's ${CONTRIB_SHORT}`, "spikes (reads)": "a read far above its usual" };
+export const PAIR_SHORT: Record<StreamView, string> = { "spikes (hc)": "far above its usual", "largest (hc)": "each layer's largest",
+	"spikes (layers)": "far above its usual", "largest (layers)": CONTRIB_SHORT, "spikes (reads)": "far above its usual" };
 /** The view drawn: the one stored where the model has it, else the first it has (spikes where it writes). */
 export const viewOf = (stored: StreamView | undefined, views: StreamView[]): StreamView => (stored && views.includes(stored) ? stored : views[0]);
 /** The view after the one drawn (s). */
@@ -1099,7 +1255,7 @@ const LIGHTS = { "spikes (layers)": "wholeStrikes", "spikes (hc)": "strikes", "l
  * read; one stream with reads is a block's sum, Inkling 2's) and what is tracked (viewName; ` · s`, faint, with
  * `swap`: s switches it), and `note` (dim: why it is dark) after them; where all do not fit, "tracking" goes first,
  * then the count, then the note in their place. */
-function streamTitle(th: any, s: { k: number; rk: number }, view: StreamView, w: number, o: { note?: string; focused?: boolean; swap?: boolean }): string {
+function streamTitle(th: PanelTheme, s: { k: number; rk: number }, view: StreamView, w: number, o: { note?: string; focused?: boolean; swap?: boolean }): string {
 	const name = title(th, "RESIDUAL STREAM", !!o.focused), why = o.note ? th.fg("dim", `  ${o.note}`) : "";
 	const has = s.k > 1 ? `${s.k} streams` : view === "spikes (reads)" ? `${s.rk} sources` : s.rk ? "block sum" : "1 stream", v = viewName(view, s.k, s.rk);
 	const all = s.k > 1 ? `hyper-connections: ${s.k} residual streams` : s.rk ? has : "1 residual stream";
@@ -1119,7 +1275,7 @@ function streamTitle(th: any, s: { k: number; rk: number }, view: StreamView, w:
  * first stream's colour, as `spikes (layers)` strikes. `full` (full size): a swatch and a name for each colour
  * in use (hasLegend); the age fading only part way (FULL_FADE). `fog` (1 or 2, the view switch: streamFrames):
  * every layer's lights and key toward the background (SETTLE_FOG) but the deepest `clear` share (0-1) of them. */
-export function streamPanel(th: any, toks: StreamLights[], k: number, s: { L: number; k: number; rk: number }, view: StreamView, w: number, lines: number,
+export function streamPanel(th: PanelTheme, toks: StreamLights[], k: number, s: { L: number; k: number; rk: number }, view: StreamView, w: number, lines: number,
 	o: { note?: string; focused?: boolean; swap?: boolean; full?: boolean; fog?: number; clear?: number } = {}): string[] {
 	// A column a key over the layers spread, `cw` columns: full size, a column a layer where they fit, the rest blank.
 	// Each key's shade by its layer (by its column where several share one).
@@ -1206,5 +1362,3 @@ export function pace(p: Play | undefined, rid: string, newest: number, done: boo
 }
 /** The token the playhead shows. */
 export const playShown = (p: Play) => Math.floor(p.pos);
-
-export type { Grid };

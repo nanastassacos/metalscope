@@ -6,6 +6,7 @@ and its vendored Flash Next, with oMLX's fused router patch on. Tiny random mode
 """
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 
@@ -198,8 +199,9 @@ def test_deepseek_v4_jlens_window_matches_the_full_sequence():
     window = 6
     valid = np.zeros(len(ids), bool)
     valid[len(ids) - window:len(ids) - 1] = True
-    a = fit(model, SpaceTok(), [{"ids": ids, "window": window}], dim_batch=8, log=lambda *_: None)
-    b = fit(model, SpaceTok(), [{"ids": ids, "window": window}], dim_batch=3, log=lambda *_: None)
+    # skip_first 8: the window starts at 14, past them (the default 16 would skip its first two positions)
+    a = fit(model, SpaceTok(), [{"ids": ids, "window": window}], dim_batch=8, skip_first=8, log=lambda *_: None)
+    b = fit(model, SpaceTok(), [{"ids": ids, "window": window}], dim_batch=3, skip_first=8, log=lambda *_: None)
     for layer in (0, 1):
         ref = v4_reference_jacobian(model, ids, layer, valid)
         got = np.array(a.jacobians[layer].astype(mx.float32))
@@ -454,6 +456,31 @@ def test_flash_next_write_norms_read_the_pending_write():
         np.testing.assert_allclose(recs[("resid_write_norm", i)], want, rtol=1e-3, atol=1e-5, err_msg=f"layer {i}")
 
 
+def test_flash_nexts_hyper_connection_returns_the_streams_apply_write_makes():
+    """The qwen4_exp adapter records as a layer's output streams the ones the next layer's first hyper-connection made
+    applying the pending write (its second output): bit for bit apply_write's, on the fused decode and verify kernels
+    (8-bit projections, the row counts of a step) and as a verify forward armed row-exact calls them."""
+    tiny_flash_next()                   # the vendored package on its path
+    from mlx_vlm.models.qwen4_exp import hc_fused, language as L
+    from omlx.patches import qwen35_verify_qmm as Q
+    from metalscope.adapters.qwen4_exp import apply_write
+    cfg = type("Cfg", (), dict(hc_count=4, hidden_size=256, hc_lowrank=64, rms_norm_eps=1e-6))
+    mix = L.Qwen4ExpGatedResidual(cfg)
+    mix.set_dtype(mx.bfloat16)
+    nn.quantize(mix, group_size=64, bits=8)
+    for T in (1, 2, 3, 5, 16):
+        x, branch = (mx.random.normal((1, T, n), key=mx.random.key(T + n)).astype(mx.bfloat16) for n in (1024, 256))
+        write = branch, mx.random.uniform(0, 2, (1, T, 4), key=mx.random.key(T)).astype(mx.bfloat16)
+        assert hc_fused.write_enabled() and hc_fused.compatible(mix, x)
+        for armed in (False, True):
+            Q.set_verify_qmm_armed(armed, row_exact=True)
+            try:
+                read = mix(x, target_verify=armed, write=write)[1]
+            finally:
+                Q.set_verify_qmm_armed(False)
+            assert mx.array_equal(read, apply_write((x, *write))), (T, armed)
+
+
 @pytest.mark.parametrize("build", ["v4", "flash_next"])
 def test_both_lenses_on_hyper_connection_streams(build, monkeypatch):
     """The two models with hyper-connection streams: the J-lens reads the streams (J: D x hc*D), the logit lens the
@@ -470,8 +497,8 @@ def test_both_lenses_on_hyper_connection_streams(build, monkeypatch):
 
     def run(rows, toks):
         monkeypatch.setattr(C, "LENS_BATCH_ROWS", rows)
-        s = CaptureSession(CaptureConfig(router=True, residual_norm=False, logit_lens_topk=10, lens_every=1,
-                                         jlens=J, jlens_topk=10, lens_tail=6))
+        s = CaptureSession(CaptureConfig(router=True, residual_norm=False, logit_lens_topk=10, jlens=J, jlens_topk=10,
+                                         lens_tail=6))
         install(s, model)
         model(toks)
         mx.eval(s.pending_arrays())
@@ -586,7 +613,8 @@ def test_flash_next_row_exact_window_selects_each_rows_keys_as_its_decode_step(m
                                        atol=1e-3, err_msg=f"layer {l} row {r}")
 
 
-@pytest.mark.parametrize("gone", ["_pooled_selection_mask", "decode_block_selection_tokens", "pooled_indexer_keys"])
+@pytest.mark.parametrize("gone", ["_pooled_selection_mask", "decode_block_selection_tokens", "pooled_indexer_keys",
+                                  "batched_causal_block_selection"])
 def test_flash_next_records_no_attention_when_its_qsa_lacks_a_piece_the_capture_reads(monkeypatch, caplog, gone):
     """The QSA selection the attention capture repeats reads Flash Next's private pieces (adapters/qwen4_exp._qsa_select):
     one an oMLX update renamed leaves the model without attention, said once at install, not a hook failure on every
@@ -599,8 +627,8 @@ def test_flash_next_records_no_attention_when_its_qsa_lacks_a_piece_the_capture_
     session.close()
     ix = next(l.self_attn.indexer for l in text_model(model).layers if "self_attn" in l)
     lang = sys.modules[type(ix).__module__]
-    owner = {"_pooled_selection_mask": type(ix), "pooled_indexer_keys": lang._QSAIndexerCache,
-             "decode_block_selection_tokens": sys.modules[type(ix).__module__.rsplit(".", 1)[0] + ".qsa_fast"]}[gone]
+    qsa = sys.modules[type(ix).__module__.rsplit(".", 1)[0] + ".qsa_fast"]
+    owner = {"_pooled_selection_mask": type(ix), "pooled_indexer_keys": lang._QSAIndexerCache}.get(gone, qsa)
     monkeypatch.delattr(owner, gone)
     assert qwen4_exp._qsa_missing(text_model(model)) == [gone]
     session = CaptureSession(CaptureConfig(logits_topk=5, attn=4))

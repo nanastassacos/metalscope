@@ -1,5 +1,5 @@
-"""Adapter for Inkling 2 (``inkling2``, looped ``inkling2_loop``) as oMLX >= 0.8.3 vendors it (omlx/patches/inkling2;
-an older oMLX's is refused: ``matches``). docs/measurements.md has what was measured with it.
+"""Adapter for Inkling 2 (``inkling2``, looped ``inkling2_loop``) as oMLX vendors it (omlx/patches/inkling2).
+docs/backends.md has what was measured with it.
 
 What differs from a conventional decoder:
 
@@ -17,8 +17,8 @@ What differs from a conventional decoder:
 * Decode and verify steps (up to 16 tokens) run a layer's second half, the MoE included, as one ``mx.compile``d call
   (row-exact MTP verify rows: a compiled call of their own, ``_post_exact``), inside which a hook runs only while the
   call is traced. While a session records, that half runs uncompiled (``_eager_while_recording``), so the router hook
-  sees each call (oMLX 0.8.4: the half's ``_post_attn`` runs the hooks, the MoE and its input's mix being fused).
-* LoopCD (oMLX 0.8.4, off by default): after the schedule the layers past the loop run again from the first pass's
+  sees each call (the half's ``_post_attn`` runs the hooks, the MoE and its input's mix being fused).
+* LoopCD (off by default): after the schedule the layers past the loop run again from the first pass's
   output, for the logits' contrast. Those calls are counted and named no visit (``_Visits``): not recorded, not steered.
 
 A J-lens fit runs the model's loop itself (``differentiable``): a visit's cache is ``visit_caches``'s (a sliding visit
@@ -33,13 +33,13 @@ first visit (0), whose sum every pass restarts from, or the first visit of the l
 answer (engines/mlx.py) opens the reply's answer channel after the prompt (``ANSWER_MARKS``): the template has no
 switch for thinking.
 
-A word (its lens direction) changes one token only, the dock's edit, as on every model (steer.WORD_EDIT_ONLY). The
+A word (its lens direction) changes one token only, top's edit, as on every model (steer.WORD_EDIT_ONLY). The
 edit acts on the running sum ``h`` alone, at the visit (``visit_counter``: the steer session's own ``_Visits``). A
 word's vector at a visit is its lens direction cut to the sum's columns of the state (``lens_columns``), made unit; a
 removal projects it out over the last block's fitted visits (``edit_band``: 42-46 on the Mini), a swap pushes the new
 word at the band's middle.
 
-Measured on Inkling 2 Mini (2026-11-22) and not in docs/measurements.md:
+Measured on Inkling 2 Mini (2026-11-22) and not in docs/backends.md:
 * What the lenses read (6 fit prompts, 135 held-out positions, the model's own next token in the lens's top 10 / top
   1, mean over the 48 visits, the first block still read): the logit lens on ``h`` alone 0.314 / 0.140, on the head's
   mix 0.363 / 0.190; a J-lens on ``h`` alone 0.141 / 0.081, on the blocks and ``h`` 0.293 / 0.146, on the whole state
@@ -82,18 +82,8 @@ MODEL_TYPES = ("inkling2", "inkling2_loop")
 ANSWER_MARKS = ("<|message_model|><|content_text|>", "<|end_message|>")
 
 
-def matches(model: nn.Module) -> bool:
-    """Inkling 2's text model. ValueError on an older oMLX's (no ``visit_caches``: a cache entry a visit), which every
-    adapter call would read wrong, generic's too."""
-    try:
-        inner = generic.text_model(model)
-    except ValueError:
-        return False
-    if routing._cls(inner).__name__ != "Inkling2TextModel":
-        return False
-    if not hasattr(inner, "visit_caches"):
-        raise ValueError("Inkling 2 needs oMLX 0.8.3 or newer")
-    return True
+def matches(inner: nn.Module) -> bool:
+    return routing._cls(inner).__name__ == "Inkling2TextModel"
 
 
 def layer_count(model: nn.Module) -> int:
@@ -101,11 +91,8 @@ def layer_count(model: nn.Module) -> int:
 
 
 def _top(model: nn.Module):
-    """The Inkling 2 model (it owns ``logits_from_hidden``): the one served, or the one oMLX's VLM adapter wraps."""
-    for m in (model, getattr(model, "_vlm_model", None)):
-        if callable(getattr(m, "logits_from_hidden", None)):
-            return m
-    raise ValueError("no Inkling 2 output head (logits_from_hidden)")
+    """The Inkling 2 model (it owns ``logits_from_hidden``)."""
+    return generic.head_owner(model, lambda m: hasattr(m, "logits_from_hidden"))
 
 
 def readout(model: nn.Module):
@@ -135,7 +122,8 @@ def lens_columns(model: nn.Module) -> Callable[[int, int], slice]:
 
     def cut(v: int, width: int) -> slice:
         if int(width) != n[v] * H:
-            raise ValueError(f"this lens is not as wide as the model's state at visit {v}: fit it again (/jlens learn)")
+            raise ValueError(f"this lens is not as wide as the model's state at visit {v}: fit it again "
+                             "(metalscope jlens learn)")
         return slice(src[v] * H, (src[v] + 1) * H)
     return cut
 
@@ -143,7 +131,7 @@ def lens_columns(model: nn.Module) -> Callable[[int, int], slice]:
 def edit_band(model: nn.Module) -> tuple[int, int]:
     """The visits the word edit removes over: the last block's fitted ones (the last visit has no lens), 42-46 of 48
     on the Mini, where a removal from the sum changed the top word in 74% and kept 4.0 of the next 5 candidates (the
-    workspace band 18-44: 62%; docs/measurements.md)."""
+    workspace band 18-44: 62%; docs/backends.md)."""
     inner = generic.text_model(model)
     n, k = len(inner._schedule), int(inner.args.n_layers_per_attn_res_block)
     return n - k, n - 2
@@ -243,16 +231,16 @@ class _Visits:
 
 
 def _visits(inner: nn.Module) -> _Visits:
-    """The text model's visits, LoopCD's after them (oMLX 0.8.4's ``_reference_visits``; none when it is off)."""
-    return _Visits(inner._schedule, getattr(inner, "_reference_visits", ()))
+    """The text model's visits, LoopCD's after them (``_reference_visits``; none when it is off)."""
+    return _Visits(inner._schedule, inner._reference_visits)
 
 
 def _eager_while_recording(session: CaptureSession, layer: nn.Module) -> None:
-    """``layer``'s compiled second halves (``_post_compiled``, and ``_post_exact`` on row-exact verify rows) run as plain
-    ``_post`` while ``session`` records, so the MoE hook inside runs on every call (``_post`` reads the row-exact flag
-    as it runs: the same arithmetic); untraced forwards keep the compiled ones. Put back when the session closes.
+    """``layer``'s compiled second halves (``_post_compiled``, and ``_post_exact`` on row-exact verify rows) run as
+    plain ``_post`` while ``session`` records, so the MoE hook inside runs on every call (``_post`` reads the row-exact
+    flag as it runs: the same arithmetic); untraced forwards keep the compiled ones. Put back when the session closes.
 
-    oMLX 0.8.4's half calls neither the MoE block nor ``mlp_input`` (a fused kernel mixes and norms the MoE's input) but
+    The half calls neither the MoE block nor ``mlp_input`` (a fused kernel mixes and norms the MoE's input) but
     ``_post_attn``, which returns the sum the mix read and the MoE's input, with the float32 copy the router reads when
     the kernel gave one (the rounded input's, cast: the kernel only saves the cast). While recording, ``_post_attn``
     runs both modules' hooks on those, as their calls would."""
@@ -262,8 +250,6 @@ def _eager_while_recording(session: CaptureSession, layer: nn.Module) -> None:
         setattr(layer, name, lambda *a, c=compiled: plain._post(*a) if session.active else c(*a))
         session.on_close(lambda name=name, c=compiled: setattr(layer, name, c))
     cls = routing._cls(layer)
-    if not hasattr(cls, "_post_attn"):
-        return
     mlp, mix, mod = layer["mlp"], layer["mlp_input"], sys.modules[cls.__module__]
 
     def post_attn(out, gate, h, mlp_blocks, *a):
@@ -281,7 +267,7 @@ class _Reads:
     mixes (``AttnResQuery``) that feed the visit's attention and its MLP, the mean over those of its queries that read
     the visit's sources (at a block's first layer the attention's alone: its MLP reads one source more, the block it
     just finished; at layer 0, which has no attention mix, the MLP's), slot j the j-th finished block (0 the
-    embedding's; 0 where not finished yet) and slot K - 1 the running sum (K: 5 on the Mini). As the dock's design was
+    embedding's; 0 where not finished yet) and slot K - 1 the running sum (K: 5 on the Mini). As top's design was
     measured offline.
 
     The attention's mix runs inside the layer's compiled first half, where no hook runs: its shares are worked out here
@@ -406,8 +392,8 @@ def install(session: CaptureSession, model: nn.Module) -> None:
 
 
 class _PlainMx:
-    """``mlx.core`` as oMLX's kernels.py (and its other modules with kernels) sees it during a fit: a default device that
-    is not the GPU, so each of its Metal kernels (no gradients) takes its own plain-MLX path. Everything else is
+    """``mlx.core`` as oMLX's kernels.py (and its other modules with kernels) sees it during a fit: a default device
+    that is not the GPU, so each of its Metal kernels (no gradients) takes its own plain-MLX path. Everything else is
     mlx.core's."""
 
     def __getattr__(self, name):
@@ -417,23 +403,23 @@ class _PlainMx:
         return mx.cpu
 
 
-# model.py's modules with Metal kernels a fit reaches, each kernel behind a default-device check: kernels.py, and from
-# oMLX 0.8.4 the long attention's and the experts'.
+# model.py's modules with Metal kernels a fit reaches, each kernel behind a default-device check: kernels.py,
+# the long attention's and the experts'.
 _KERNEL_MODULES = ("kernels", "fused", "verify_experts", "expert_mma")
 
 
 @contextmanager
 def _fit_paths(mod, unit_rms=None):
-    """oMLX's Inkling 2 (``mod``: its model.py) on the paths a fit takes, inside the block: each Metal kernel's plain-MLX
-    one (no kernel has gradients: its module, model.py too for its own expert kernel, sees ``_PlainMx``; oMLX 0.8.4's
-    NAX banded attention, which asks no device, off), the layers' halves uncompiled, the experts looked up by MLX's own ``gather_qmm`` (a copy oMLX's engine
-    loaded has it rerouted to a Metal kernel) and, given, ``unit_rms`` as the model's."""
+    """oMLX's Inkling 2 (``mod``: its model.py) on the paths a fit takes, inside the block: each Metal kernel's
+    plain-MLX one (no kernel has gradients: its module, model.py too for its own expert kernel, sees ``_PlainMx``; the
+    NAX banded attention, which asks no device, off), the layers' halves uncompiled, the experts looked up by
+    MLX's own ``gather_qmm`` (a copy oMLX's engine loaded has it rerouted to a Metal kernel) and, given, ``unit_rms`` as
+    the model's."""
     lookup = sys.modules.get("omlx.patches.m5_gather_qmm")       # its reroute asks _nax_host (None: not asked yet)
-    swaps = [(m, "mx", _PlainMx()) for m in [mod, *(getattr(mod, k) for k in _KERNEL_MODULES if hasattr(mod, k))]]
+    swaps = [(m, "mx", _PlainMx()) for m in [mod, *(getattr(mod, k) for k in _KERNEL_MODULES)]]
     swaps += [(mod, "_COMPILED_MAX_TOKENS", 0)] + ([(mod, "_unit_rms", unit_rms)] if unit_rms else [])
     swaps += [(lookup, "_nax_host", False)] if lookup is not None else []
-    if hasattr(mod.kernels, "nax_attention"):
-        swaps.append((mod.kernels, "nax_attention", SimpleNamespace(nax_banded_sink_attention=lambda *_a, **_k: None)))
+    swaps.append((mod.kernels, "nax_attention", SimpleNamespace(nax_banded_sink_attention=lambda *_a, **_k: None)))
     was = [(obj, name, getattr(obj, name, None)) for obj, name, _ in swaps]
     for obj, name, value in swaps:
         setattr(obj, name, value)

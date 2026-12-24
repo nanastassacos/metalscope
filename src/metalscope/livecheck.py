@@ -1,16 +1,15 @@
 """``metalscope doctor --live``: a served model end to end, on each backend that serves one.
 
-Short completions of one prompt, traced under the client ``doctor`` with the live feed asked for what the dock asks
-for (routing, the lens top 10s, the layer writes): plain, then steered by one of the model's concepts, then the plain
-reply edited at one token (``X-Scope-Edit``, a word removed there over the server's ``edit_band``) where the server
-lists ``edit_at``, and the plain reply's n-gram lookup measured (the tokens it helped most) where it lists ``lookup``.
-They show the trace saved whole (no ``meta.partial``), what the dock draws from it (both lenses' rows, the MAP's
-per-token probabilities, the expert routing on the feed and from the saved trace, RESIDUAL STREAM's layer writes),
-LENS's steps and the EXPERTS pages' tally routes, every steer applied (not FAILED or PARTIAL), and the edit's one
-stream and two traces. These are the parts an engine update breaks first, oMLX's patched internals or a hosted
-engine's capture (ds4, llama-server),
-so this is the check after either moves (docs/backends.md, "Updating the engines"). Each backend ends with a summary
-line; two backends add a feature-by-engine table.
+Short completions of one prompt, traced under the client ``doctor`` with the live feed asked for what top asks for
+(routing, the lens top 10s, the raw layer contributions): plain, then steered by one of the model's concepts, then the
+plain reply edited at one token (``X-Scope-Edit``, a word removed there over the server's ``edit_band``) where the
+server lists ``edit_at``, and the plain reply's n-gram lookup measured (the tokens it helped most) where it lists
+``lookup``. They show the trace saved whole (no ``meta.partial``), what top draws from it (both lenses' rows, the MAP's
+per-token probabilities, the expert routing on the feed and from the saved trace, RESIDUAL STREAM's raw layer
+contributions), LENS's steps and the EXPERTS pages' tally routes, every steer applied (not FAILED or PARTIAL), and the
+edit's one stream and two traces. These are the parts an engine update breaks first, oMLX's patched internals or a
+hosted engine's capture (ds4, llama-server), so this is the check after either moves (docs/backends.md, "Updating the
+engines"). Each backend ends with a summary line; two backends add a feature-by-engine table.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ DOSE = 0.3          # a concept without a chat calibration: a dose that changes 
 WORDS = ("tiger", "lion", "Asia", "Africa", "America", "jaguar")   # one-token words with vectors here already
 EDIT_AT = 8         # the plain reply's token the edit answers again from
 FEATURES = ("traced reply", "live feed", "trace saved", "lens rows", "token probabilities", "expert routing",
-            "residual stream", "lens layers", "experts pages", "concept steer", "one-token edit", "lookup")
+            "residual stream", "lens layers", "EXPERTS' pages", "concept steer", "word edit", "lookup")
 
 
 def pick_concept(concepts: dict) -> Optional[tuple[str, int, float]]:
@@ -53,9 +52,9 @@ def pick_concept(concepts: dict) -> Optional[tuple[str, int, float]]:
 
 
 def pick_words(have: dict, n: int = 2) -> list[str]:
-    """The ``n`` words to edit by (the first; the second a spare), from ``have`` (word: its vector.json, None without a vector, False for a
-    concept's name): one-token vectors first, then words with none (made then), in order; a word cut to its first
-    token (``cut``) or a concept is passed over."""
+    """The ``n`` words to edit by (the first; the second a spare), from ``have`` (word: its vector.json, None without
+    a vector, False for a concept's name): one-token vectors first, then words with none (made then), in order; a word
+    cut to its first token (``cut``) or a concept is passed over."""
     ready = [w for w, m in have.items() if isinstance(m, dict) and not m.get("cut")]
     return (ready + [w for w, m in have.items() if m is None])[:n]
 
@@ -105,7 +104,7 @@ def trace_meta(entry: dict) -> dict:
 
 def edit_steer(pick: Optional[tuple], words: list, band) -> Optional[str]:
     """The steer the live check and bench edit with: the first word removed over the server's edit band (``band``,
-    /scope/api/lens/layers' ``edit_band``, as the dock reads it) where a word vector is, else ``pick``'s concept
+    /scope/api/lens/layers' ``edit_band``, as top reads it) where a word vector is, else ``pick``'s concept
     (pick_concept) at its dose; None with neither."""
     if words and band:
         return f"remove~{words[0]}/{band[0]}-{band[1]}"
@@ -126,13 +125,14 @@ def restore(set_step, was, log) -> dict:
         except client.ServerError as exc:
             why = str(exc)
             break
-    log("  " + config.mark("warn", f"could not put the lens back to {config.lens_name(was)} ({why}): set it with - + in the dock's LENS"))
+    log("  " + config.mark("warn", f"could not put the lens back to {config.lens_name(was)} ({why}): "
+                                   "set it with - + in the board's LENS"))
     return dict(lens_step=f"not put back to {config.lens_name(was)} ({why})")
 
 
 def _bare(s: str) -> str:
     """A reply's text with no whitespace or thinking markers: a chat stream drops those the raw tokens have."""
-    return re.sub(r"\s+|</?think>", "", s)
+    return re.sub(r"\s+|" + "|".join(re.escape(m) for pair in config.THINK_MARKS for m in pair), "", s)
 
 
 def check(server: client.Client, log=print, found: Optional[dict] = None) -> bool:
@@ -185,7 +185,7 @@ def check(server: client.Client, log=print, found: Optional[dict] = None) -> boo
         try:
             plain = srv.complete(model, PROMPT, "", MAX_TOKENS, timeout=300, temperature=0.0)
         except client.ServerError as exc:
-            say(False, f"a traced completion failed: {exc}", "traced reply")
+            say(False, f"a traced reply failed: {exc}", "traced reply")
             return False
         say(bool(plain["text"]), f"traced reply in {plain['seconds']}s: {plain['text'][:60]!r}", "traced reply")
         evs, n = plain["events"], len(plain["tok_text"])
@@ -198,7 +198,7 @@ def check(server: client.Client, log=print, found: Optional[dict] = None) -> boo
             say(not partial, f"trace {entry['id']} saved" + (f", partial: {'; '.join(partial)}" if partial else ""),
                 "trace saved")
 
-        # What the dock draws: both lenses' rows and top 10s, the MAP's probabilities, the routing (feed and trace).
+        # What top draws: both lenses' rows and top 10s, the MAP's probabilities, the routing (feed and trace).
         jlens = any(e.get("lens_by") == "jlens" for e in evs)
         if lensless:
             say(None, "this server reads no lens: the lens rows not checked", "lens rows")
@@ -224,7 +224,7 @@ def check(server: client.Client, log=print, found: Optional[dict] = None) -> boo
             lens = say(False, f"lens layers: {exc}", "lens layers") or {}
         steps, band = lens.get("steps") or [], lens.get("edit_band")
         if lensless:
-            say(None, "this server reads no lens: LENS's steps not checked", "lens layers")
+            say(None, "this server reads no lens: the lens sizes not checked", "lens layers")
         if steps:
             sizes = ", ".join(f"{s.get('name')} {s.get('n')}" for s in steps)
             say(all(s.get("layers") for s in steps), f"lens layers: {sizes}", "lens layers")
@@ -247,7 +247,7 @@ def check(server: client.Client, log=print, found: Optional[dict] = None) -> boo
         words = word_vectors(server, model, say, jlens)
         edit = edit_steer(pick, words, band)
         if "edit_at" not in server.caps():
-            say(None, "the server lists no edit_at: the one-token edit not checked", "one-token edit")
+            say(None, "the server lists no edit_at: the word edit not checked", "word edit")
         elif entry is not None and edit and n > 2:
             _edit(server, model, plain, entry, edit, say, edit.startswith("remove~") and words[0])
     finally:
@@ -258,7 +258,7 @@ def check(server: client.Client, log=print, found: Optional[dict] = None) -> boo
 
 
 def _routing(server, evs: list, entry: Optional[dict], say) -> int:
-    """The routing on the feed and from the saved trace (/scope/api/traces/ID/routing, the dock's after a reply);
+    """The routing on the feed and from the saved trace (/scope/api/traces/ID/routing, top's after a reply);
     its MoE layers, 0 for a dense model."""
     live = sum(1 for e in evs if e.get("experts"))
     try:
@@ -267,19 +267,19 @@ def _routing(server, evs: list, entry: Optional[dict], say) -> int:
         return say(False, f"routing from the saved trace: {exc}", "expert routing") or 0
     L, k, m = r.get("L") or 0, r.get("k") or 0, r.get("n") or 0
     if not L and not live:
-        return say(None, "no expert routing (a dense model, or a server that reads none): routing and the EXPERTS "
+        return say(None, "no expert routing (a dense model, or a server that reads none): routing and EXPERTS' "
                    "pages not checked", "expert routing") or 0
     whole = m > 0 and len(base64.b64decode(r.get("ids") or "")) == m * L * k * 2
-    # A token the feed sent without routing is not a failure: the dock reads its routing from the trace.
+    # A token the feed sent without routing is not a failure: top reads its routing from the trace.
     say(live > 0 and whole, f"routing on {live}/{len(evs)} tokens of the feed; {m} tokens x {L} layers x top "
         f"{k} from the saved trace", "expert routing")
     return L
 
 
 def _stream(evs: list, entry: Optional[dict], say) -> None:
-    """RESIDUAL STREAM's feed: each layer's writes on every token in one shape, the layers' shares beside them on every
-    token or on none (a model with reads has none). Not checked where neither the feed nor the saved trace has
-    writes."""
+    """RESIDUAL STREAM's feed: each layer's raw layer contribution (``writes``) on every token in one shape, the
+    layers' shares beside them on every token or on none (a model with reads has none). Not checked where neither the
+    feed nor the saved trace has them."""
     live = [e for e in evs if e.get("writes")]
     try:
         with zipfile.ZipFile(Path(entry["path"]) / "arrays.npz") as z:
@@ -287,14 +287,15 @@ def _stream(evs: list, entry: Optional[dict], say) -> None:
     except (TypeError, KeyError, OSError, zipfile.BadZipFile):
         saved = False
     if not saved and not live:
-        return say(None, "no layer writes (a model that records none): RESIDUAL STREAM not checked", "residual stream")
+        return say(None, f"no {config.CONTRIBUTION}s (a model that records none): RESIDUAL STREAM not checked",
+                   "residual stream")
     shapes = {(len(e["writes"]), e.get("write_k") or 0, len(e.get("shares") or ())) for e in live}
     w, k, s = next(iter(shapes)) if shapes else (0, 0, 0)
     L = w // k if k else 0
     shape = f"in {len(shapes)} shapes" if len(shapes) > 1 else \
         f"({L} layers x {k} streams), " + ("shares beside them" if s else "no shares (no layers view)")
     say(len(live) == len(evs) and len(shapes) == 1 and L > 0 and s in (0, L),
-        f"layer writes on {len(live)}/{len(evs)} tokens of the feed {shape}", "residual stream")
+        f"{config.CONTRIBUTION}s on {len(live)}/{len(evs)} tokens of the feed {shape}", "residual stream")
 
 
 def _experts(server, q: str, L: int, say) -> None:
@@ -303,14 +304,14 @@ def _experts(server, q: str, L: int, say) -> None:
     try:
         sp = server.get(f"/scope/api/experts/specialists?layer={layer}&model={q}")
         if not sp.get("experts"):
-            return say(None, f"no expert tally at layer {layer} yet: the EXPERTS pages not checked", "experts pages")
+            return say(None, f"no expert tally at layer {layer} yet: EXPERTS' pages not checked", "EXPERTS' pages")
         e = sp["experts"][0]["e"]
         one = server.get(f"/scope/api/experts/expert?layer={layer}&e={e}&model={q}")
     except client.ServerError as exc:
-        return say(False, f"the experts routes: {exc}", "experts pages")
+        return say(False, f"the experts routes: {exc}", "EXPERTS' pages")
     top = [t[0] for t in one.get("top") or []][:3]
     say(bool(one.get("n")) and bool(top), f"experts at layer {layer}: {len(sp['experts'])} specialists over "
-        f"{sp.get('tokens')} tokens; expert {e}: {one.get('n')} tokens, top {top}", "experts pages")
+        f"{sp.get('tokens')} tokens; expert {e}: {one.get('n')} tokens, top {top}", "EXPERTS' pages")
 
 
 def _lookup(server, entry: Optional[dict], say, log) -> None:
@@ -336,8 +337,8 @@ def _lookup(server, entry: Optional[dict], say, log) -> None:
 
 def word_vectors(server, model: str, say, jlens: bool) -> list[str]:
     """One-token words with vectors for the one-token edit (WORDS; pick_words), made by /scope/api/steer/words when
-    missing, as the dock's edit makes them; none without a J-lens (``jlens``), which a word vector needs."""
-    feature = "one-token edit"
+    missing, as top's edit makes them; none without a J-lens (``jlens``), which a word vector needs."""
+    feature = "word edit"
     if not jlens:
         say(None, "no J-lens on this model: no word to edit with", feature)
         return []
@@ -346,21 +347,22 @@ def word_vectors(server, model: str, say, jlens: bool) -> list[str]:
     words = pick_words(have)
     for w in [w for w in words if have[w] is None]:
         try:
-            made = server.post("/scope/api/steer/words", dict(model=model, name=w, words=[w]))
-        except client.ServerError as exc:
-            say(False, f"a word vector for {w} could not be made: {exc}", feature)
+            server.post("/scope/api/steer/words", dict(model=model, name=w, words=[w]))
+        except client.ServerError as exc:                 # a word of more than one token: a 400, that word not used
+            if exc.status == 400 and "more than one token" in (exc.detail or ""):
+                say(None, f"no word vector for {w}: more than one token, not used")
+            else:
+                say(False, f"a word vector for {w} could not be made: {exc}", feature)
             words.remove(w)
             continue
-        say(None, f"made a word vector for {w}" + (": more than one token, not used" if made.get("cut") else ""))
-        if made.get("cut"):
-            words.remove(w)
+        say(None, f"made a word vector for {w}")
     if not words:
         say(None, "no one-token word vector: no word to edit with", feature)
     return words
 
 
 def _edit(server, model: str, plain: dict, entry: dict, steer: str, say, word=None) -> None:
-    """The plain reply answered again from token ``at`` with ``steer`` there only, as the dock's word edit sends it
+    """The plain reply answered again from token ``at`` with ``steer`` there only, as top's word edit sends it
     (at the removed ``word`` where the reply says it, else EDIT_AT): one chat stream whose text keeps the reply's up
     to ``at``, and two traces saved naming the edit."""
     toks = plain["tok_text"]
@@ -372,11 +374,12 @@ def _edit(server, model: str, plain: dict, entry: dict, steer: str, say, word=No
     t = time.time()
     try:
         text = server.request("POST", "/v1/chat/completions", body, timeout=300, as_text=True, headers={
-            config.HEADER: "on", config.CLIENT_HEADER: CLIENT, config.EDIT_HEADER: f"{rid}@{at} {steer}"})
+            config.HEADER: "on", config.CLIENT_HEADER: CLIENT, config.EDIT_HEADER: f"{rid}@{at} {steer}",
+            config.STEER_HEADER: ""})           # the rest unsteered, whatever standing steer the model has
     except client.ServerError as exc:
         if exc.status == 400 and "cannot edit this model" in (exc.detail or ""):     # omlx/patches.py NO_EDIT
-            return say(None, f"the edit: {exc.detail}", "one-token edit")
-        return say(False, f"the edit at token {at} ({steer}): {exc}", "one-token edit")
+            return say(None, f"the edit: {exc.detail}", "word edit")
+        return say(False, f"the edit at token {at} ({steer}): {exc}", "word edit")
     evs = [json.loads(x[5:]) for x in text.splitlines() if x.startswith("data:") and x[5:].strip().startswith("{")]
     said = "".join(v for e in evs for c in e.get("choices") or [] for k, v in (c.get("delta") or {}).items()
                    if k in ("reasoning_content", "content"))
@@ -384,12 +387,12 @@ def _edit(server, model: str, plain: dict, entry: dict, steer: str, say, word=No
     kept = "".join(toks[:at])
     same = _bare(said).startswith(_bare(kept))
     say(one and same, f"edit at token {at} ({steer}): {'one stream' if one else 'not one stream'}, the text before "
-        + ("it kept" if same else f"it changed: {said[:60]!r} for {kept!r}"), "one-token edit")
+        + ("it kept" if same else f"it changed: {said[:60]!r} for {kept!r}"), "word edit")
     saved = [e for e in saved_traces(t, model, 2) if trace_meta(e).get("edit")]
     a = next((m for m in map(trace_meta, saved) if (m.get("edit") or {}).get("of") == rid), {})
     ids = a.get("tokens") == (orig.get("tokens") or [])[:orig.get("prompt_len", 0) + at]
     say(len(saved) == 2 and (a.get("edit") or {}).get("at") == at and ids, f"{len(saved)} traces saved naming the "
-        f"edit; the reply's ids before it {'kept' if ids else 'differ'}", "one-token edit")
+        f"edit; the reply's ids before it {'kept' if ids else 'differ'}", "word edit")
     was, now = toks[at], a.get("last_token_text")
     say(None, f"token {at}: {was!r} " + (f"became {now!r}" if now != was else "unchanged"))
 

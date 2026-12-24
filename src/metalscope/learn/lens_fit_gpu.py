@@ -1,4 +1,4 @@
-"""The GPU half of ``/jlens learn``: fit a Jacobian lens for the served model on its own copy, window by window,
+"""The GPU half of ``jlens learn``: fit a Jacobian lens for the served model on its own copy, window by window,
 until a deadline.
 
 Run as a child of the lens-learn job (``lens_job.LensLearnJob``), which holds the GPU lock and passes it down, as
@@ -17,7 +17,7 @@ Run as a child of the lens-learn job (``lens_job.LensLearnJob``), which holds th
 
 The lens goes to ``<home>/models/<checkpoint>/lenses/<model>-learned-<date>/``, never into a lens the checkpoint
 chose: its lens.json names the checkpoint (and ``learned_for``, the served model fitted on). The checkpoint reads it
-once ``/jlens use`` chooses it (``jlens.use``), or with no choice recorded while it is the checkpoint's only lens.
+once ``jlens use`` chooses it (``jlens.use``), or with no choice recorded while it is the checkpoint's only lens.
 
 Model-specific setup: the adapter's ``fit_setup`` after the load (Flash Next: oMLX's fast kernels off) and
 ``jfit.no_index_gradients`` (routing indices). The model runs in training mode while fitting (jfit) and in eval
@@ -35,10 +35,16 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from .. import config, gpulock, models
-from ..adapters import fit_setup, layer_count, lens_sources
+import mlx.core as mx
+import numpy as np
+
+from .. import config, gpulock, jlens, models
+from ..adapters import fit_setup, install, layer_count, lens_sources
+from ..capture import CaptureSession
+from ..config import CaptureConfig
 from ..engines.mlx import load_model
-from ..jlens import corpus as LC
+from ..jlens import SKIP_FIRST_N_POSITIONS as SKIP, corpus as LC, fit as jfit
+from ..jlens.fit import cache_arrays, make_cache
 from .gpu import child, child_parser, emit, log
 from .state import span
 
@@ -86,9 +92,8 @@ def fit_dir(model_name: str, corpus_id: str) -> Path:
 
 def lens_target(model_name: str, previous: Optional[str], fit_id: str, today: Optional[dt.date] = None) -> str:
     """The lens directory a fit exports to: the one it exported to before (a resumed fit keeps its lens) unless that
-    one is now chosen (``/jlens use`` made it the checkpoint's choice) or is not this fit's; else
+    one is now chosen (``jlens use`` made it the checkpoint's choice) or is not this fit's; else
     ``<model>-learned-<date>``, with -2, -3.. when that is taken. Never a lens the checkpoint chose."""
-    from .. import jlens
     if previous:
         d = jlens.lenses_dir(model_name) / previous
         if not d.exists() or (jlens.lens_meta(d).get("fit") == fit_id and not jlens.in_use(previous, model_name)):
@@ -192,17 +197,10 @@ def fit_estimate(path: Optional[str]) -> Optional[dict]:
 
 # ---------------------------------------------------------------- held-out scoring
 
-def heldout_scores(model, tok, prompts: list[dict], jacobians, layers: list[int]) -> dict:
+def heldout_scores(model, prompts: list[dict], jacobians, layers: list[int]) -> dict:
     """``{"layers": {layer: {"top1", "hit10"}}, "kinds": {kind: {layer: hit10}}}`` over the held-out windows: how
     often the model's own next token is the lens's top word (top1) or in its top 10 (hit10), for the J-lens
     (``jacobians``) or, None, the logit lens. A deep window's prefix runs first, uncaptured."""
-    import mlx.core as mx
-    import numpy as np
-    from ..adapters import install
-    from ..capture import CaptureSession
-    from ..config import CaptureConfig
-    from ..jlens.fit import _arrays, _make_cache
-    from ..jlens import SKIP_FIRST_N_POSITIONS as SKIP
     if jacobians is not None:
         cfg = CaptureConfig(residual_norm=False, logits_topk=1, jlens=jacobians, jlens_topk=10, jlens_layers=layers)
         kind = "jlens_ids"
@@ -216,11 +214,12 @@ def heldout_scores(model, tok, prompts: list[dict], jacobians, layers: list[int]
     try:
         for p in prompts:
             ids = list(p["ids"])
-            w0, skip = (len(ids) - int(p["window"]), 0) if p.get("window") else (0, SKIP)
-            cache = _make_cache(model)
+            w0 = len(ids) - int(p["window"]) if p.get("window") else 0
+            skip = max(0, SKIP - w0)      # the sink positions are the sequence's first, a shallow window's too (jfit.fit)
+            cache = make_cache(model)
             for a in range(0, w0, 1024):
                 model(mx.array([ids[a:min(w0, a + 1024)]]), cache=cache)
-                mx.eval(_arrays([c.state for c in cache]))
+                mx.eval(cache_arrays([c.state for c in cache]))
             session = CaptureSession(cfg)
             install(session, model)
             try:
@@ -248,7 +247,6 @@ def heldout_scores(model, tok, prompts: list[dict], jacobians, layers: list[int]
 
 def band(scores: dict, layers: list[int]) -> dict:
     """The workspace band's mean top1 and hit10, and hit10 per kind of window."""
-    import numpy as np
     q = scores["layers"]
     ls = [l for l in layers if l in q]
     return dict(top1=round(float(np.mean([q[l]["top1"] for l in ls])), 4), hit10=round(float(np.mean([q[l]["hit10"] for l in ls])), 4),
@@ -257,7 +255,7 @@ def band(scores: dict, layers: list[int]) -> dict:
 
 # ---------------------------------------------------------------- the batch
 
-def pick_batch(model, tok, prompt: dict, cap_gb: float, max_seq_len: int, sizes=GROW, window_gb: float = 0.0,
+def pick_batch(model, tok, prompt: dict, cap_gb: float, max_seq_len: int, window_gb: float = 0.0,
                source_layers: Optional[list[int]] = None) -> dict:
     """Time one backward pass of ``prompt`` at growing batch sizes until the peak (or, from two sizes, its linear
     extrapolation) would pass ``cap_gb``; the fastest per output dim under the cap wins, else the smallest tried
@@ -270,20 +268,18 @@ def pick_batch(model, tok, prompt: dict, cap_gb: float, max_seq_len: int, sizes=
 
     A probe can pass the memory limit (MLX's is no hard cap: Qwen3.8-27B's 2-dim probe peaked at 96.4 GB under 91);
     the watchdog (swap growth, critical pressure) is the guard."""
-    import mlx.core as mx
-    from ..jlens.fit import fit
     runs = []
     # The process's first backward pass also builds its kernels: run the smallest size once before timing.
-    fit(model, tok, [prompt], dim_batch=sizes[0], max_seq_len=max_seq_len, dim_limit=sizes[0], log=lambda _m: None,
-        prefix_chunk=PREFIX_CHUNK, source_layers=source_layers)
-    for B in sizes:
+    jfit.fit(model, tok, [prompt], dim_batch=GROW[0], max_seq_len=max_seq_len, dim_limit=GROW[0],
+             log=lambda _m: None, prefix_chunk=PREFIX_CHUNK, source_layers=source_layers)
+    for B in GROW:
         if len(runs) >= 2:
             a, b = runs[-2], runs[-1]
             slope = (b["peak_gb"] - a["peak_gb"]) / max(1, b["B"] - a["B"])
             if b["peak_gb"] + slope * (B - b["B"]) + window_gb > cap_gb:
                 break
-        lens = fit(model, tok, [prompt], dim_batch=B, max_seq_len=max_seq_len, dim_limit=B, log=lambda _m: None,
-                   prefix_chunk=PREFIX_CHUNK, source_layers=source_layers)
+        lens = jfit.fit(model, tok, [prompt], dim_batch=B, max_seq_len=max_seq_len, dim_limit=B, log=lambda _m: None,
+                        prefix_chunk=PREFIX_CHUNK, source_layers=source_layers)
         st = lens.meta["last"]
         del lens
         mx.clear_cache()
@@ -304,7 +300,6 @@ def pick_batch(model, tok, prompt: dict, cap_gb: float, max_seq_len: int, sizes=
 def _export(lens_dir: Path, J: dict, meta: dict) -> None:
     """The lens, written beside and renamed over: a process stopped mid-write leaves the last whole lens. ``meta``
     names the checkpoint it is for."""
-    import mlx.core as mx
     if not meta.get("checkpoint"):
         raise ValueError("a lens names its checkpoint (lens.json checkpoint)")
     lens_dir.mkdir(parents=True, exist_ok=True)
@@ -324,14 +319,11 @@ def fit_text(w: dict) -> str:
 
 
 def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", trust_remote_code: bool = False,
-        source: Optional[str] = None, deadline: Optional[float] = None, windows: Optional[int] = None, fresh: bool = False, seed: int = 0,
-        window: int = LC.WINDOW, max_depth: int = LC.MAX_DEPTH, batch: Optional[int] = None, mem_cap_gb: Optional[float] = None,
-        memory_limit_gb: Optional[float] = None, max_heldout: Optional[int] = None) -> dict:
+        source: Optional[str] = None, deadline: Optional[float] = None, windows: Optional[int] = None,
+        fresh: bool = False, window: int = LC.WINDOW, max_depth: int = LC.MAX_DEPTH,
+        mem_cap_gb: Optional[float] = None, memory_limit_gb: Optional[float] = None) -> dict:
     """The steps in the module docstring; the result (the ``done`` line's): the lens's name and path, the windows
     fitted in all and in this run, why it stopped (deadline, windows, corpus), the held-out scores, the batch."""
-    import mlx.core as mx
-    from .. import jlens
-    from ..jlens import fit as jfit
     if deadline is None and not windows:
         raise SystemExit("give a deadline (--until HH:MM) or a number of windows (--windows N)")
     short = config.short_name(model_name)
@@ -344,12 +336,12 @@ def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", trust_remot
     n_layers = layer_count(model)
 
     emit(stage="building the corpus")
-    corpus = LC.build(source, tok, seed=seed, window=window, max_depth=max_depth, log=log)
+    corpus = LC.build(source, tok, window=window, max_depth=max_depth, log=log)
     fdir = fit_dir(model_name, corpus.id)
     done0 = 0 if fresh else jfit.checkpoint_done(fdir)
-    held = corpus.heldout()[:max_heldout] if max_heldout else corpus.heldout()
+    held = corpus.heldout()
     if len(held) < 1:
-        raise SystemExit("no held-out window: the held-out documents are all under 48 tokens")
+        raise SystemExit(f"no held-out window: the held-out documents are all under {LC.MIN_TOKENS} tokens")
     log(f"corpus {corpus.id}: {corpus.description}; {len(corpus.held)} documents held out ({len(held)} windows)"
         + ("; a .txt gives shallow windows only (each paragraph's first tokens), so the lens learns nothing about deep positions"
            if corpus.shallow_only else ""))
@@ -363,13 +355,13 @@ def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", trust_remot
         log(f"fitting the {len(sources)} layers the lens is scored at ({', '.join(map(str, sources))}): "
             f"every layer's sums would pass {FULL_STATE_GB:.0f} GB")
     emit(stage="scoring the logit lens")
-    logit = band(heldout_scores(model, tok, held, None, layers), ws)
+    logit = band(heldout_scores(model, held, None, layers), ws)
     compared = None
     in_use = jlens.find_for(model_name)
     if in_use is not None:
         try:
             old = jlens.load(in_use)
-            compared = dict(lens=in_use.name, **band(heldout_scores(model, tok, held, old.jacobians, layers), ws))
+            compared = dict(lens=in_use.name, **band(heldout_scores(model, held, old.jacobians, layers), ws))
             del old
         except Exception as exc:                  # a lens for other weights (wrong width or layers): no comparison
             log(f"could not score {in_use.name} on the held-out windows: {exc}")
@@ -385,20 +377,16 @@ def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", trust_remot
     deepest = max(upcoming, key=lambda w: len(w["ids"]))
     # The cap: given, else under the job's memory limit, else under what is free now.
     cap = mem_cap_gb or (memory_limit_gb - 2 if memory_limit_gb else max(4.0, (gpulock.available() or 0) / gpulock.GB - 8))
-    if batch:
-        probe = dict(B=batch, runs=[], d_out=None, cap_gb=cap, window_s=0.0, peak_gb=None, per_pass_s=None)
-        emit(step="sizing the batch", summary=f"{batch} output dims a pass (given)")
-    else:
-        probe = pick_batch(model, tok, deepest, cap, window, window_gb=fit_state_gb(model_path), source_layers=sources)
-        a_window = f"about {span(probe['window_s'])} a window"
-        log(f"{a_window} ({probe['d_out']} dims, {probe['B']} a pass)")
-        emit(step="sizing the batch", summary=f"{probe['B']} output dims a pass · {probe['per_pass_s']:.2f}s a pass · peak "
-             f"{probe['peak_gb']:.0f} GB (cap {cap:.0f}) · {a_window} {deepest.get('depth', 0)} tokens deep")
-        # No window fits before the deadline: the job fails with that, before anything is written.
-        none_fits = should_stop(time.time(), deadline, probe["window_s"])
-        emit(window_s=probe["window_s"], none_fits=none_fits)
-        if none_fits:
-            raise SystemExit(f"{a_window}: none fits before the deadline")
+    probe = pick_batch(model, tok, deepest, cap, window, window_gb=fit_state_gb(model_path), source_layers=sources)
+    a_window = f"about {span(probe['window_s'])} a window"
+    log(f"{a_window} ({probe['d_out']} dims, {probe['B']} a pass)")
+    emit(step="sizing the batch", summary=f"{probe['B']} output dims a pass · {probe['per_pass_s']:.2f}s a pass · peak "
+         f"{probe['peak_gb']:.0f} GB (cap {cap:.0f}) · {a_window} {deepest.get('depth', 0)} tokens deep")
+    # No window fits before the deadline: the job fails with that, before anything is written.
+    none_fits = should_stop(time.time(), deadline, probe["window_s"])
+    emit(window_s=probe["window_s"], none_fits=none_fits)
+    if none_fits:
+        raise SystemExit(f"{a_window}: none fits before the deadline")
     B = probe["B"]
     if fresh and fdir.exists():
         log(f"--fresh: starting over (removing {fdir})")
@@ -409,7 +397,8 @@ def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", trust_remot
     fmeta["lens"] = lens_target(model_name, fmeta.get("lens"), fdir.name)
     config.atomic_write(meta_path, json.dumps(fmeta, indent=1))
     lens_dir = jlens.lenses_dir(model_name) / fmeta["lens"]
-    log(f"exporting to {lens_dir} after every window (the model reads it from its next load if it is its only lens; else /jlens use {fmeta['lens']})")
+    log(f"exporting to {lens_dir} after every window (the model reads it from its next load if it is its only lens; "
+        f"else metalscope jlens use NAME {fmeta['lens']})")
     hf = jlens.lens_meta(in_use).get("hf_model") if in_use else None
 
     st = dict(last_s=probe["window_s"], t=time.time(), n=0, result=None)
@@ -434,10 +423,10 @@ def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", trust_remot
     def after(sums, done):
         w = wins[done - 1]
         J = {l: (s / done).astype(mx.float16) for l, s in sums.items()}
-        q = band(heldout_scores(model, tok, held, J, layers), ws)
+        q = band(heldout_scores(model, held, J, layers), ws)
         heldout = dict(hit10=q["hit10"], top1=q["top1"], kinds=q["kinds"], logit_hit10=logit["hit10"], logit_top1=logit["top1"],
                        logit_kinds=logit["kinds"], band=ws, windows=len(held), compared=compared)
-        lens_meta = dict(source=f"metalscope /jlens learn, {done} windows of {corpus.description}", n_prompts=done,
+        lens_meta = dict(source=f"metalscope jlens learn, {done} windows of {corpus.description}", n_prompts=done,
                          max_seq_len=window, dim_batch=B, learned_for=short, checkpoint=models.checkpoint_of(short),
                          fitted=time.strftime("%Y-%m-%d"),
                          fit=fdir.name, corpus=corpus.info(), heldout=heldout, **({"hf_model": hf} if hf else {}))
@@ -445,8 +434,9 @@ def run(model_path: str, model_name: str, *, loader: str = "mlx_lm", trust_remot
         del J
         now = time.time()
         st["last_s"], st["t"], st["n"] = now - st["t"], now, st["n"] + 1
-        ev = dict(n=done, of=planned(done), approx=deadline is not None, minutes=round(st["last_s"] / 60, 2), hit10=q["hit10"],
-                  logit_hit10=logit["hit10"], compared=compared["lens"] if compared else None, compared_hit10=compared["hit10"] if compared else None,
+        ev = dict(n=done, of=planned(done), approx=deadline is not None, minutes=round(st["last_s"] / 60, 2),
+                  hit10=q["hit10"], logit_hit10=logit["hit10"], compared=compared["lens"] if compared else None,
+                  compared_hit10=compared["hit10"] if compared else None,
                   kind=w.get("kind"), depth=w.get("depth", 0), lens=lens_dir.name, path=str(lens_dir), B=B,
                   peak_gb=round(mx.get_peak_memory() / gpulock.GB, 1))
         st["result"] = ev

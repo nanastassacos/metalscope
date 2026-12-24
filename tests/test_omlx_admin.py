@@ -1,4 +1,5 @@
 import json
+import re
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,7 @@ from metalscope.omlx import admin as omlx_admin
 from metalscope.omlx.admin import Admin, ServerError
 
 KEY = "sekret-key-123"
+REAL_REOPEN = omlx_admin._reopen     # before conftest stands in for it
 
 
 class Stub(ThreadingHTTPServer):
@@ -157,7 +159,7 @@ def test_status_without_trace_routes(stub, monkeypatch, tmp_path):
     from metalscope.omlx import install
     monkeypatch.setattr(install, "omlx_version", lambda app: max(install.TESTED_OMLX))
     hook = dict(exists=False, current=False)
-    monkeypatch.setattr(install, "hook_state", lambda app: hook)
+    monkeypatch.setattr(install, "hook_state", lambda: hook)
     stub.trace = False
     out = []
     omlx_admin.status(Admin(base_url=stub.url, api_key=KEY), log=out.append, app=tmp_path / "oMLX.app")
@@ -284,7 +286,7 @@ def test_settings_of_a_loaded_model_wait_for_a_running_job(settings_file, stub, 
     monkeypatch.setattr(state, "running", lambda exclude=None: dict(job="pirate-cal-1", kind="calibrate", name="pirate"))
     with pytest.raises(SystemExit) as exc:
         cli.main(["omlx", "settings", "alpha", "mtp_enabled=true"])
-    assert str(exc.value) == ("cannot change alpha's settings now: a job is running: calibrating pirate (/scope jobs); "
+    assert str(exc.value) == ("cannot change alpha's settings now: a job is running: calibrating pirate (metalscope jobs); "
                               "wait for it or stop it: metalscope jobs cancel pirate-cal-1")
     assert not any(m == "PUT" for m, _ in stub.calls) and stub.models["alpha"]["loaded"]
     cli.main(["omlx", "settings", "beta", "mtp_enabled=true"])
@@ -319,6 +321,76 @@ def test_restart_runs_omlx_start_when_the_cli_restart_leaves_it_down(tmp_path):
     assert "running `omlx start`" in out[-1]
 
 
+def test_restart_opens_the_app_again_when_it_runs_without_the_hook(stub, tmp_path, monkeypatch):
+    """An oMLX started from the Dock or at login: its server has no routes and
+    a restart through the app would start it the same. Stopped, the app quit (that one, by its pid), then opened
+    with the hook's environment (cli_start). Only then: a tested version, the hook, the routes missing, the
+    app cli_start opens running without the hook's directory in its environment: one metalscope opened is left."""
+    import subprocess as sp
+    import types
+    from metalscope.omlx import install
+    monkeypatch.setattr(omlx_admin, "_reopen", REAL_REOPEN)          # conftest's stand-in off, the others kept
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app, fake = tmp_path / "oMLX.app", tmp_path / "omlx"
+    fake.write_text("")
+    hooked = f"PYTHONPATH={install.hook_dir()}"
+    good = dict(version="0.8.9", current=True, pids="411\n", env="HOME=/x TERM=y", alive=0)
+    state = dict(good)
+    monkeypatch.setattr(install, "DEFAULT_APP", app)
+    monkeypatch.setattr(install, "omlx_version", lambda a: state["version"])
+    monkeypatch.setattr(install, "TESTED_OMLX", {"0.8.9"})
+    monkeypatch.setattr(install, "hook_state", lambda: dict(current=state["current"]))
+    monkeypatch.setattr(omlx_admin, "server_url", lambda: stub.url)
+    ran = []
+
+    def run(cmd, **k):
+        ran.append(cmd[:3])
+        if state.get("raises") == cmd[1:2]:
+            raise sp.TimeoutExpired(cmd, 150)
+        if cmd[:2] == ["kill", "411"] and not state.get("stays"):
+            state["alive"] = 1                           # kill -0's code from here on: no such process
+        out = dict(pgrep=state["pids"], ps=f"{app}/Contents/MacOS/oMLX {state['env']}").get(cmd[0], "")
+        return types.SimpleNamespace(returncode=state["alive"] if cmd[:2] == ["kill", "-0"] else 0, stdout=out)
+    monkeypatch.setattr(omlx_admin.subprocess, "run", run)
+    admin = Admin(base_url=stub.url, api_key=KEY)
+    stub.trace = False
+    assert omlx_admin._reopen(admin, fake) == "411"
+    assert ["pgrep", "-f", f"^{re.escape(str(app))}{omlx_admin.APP_PROC}"] in ran    # the app cli_start opens
+    for change in (dict(version="0.8.5"), dict(version=None), dict(current=False), dict(pids=""),
+                   dict(pids="411\n412\n"), dict(env=f"HOME=/x {hooked}"), dict(env="")):   # opened by us; unreadable
+        state.update(change)
+        assert omlx_admin._reopen(admin, fake) is None, change
+        state.update(good)
+    assert omlx_admin._reopen(admin, None) is None                                   # no CLI to stop and start it
+    stub.trace = True
+    assert omlx_admin._reopen(admin, fake) is None                                   # the routes are there
+    stub.trace = False
+    monkeypatch.setattr(omlx_admin, "APP_SETTLE", 0)
+    monkeypatch.setattr(omlx_admin, "QUIT_WAIT", 0.2)
+    monkeypatch.setattr(omlx_admin, "_app_to_open", lambda: app)
+
+    def restart():
+        ran.clear(), stub.calls.clear()
+        out = []
+        omlx_admin.restart(admin, cli=fake, down_timeout=0.1, log=out.append)
+        return [c for c in ran if c[0] not in ("pgrep", "lsof", "ps") and c[:2] != ["kill", "-0"]], out
+    cmds, out = restart()
+    assert cmds == [[str(fake), "stop"], ["kill", "411"], ["open", "-g", "-a"], [str(fake), "start"]]
+    assert ("POST", "/admin/api/server/restart") not in stub.calls
+    assert out[0].startswith("restart requested via oMLX.app opened again")
+    state.update(good, env=f"HOME=/x {hooked}")          # now ours and the routes still missing: the API, no quit
+    cmds, out = restart()
+    assert cmds == [] and ("POST", "/admin/api/server/restart") in stub.calls
+    state.update(good, stays=True)                       # the app does not quit: said, the server restarted as it is
+    cmds, out = restart()
+    assert cmds == [[str(fake), "stop"], ["kill", "411"]] and ("POST", "/admin/api/server/restart") in stub.calls
+    assert out[0] == "oMLX.app did not quit: its server restarts without metalscope"
+    state.update(good, raises=["stop"])                  # `omlx stop` hangs: no traceback, the API's restart
+    cmds, out = restart()
+    assert cmds == [[str(fake), "stop"]] and ("POST", "/admin/api/server/restart") in stub.calls
+    assert out[0].startswith("opening oMLX.app again failed (")
+
+
 def test_restart_gives_up_when_server_stays_down():
     admin = Admin(base_url=f"http://127.0.0.1:{free_port()}", api_key=KEY)
     with pytest.raises(ServerError, match="not reachable"):
@@ -328,32 +400,48 @@ def test_restart_gives_up_when_server_stays_down():
 def test_the_server_pid_is_the_one_listening_on_its_port_not_any_omlx_server(monkeypatch):
     """A stray omlx-server (a test copy on another port) must not be taken for the server: the pid comes from the
     process listening on the server's port, pgrep only when lsof finds none."""
-    import subprocess as sp
     calls = []
 
-    def run(cmd, **k):
+    def run(cmd, timeout):
         calls.append(cmd)
-        return sp.CompletedProcess(cmd, 0, stdout={"lsof": "91797\n", "pgrep": "7681\n91797\n"}[cmd[0]], stderr="")
+        return {"lsof": "91797\n", "pgrep": "7681\n91797\n"}[cmd[0]]
 
-    monkeypatch.setattr(omlx_admin.subprocess, "run", run)
-    assert omlx_admin._pid("http://127.0.0.1:8008") == "91797"
+    monkeypatch.setattr(omlx_admin.proc, "run_out", run)
+    assert omlx_admin.server_pid("http://127.0.0.1:8008") == "91797"
     assert calls[0][:3] == ["lsof", "-nP", "-iTCP:8008"]
-    monkeypatch.setattr(omlx_admin.subprocess, "run", lambda cmd, **k: sp.CompletedProcess(
-        cmd, 0, stdout="" if cmd[0] == "lsof" else "7681\n", stderr=""))
-    assert omlx_admin._pid("http://127.0.0.1:8008") == "7681"
+    monkeypatch.setattr(omlx_admin.proc, "run_out", lambda cmd, timeout: "" if cmd[0] == "lsof" else "7681\n")
+    assert omlx_admin.server_pid("http://127.0.0.1:8008") == "7681"
+
+
+def test_a_hung_lsof_does_not_hang_omlx_stop(tmp_path, monkeypatch):
+    """lsof (and footprint, vmmap) have hung machine-wide, stuck in the kernel: server_pid gives up on it after
+    TOOL_TIMEOUT without waiting for it, and pgrep answers."""
+    import time
+    for name, body in (("lsof", "sleep 30"), ("pgrep", "echo 7681")):
+        f = tmp_path / name
+        f.write_text(f"#!/bin/sh\n{body}\n")
+        f.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setattr(omlx_admin.proc, "TOOL_TIMEOUT", 1.5)   # pgrep's too: 0.3 s was short of a busy machine's sh
+    t = time.time()
+    assert omlx_admin.server_pid("http://127.0.0.1:8008") == "7681"
+    assert time.time() - t < 10                                 # lsof sleeps 30
 
 
 def test_omlx_start_opens_the_menu_bar_app_first_when_it_is_not_running(tmp_path, monkeypatch):
     """`omlx start` left to open oMLX.app itself can fail to control it (0.8.2): the app quits, the server has
     nothing to restart it and the icon comes and goes at each later start. Opened first, in the background, once."""
     import types
+    from metalscope.omlx import install
     ran = []
     monkeypatch.setattr(omlx_admin.subprocess, "run", lambda cmd, **k: ran.append(cmd) or types.SimpleNamespace(returncode=0))
     monkeypatch.setattr(omlx_admin, "APP_SETTLE", 0)
     app = tmp_path / "oMLX.app"
     monkeypatch.setattr(omlx_admin, "_app_to_open", lambda: app)
     omlx_admin.cli_start(tmp_path / "omlx", "--timeout", "120")
-    assert ran == [["open", "-g", "-a", str(app)], [str(tmp_path / "omlx"), "start", "--timeout", "120"]]
+    hook = install.hook_dir()                # oMLX reads the hook from the app's environment (install.hook_env)
+    assert ran == [["open", "-g", "-a", str(app), "--env", f"PYTHONPATH={hook}"],
+                   [str(tmp_path / "omlx"), "start", "--timeout", "120"]]
     ran.clear()
     monkeypatch.setattr(omlx_admin, "_app_to_open", lambda: None)             # running, or not installed
     omlx_admin.cli_start(tmp_path / "omlx")

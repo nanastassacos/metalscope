@@ -15,11 +15,13 @@ the hyper-connection streams flattened on models that have them (``shape``). On 
 and W the running sum; a concept's push spans its block (``block``) and the sweep tries its own layers
 (``steer_layers``).
 
-``next_logprobs(ids, start, lookup=True)`` reads ``ids`` once, teacher-forced, and gives each token from ``start`` on
-its log-probability given the ones before it, and each of those rows' NEXT_TOP likeliest next tokens (``NextLp``);
+``next_logprobs(ids, start, lookup=True, *, run, rows, stop, fed)`` reads ``ids`` once, teacher-forced, and gives
+each token from ``start`` on its log-probability given the ones before it, and each of those rows' NEXT_TOP likeliest next tokens (``NextLp``);
 ``lookup=False`` leaves out what the model's n-gram lookup adds to the residual (Flash Next's PLE), at every position
 (lookup.py: the dock's engram inspection). Only for a model with a lookup. Each engine can be called off mid-read
-(``Stopped``): MLX between its chunks (``run``), ds4 by dropping its request (``stop``).
+(``Stopped``): MLX between its chunks (``run``), ds4 by dropping its request (``stop``). Every engine takes the same
+keyword-only hooks and uses its own: MLX ``run(fn)`` runs each chunk of ``rows`` rows, a hosted engine drops
+the request once ``stop`` (a threading.Event) is set and calls ``fed(rows, chunk)`` as each forward's record comes.
 
 ``MlxEngine.load`` loads a copy of the checkpoint in this process (engines/mlx.py), ``HostedEngine.open(host, served)``
 measures on the model a hosted engine's server serves (hosted/engine.py: ds4-server, llama-server; llama.cpp reads
@@ -33,9 +35,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 import numpy as np
+
+from .. import models
 
 # The texts that end a turn in the families metalscope serves (Qwen, DeepSeek V4); each engine adds the tokenizer's
 # own eos id.
@@ -120,7 +124,8 @@ class Engine:
     def generate(self, ids: list[int], adds: Optional[dict[int, np.ndarray]], max_tokens: int) -> tuple[list[int], bool]:
         raise NotImplementedError
 
-    def next_logprobs(self, ids: list[int], start: int, lookup: bool = True) -> NextLp:
+    def next_logprobs(self, ids: list[int], start: int, lookup: bool = True, *, run: Optional[Callable] = None,
+                      rows: Optional[int] = None, stop=None, fed: Optional[Callable] = None) -> NextLp:
         raise NotImplementedError(f"the {self.kind} engine reads no next-token log-probabilities")
 
     def close(self) -> None:
@@ -130,7 +135,6 @@ class Engine:
 def checked(engine: Engine) -> Engine:
     """The engine, once its shape is its checkpoint's (models.check_shape: recorded the first time); otherwise closed,
     and EngineUnavailable saying which differs."""
-    from .. import models
     s = engine.shape
     try:
         models.check_shape(engine.served, models.shape_of(s.n_layers, s.hc, s.d_model))

@@ -1,5 +1,5 @@
-"""/jlens learn: the corpus (a directory, a .txt, the default), the fit child on a tiny model, the deadline, the
-lens-learn job in the GPU window, which lens a model uses (find_for, /jlens use) and the routes."""
+"""jlens learn: the corpus (a directory, a .txt, the default), the fit child on a tiny model, the deadline, the
+lens-learn job in the GPU window, which lens a model uses (find_for, jlens use) and the routes."""
 import datetime as dt
 import io
 import json
@@ -13,6 +13,7 @@ import pytest
 from metalscope import cli, gpulock, jlens, models
 from metalscope.jlens import corpus as LC
 from metalscope.learn import command as Cmd, job as J, lens_fit_gpu as F, lens_job as LJ, spawn, state
+from metalscope.omlx import admin as omlx_admin
 from tests.helpers import fake_child, scope_client, tiny_llama
 from tests.test_lens import FakeAdmin, fake_lens
 
@@ -352,7 +353,7 @@ def test_the_child_fits_exports_after_every_window_and_resumes(home, notes, monk
     out2, lines2 = child_run(monkeypatch, home, notes, windows=2, mem_cap_gb=50)
     assert any("resuming the fit" in l for l in lines2) and out2["windows"] == 5 and out2["this_run"] == 2
     assert out2["lens"] == out["lens"] and jlens.load(d).meta["n_prompts"] == 5
-    # In use now (/jlens use): the next run writes a new directory, never into a lens a model reads.
+    # In use now (jlens use): the next run writes a new directory, never into a lens a model reads.
     jlens.use(out["lens"], "m")
     out3, _ = child_run(monkeypatch, home, notes, windows=1, mem_cap_gb=50)
     assert out3["lens"] == out["lens"] + "-2" and out3["windows"] == 6
@@ -411,7 +412,7 @@ def window(home, monkeypatch):
     (home / "corpus").mkdir(parents=True, exist_ok=True)
     (home / "corpus" / LC.WIKITEXT_FILE).write_text(json.dumps([words(200)]))
     (home / "corpus" / LC.CODE_FILE).write_text(json.dumps(dict(files={"a.py": "x = 1\n"})))
-    monkeypatch.setattr(gpulock, "wait_no_loading", lambda admin, **k: True)
+    monkeypatch.setattr(omlx_admin, "wait_no_loading", lambda admin, **k: True)
     monkeypatch.setattr(gpulock, "wait_available", lambda need, **k: True)
     monkeypatch.setattr(gpulock, "available", lambda: 100 * gpulock.GB)
     killed = []
@@ -461,7 +462,7 @@ def test_the_plan_counts_the_windows_the_child_resumes_from(home, notes, monkeyp
     """The plan's corpus id is the child's by default: the same window, depth and seed (jlens.corpus's)."""
     import inspect
     defaults = {k: p.default for k, p in inspect.signature(F.run).parameters.items()}
-    assert (defaults["window"], defaults["max_depth"], defaults["seed"]) == (LC.WINDOW, LC.MAX_DEPTH, 0)
+    assert (defaults["window"], defaults["max_depth"]) == (LC.WINDOW, LC.MAX_DEPTH) and "seed" not in defaults
     plan = spawn.lens_learn_plan("m", None, windows=1, source=str(notes))
     assert plan["corpus_id"] == LC.build(str(notes), Tok()).id
 
@@ -568,7 +569,7 @@ def test_the_learn_routes_plan_start_or_say_why_not(client, home, notes, monkeyp
     out = r.json()
     assert r.status_code == 200 and out["job"].startswith("lens-learn-m-")
     assert started[0][-11:] == ["jlens", "learn", "m", str(notes.resolve()), "--until", "07:30", "--fresh", "--job", out["job"],
-                                "--origin", "pi"]
+                                "--origin", "server"]
     st = json.loads((state.job_dir(out["job"]) / "state.json").read_text())
     assert (st["kind"], st["until"], st["outcome"]) == ("lens-learn", "07:30", None)
     assert client.post("/scope/api/lens/learn", json=dict(model="m")).status_code == 409
@@ -589,13 +590,6 @@ def test_the_use_route_and_the_jobs_list(client, home):
     assert r["live"] is None                                 # no tracer installed: read when tracing starts
     assert jlens.find_for("m") == new                        # the choice
     assert client.get("/scope/api/lens?model=m").json()["path"] == str(new)
-    d = state.job_dir("lens-learn-m-9")
-    d.mkdir(parents=True)
-    (d / "state.json").write_text(json.dumps(dict(kind="lens-learn", job="lens-learn-m-9", name="m", outcome="done", pid=1,
-                                                  started=1.0, result=dict(windows=11, lens="m-learned-20261014",
-                                                                           heldout=dict(hit10=0.21, logit_hit10=0.15)))))
-    brief = client.get("/scope/api/jobs").json()["jobs"][-1]
-    assert brief["fit"] == dict(windows=11, hit10=0.21, logit_hit10=0.15, lens="m-learned-20261014")
 
 
 def test_lens_learn_and_use_on_the_command_line(home, capsys):

@@ -1,57 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { LARGE_ROWS, LARGE_W, PAIR_NOTE, type StreamView, largeFits, streamPair } from "../board.ts";
-import { Dock } from "../dock.ts";
-import { type Live, onEvent } from "../state.ts";
+import { LARGE_ROWS, LARGE_W, PAIR_GAP, PAIR_NOTE, pairFit, streamCap, type StreamView, largeFits, largeLeft, largeLens, RIGHT_L, SCOPE_L, streamPair } from "../board.ts";
+import { type Dock } from "../dock.ts";
+import { DENSE, HC, NEXT, dockFor, tick } from "./fixtures/large-models.ts";
+import { RECIPE, capLines } from "../draw.ts";
 
 // The large layout (board.ts largeFits): a terminal of 223 by 60 or more. Every frame the dock's lines exactly, each its
 // width; under the size, the board as ever; SETTLING through both lenses; RESIDUAL STREAM's two views, each with its
-// own focus.
+// own focus (under MAP on a model with experts, ROUTING SPREAD AND USAGE in its place: spread.test.ts).
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 const text = (lines: string[]) => lines.map((l) => plain(l).replace(/^  /, "").trimEnd());
-const tick = () => new Promise((r) => setTimeout(r, 0));
-const piTheme = { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) => s, bold: (s: string) => s };
-
-interface Model { name: string; L: number; E: number; k: number; layers: number; read: number; streams: number; shares: boolean; moe: boolean }
-const HC: Model = { name: "hc", L: 12, E: 256, k: 4, layers: 48, read: 24, streams: 4, shares: true, moe: true };          // V4-like: 4 streams, grids 32 by 8
-const NEXT: Model = { name: "next", L: 48, E: 512, k: 10, layers: 48, read: 16, streams: 1, shares: true, moe: true };     // Flash Next-like: 1 stream, grids 32 by 16
-const DENSE: Model = { name: "dense", L: 0, E: 0, k: 0, layers: 24, read: 8, streams: 1, shares: false, moe: false };      // no experts, one view
-
-/** Reply token `i` of model `m`: both lenses over `m.read` layers, routed at every MoE layer, its writes. */
-function tok(m: Model, i: number): any {
-	const experts: number[] = [], w: number[] = [];
-	for (let l = 0; l < m.L; l++) for (let j = 0; j < m.k; j++) { experts.push((i * 7 + l * 13 + j * 31) % m.E); w.push(j ? 20 : 120); }
-	const at = Array.from({ length: m.read }, (_, j) => Math.round(((j + 1) * m.layers) / m.read) - 1);
-	const lens = (from: number) => at.map((l) => [l, l >= from ? 100 + i : 7, l >= from ? ` w${i}` : " the"]);
-	const writes: number[] = [], shares: number[] = [];
-	for (let l = 0; l < m.layers; l++) {
-		for (let s = 0; s < m.streams; s++) writes.push(1 + ((i * 3 + l + s) % 7) / 10);
-		shares.push(l ? 0.05 + ((i + l) % 5) / 50 : 0);
-	}
-	return { type: "token", rid: "r", i, id: 100 + i, text: ` w${i}`, p: i % 5 ? 0.95 : 0.3, entropy: 0.5,
-		alts: Array.from({ length: 9 }, (_, a) => [` a${a}`, 0.04 - a * 0.004]), n_layers: m.layers,
-		lens: lens(m.layers - 12), lens_by: "jlens", lens_logit: lens(m.layers - 4),
-		...(m.moe ? { experts, expert_w: w, expert_k: m.k } : {}), writes, write_k: m.streams, ...(m.shares ? { shares } : {}) };
-}
-
-function dockFor(m: Model, rows: number, n = 60) {
-	const live: Live = { base: "http://h", clientId: "", level: "on", connected: true, experts: true, lens: true, writes: true };
-	onEvent(live, { type: "start", rid: "r", model: m.name });
-	for (let i = 0; i < n; i++) onEvent(live, tok(m, i));
-	onEvent(live, { type: "end", rid: "r", n_tokens: n, trace_id: "T" });
-	const grid = { cols: 32, rows: m.E / 32, pos: Array.from({ length: m.E }, (_, e) => e), num_experts: m.E, n_layers: m.layers };
-	const host: any = { live, captions: false, close() {}, unfocus() {}, fetchJson: async (url: string) => (url.includes("/experts/grid") ? grid : null), steerModel: () => m.name };
-	const d = new Dock({ terminal: { rows }, requestRender() {} }, piTheme, host);
-	d.stepIn(-1);
-	return { d, host, live };
-}
-
 function framed(out: string[], rows: number, width: number, at: string): string[] {
 	assert.equal(out.length, rows, `${at}: ${out.length} lines`);
 	for (const l of out) assert.equal(visibleWidth(l), width, `${at}: ${plain(l)}`);
-	const failed = text(out).find((l) => l.includes("the dock: "));
+	const failed = text(out).find((l) => /(?<![\w-])top: (?!its )/.test(l));
 	assert.equal(failed, undefined, `${at}: ${failed}`);
 	return text(out);
 }
@@ -94,22 +58,56 @@ test("large layout: a column or a line under its size, the board as ever; a pane
 	assert.ok(isLarge(framed(d.render(255), 63, 255, "back")));
 });
 
-test("large layout, SETTLING: the lens in use over the other; a layer a line each where the lines hold both, else the other shares lines; s changes their places", async () => {
-	const heads = (lines: string[]) => lines.flatMap((l) => l.match(/SETTLING {2}(J-lens|logit lens)( · layers share lines)?/)?.[0] ?? []);
-	const a = dockFor(NEXT, 63);   // 16 layers a lens: both a line each
-	a.d.render(255);
+test("large layout: the right column from the header's rule down, REPLY over the left two columns, taller; under 223 by 60 REPLY the whole width", async () => {
+	for (const [width, rows] of [[223, 60], [255, 63], [300, 80]] as const) {
+		const { d } = dockFor(HC, rows, 400);
+		d.render(width);
+		await tick();
+		const lines = framed(d.render(width), rows, width, `${width}x${rows}`), reply = lines.findIndex((l) => l.startsWith("REPLY"));
+		assert.equal(reply, 2, "REPLY under the header's rule");
+		assert.match(lines[reply], /│ EXPERTS/, `${width}x${rows}: EXPERTS beside REPLY`);
+		const rule = lines.findIndex((l, i) => i > reply && l.startsWith("────"));
+		assert.ok(rule - reply - 1 > 6, `${width}x${rows}: the reply ${rule - reply - 1} lines`);
+		assert.ok(lines.slice(reply, -2).every((l) => l.includes("│")), `${width}x${rows}: the right column every line`);
+	}
+	const { d } = dockFor(HC, 60);
+	d.render(222);
 	await tick();
-	assert.deepEqual(heads(text(a.d.render(255))), ["SETTLING  J-lens", "SETTLING  logit lens"]);
-	const b = dockFor(HC, 63);     // 24 layers a lens: the one in use a line each
-	b.d.render(255);
+	const lines = framed(d.render(222), 60, 222, "222x60");
+	assert.ok(lines[2].startsWith("REPLY") && !lines[2].includes("│"), "the board as ever: REPLY the whole width");
+});
+
+test("large layout, SETTLING: one grid, the lens in view's, under LENS in its column; s swaps it; under MAP RESIDUAL STREAM (experts), else blank", async () => {
+	const { d } = dockFor(HC, 63);
+	d.render(255);
 	await tick();
-	const lines = text(b.d.render(255));
-	assert.deepEqual(heads(lines), ["SETTLING  J-lens", "SETTLING  logit lens · layers share lines"]);
-	const from = lines.findIndex((l) => l.includes("SETTLING  J-lens")), to = lines.findIndex((l) => l.includes("SETTLING  logit lens"));
-	assert.equal(to - from, 1 + 24, "the J-lens: its heading and 24 layers, a line each");
-	keys(b.d, "s");
-	(b.d as any).stopSwap();   // the swap's animation over
-	assert.deepEqual(heads(text(b.d.render(255))), ["SETTLING  logit lens", "SETTLING  J-lens · layers share lines"]);
+	const lines = text(d.render(255));
+	const lens = lines.findIndex((l) => /^ ?LENS /.test(l)), settle = lines.findIndex((l) => l.startsWith("SETTLING"));
+	assert.ok(lens > 0 && settle > lens, "SETTLING under LENS, at the column's left");
+	assert.equal(lines.filter((l) => l.includes("SETTLING")).length, 1, "one grid");
+	const under = (ls: string[]) => ls.map((l) => l.slice(SCOPE_L + 3, 255 - 2 - 3 - RIGHT_L).trim());
+	assert.match(under(lines)[lens], /^RESIDUAL STREAM/, "under MAP: RESIDUAL STREAM, on LENS's line");
+	const dense = dockFor(DENSE, 63);
+	dense.d.render(255);
+	await tick();
+	const dl = text(dense.d.render(255)), dlens = dl.findIndex((l) => /^ ?LENS /.test(l));
+	assert.ok(dlens > 0 && under(dl.slice(dlens, -2)).every((l) => !l), "without experts: blank under MAP");
+	const grid = () => d.render(255).slice(settle + 1, settle + 4);   // its colours: the lens in view's
+	const was = grid();
+	keys(d, "s");
+	(d as any).stopSwap();   // the swap's animation over
+	assert.notDeepEqual(grid(), was, "s: the other lens's grid");
+	assert.ok(text(d.render(255))[settle].startsWith("SETTLING"), "in the same place");
+});
+
+test("largeLeft, largeLens: the reply as much text as the full-width strip, giving way to LENS's least, past it where LENS has its most; ? off the reply first", () => {
+	assert.deepEqual(largeLeft(59, 253, 149, 21, 60), { reply: 10, room: 34 });
+	assert.deepEqual(largeLeft(54, 253, 149, 21, 60, 5), { reply: 6, room: 33 }, "? takes the reply's lines (to REPLY_ROWS) first");
+	assert.deepEqual(largeLeft(40, 253, 149, 21, 60), { reply: 6, room: 19 }, "LENS under its least: the reply at REPLY_ROWS");
+	assert.deepEqual(largeLeft(100, 253, 149, 21, 60), { reply: 25, room: 60 }, "LENS at its most: the rest to the reply");
+	assert.deepEqual(largeLens(33, [15, 27], 6), [26, 6], "SETTLING the board's most, the telescope the rest up to its most");
+	assert.deepEqual(largeLens(50, [15, 27], 6), [27, 22], "past the telescope's most, SETTLING");
+	assert.deepEqual(largeLens(18, [15, 27], 6), [15, 2], "the telescope keeps its least");
 });
 
 test("streamPair: spikes by stream beside largest (layers) where the model has them; the stored ones where it has both and they differ; one view alone", () => {
@@ -168,22 +166,132 @@ test("large layout, RESIDUAL STREAM: a model with one view draws it alone, the c
 	assert.equal(host.panel, "TOKENS");
 });
 
-test("large layout, EXPERTS: two rows of grids, the token's experts and the legend, the same lines for every token; ↑/↓ its layer; enter opens it full size on the layer page", async () => {
+test("large layout, EXPERTS: rows of grids to EXPERTS_SHARE of the column (all 12 layers here), the token's experts and the legend, the same lines for every token; ↑/↓ its layer; enter opens it full size on the layer page", async () => {
 	const { d, host } = dockFor(HC, 63);
 	d.render(255);
 	await tick();
 	const lines = text(d.render(255)), col = (l: string) => l.split(" │ ").at(-1)!;
-	const head = lines.findIndex((l) => /layers \d+-\d+ of 12/.test(l));
-	assert.match(col(lines[head]), /^layers \d+-\d+ of 12 · 256 experts/, "six layers");
-	assert.equal(col(lines[head]).match(/layers (\d+)-(\d+)/)!.slice(1).map(Number).reduce((a, b) => b - a), 5, "six layers");
+	const head = lines.findIndex((l) => /L\d+-L\d+ · 12 MoE layers/.test(l));
+	assert.match(col(lines[head]), /^L3-L47 · 12 MoE layers · 256 experts/, "the model's layers (every fourth routed), from 0");
+	assert.ok(col(lines[head]).match(/L(\d+)-L(\d+)/)!.slice(1).map(Number).reduce((a, b) => b - a) > 5 * 4, "more than two rows of three");
+	const spread = lines.findIndex((l) => col(l).startsWith("ROUTING SPREAD AND USAGE"));
+	assert.equal(spread, 2 + 2 + 4 * 5 + 8 + 1, "EXPERTS: its 12 layers in four rows of three (fewer than EXPERTS_SHARE holds), the list of 4, the legend, its rule");
 	assert.ok(lines.some((l) => col(l).startsWith("EXPERTS FOR")) && lines.some((l) => col(l).startsWith("bright:")), "the list and the legend");
 	keys(d, TAB);   // EXPERTS
-	const layer = () => text(d.render(255)).map(col).find((l) => l.includes("▸ layer"))!.match(/▸ layer (\d+)/)![1];
+	const layer = () => text(d.render(255)).map(col).find((l) => l.includes("▸ L"))!.match(/▸ L(\d+)/)![1];
 	const was = layer();
 	keys(d, "\x1b[B");
-	assert.equal(+layer(), +was + 1, "↓ the next layer");
+	assert.equal(+layer(), +was + 4, "↓ the next MoE layer, four model layers on");
 	keys(d, "\r");
 	const page = framed(d.render(255), 63, 255, "the layer page");
-	assert.ok(!isLarge(page) && page.some((l) => /^EXPERTS › layer/.test(l)), "enter: full size, the layer page");
+	assert.ok(!isLarge(page) && page.some((l) => /^EXPERTS › L\d+ /.test(l)), "enter: full size, the layer page");
 	assert.equal(host.panel, "EXPERTS");
+});
+
+test("? on a panel full size (its number): its recipe over the layout's keys, up to 6 lines, the panel the rest; every line whole from 100 by 36", async () => {
+	const said = (lines: string[]) => { const at = lines.map((l) => /^─{20}/.test(l)).lastIndexOf(true); return lines.slice(at + 1); };
+	for (const [width, rows] of [[100, 36], [223, 60]] as const) {
+		const { d, host } = dockFor(HC, rows);
+		d.render(width);
+		await tick();
+		for (const [key, name] of [["1", "TOKENS"], ["2", "MAP"], ["3", "LENS"], ["4", "EXPERTS"], ["5", "STREAM"]] as const) {
+			keys(d, key);
+			host.captions = true;
+			const at = `${name} at ${width}x${rows}`, lines = framed(d.render(width), rows, width, at), foot = said(lines);
+			const want = capLines(RECIPE[name], width - 3, 6);
+			assert.deepEqual(foot.slice(0, want.length), want.map((l) => l.trimEnd()), at);
+			assert.ok(foot.length === want.length + 1 && /panel/.test(foot.at(-1)!), `${at}: the layout's keys under it`);
+			assert.ok(RECIPE[name].split("\n").every((l) => lines.includes(l)), `${at}: every line whole`);
+			host.captions = false;
+			keys(d, key);   // the board again
+		}
+	}
+});
+
+test("large layout, RESIDUAL STREAM: on a very wide terminal a view keeps the board's width (streamCap), the columns past it blank", async () => {
+	const { d } = dockFor(HC, 130);
+	d.render(640);
+	await tick();
+	const marks = framed(d.render(640), 130, 640, "640x130").find((l) => /│ +L0 .* L0 /.test(l)) ?? "";
+	const [a, b] = [...marks.matchAll(/L0 /g)].map((x) => x.index);
+	assert.equal(b - a, streamCap(HC.layers) + PAIR_GAP, marks);
+});
+
+test("large layout, RESIDUAL STREAM: a very wide terminal shows every view the model has, none twice; tab stops on each; s changes none while all show", async () => {
+	const { d, host } = dockFor(HC, 130);
+	d.render(640);
+	await tick();
+	const names = () => [...(text(d.render(640)).find((l) => /spikes \(hc\) {2}/.test(l)) ?? "").matchAll(/(spikes|largest) \((hc|layers)\)/g)].map((x) => x[0]);
+	assert.deepEqual(names(), ["spikes (hc)", "largest (layers)", "largest (hc)", "spikes (layers)"]);
+	keys(d, TAB, TAB, TAB, TAB, TAB);   // LENS, EXPERTS, then STREAM's four views
+	assert.equal(host.panel, "STREAM");
+	keys(d, "s");
+	assert.deepEqual(names(), ["spikes (hc)", "largest (layers)", "largest (hc)", "spikes (layers)"]);
+	keys(d, TAB);
+	assert.equal(host.panel, "TOKENS");
+	keys(d, "\x1b[Z", "\x1b[Z", "\x1b[Z", "\x1b[Z");
+	assert.equal(host.panel, "STREAM");
+	keys(d, "\x1b[Z");
+	assert.equal(host.panel, "EXPERTS");
+	// Narrower again: the first two, as before.
+	assert.equal([...(text(d.render(255)).find((l) => /spikes \(hc\) {2}/.test(l)) ?? "").matchAll(/(spikes|largest) \((hc|layers)\)/g)].length, 2);
+});
+
+test("large layout, RESIDUAL STREAM: as many views as fit (pairFit), at its boundary; a model of 64 or 100 layers a column a layer each (streamCap)", async () => {
+	assert.ok(pairFit(155, 48) === 2 && pairFit(156, 48) === 3 && pairFit(0, 48) === 2, "two at least, a third from 3 × 50 + 2 gaps");
+	const shown = (lines: string[]) => [...(lines.find((l) => /spikes \(hc\) {2}/.test(l)) ?? "").matchAll(/(spikes|largest) \((hc|layers)\)/g)].length;
+	for (const [width, n] of [[327, 2], [328, 3]] as const) {
+		const { d } = dockFor(HC, 130);
+		d.render(width);
+		await tick();
+		assert.equal(shown(framed(d.render(width), 130, width, `${width}x130`)), n, `${width} columns: ${n} views`);
+	}
+	for (const layers of [64, 100]) {
+		const m = { ...HC, name: `hc${layers}`, layers, read: layers / 4 }, { d } = dockFor(m, 130);
+		d.render(640);
+		await tick();
+		const lines = framed(d.render(640), 130, 640, `${layers} layers`), marks = lines.find((l) => /│ +L0 .* L0 /.test(l)) ?? "";
+		const at = [...marks.matchAll(/L0 /g)].map((x) => x.index);
+		assert.ok(streamCap(layers) === layers && at.length === shown(lines) && at.length >= 2, `${layers} layers: ${at.length} views`);
+		assert.ok(at.slice(1).every((x, i) => x - at[i] === layers + PAIR_GAP), `${layers} layers: a view ${layers} wide: ${at}`);
+	}
+});
+
+test("large layout, RESIDUAL STREAM: after a resize the same frame's key line and ? are about the views now shown (pairN of this frame, not the last); s view only while a view is not shown", async () => {
+	const { d, host } = dockFor(HC, 130), term = (d as any).tui.terminal;
+	d.render(640);
+	await tick();
+	const foot = (lines: string[]) => text(lines).at(-1)!;
+	keys(d, TAB, TAB, TAB);   // LENS, EXPERTS, STREAM's second of four views
+	assert.match(foot(d.render(640)), /^tab stream · /, "640: a view after it");
+	assert.doesNotMatch(foot(d.render(640)), /s view/, "640: every view shown, s changes none: not offered");
+	term.rows = 63;
+	assert.match(foot(d.render(255)), /^tab tokens · .*s view/, "narrowed to 255: the second the last of two, the first frame; two of four shown, s offered");
+	// ? on the fourth view at 640, narrowed: the first frame explains the view now in focus (the second of two).
+	const e = dockFor(HC, 130), et = (e.d as any).tui.terminal;
+	e.d.render(640);
+	await tick();
+	keys(e.d, TAB, TAB, TAB, TAB, TAB);
+	e.host.captions = true;
+	const said = (lines: string[]) => text(lines).slice(-6).join("\n");
+	const wide = said(e.d.render(640));
+	et.rows = 63;
+	const first = said(e.d.render(255)), second = said(e.d.render(255));
+	assert.ok(first === second && first !== wide, `the first frame's ?: ${first.slice(0, 80)} / ${second.slice(0, 80)}`);
+	assert.equal(host.panel, "STREAM");
+});
+
+test("mini dock at a large terminal size: s changes STREAM's view (the large layout's views are not the mini's)", async () => {
+	for (const [w, h] of [[255, 63], [200, 63]] as const) {
+		const { d, host } = dockFor(HC, h);
+		d.render(w);
+		await tick();
+		d.render(w);
+		keys(d, "m");
+		const title = () => text(d.render(w)).find((l) => /RESIDUAL STREAM/.test(l)) ?? "";
+		assert.match(title(), /tracking spikes \(hc\)/, `${w}x${h}`);
+		keys(d, "s");
+		assert.match(title(), /tracking largest \(hc\)/, `${w}x${h}: s the next view`);
+		assert.ok(host.stream === "largest (hc)" && host.streamPair === undefined, `${w}x${h}: ${host.stream} ${JSON.stringify(host.streamPair)}`);
+	}
 });

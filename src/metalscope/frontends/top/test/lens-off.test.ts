@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { DULL, MAP_CELL_LINES, MAP_LINES, MINI_WIDTH, ROWS_A_TICK, SWEEP_MAX_TICKS, boardKeys, dull, dullLines, dullPace, PANELS } from "../board.ts";
+import { DULL, MAP_CELL_LINES, MAP_LINES, MINI_WIDTH, ROWS_A_TICK, SCOPE_L, SWEEP_MAX_TICKS, boardKeys, dull, dullLines, dullPace } from "../board.ts";
 import { Dock, LENS_OFF, SETTLE_MOST } from "../dock.ts";
 import { SWEEP_TICK_MS } from "../lookup.ts";
 import { COLOURS, LABELS, colourCode, dockTheme } from "../draw.ts";
@@ -60,12 +60,12 @@ async function dockAt(rows: number, at: number, o: { lens?: boolean; read?: numb
 	if (o.steer) live.steer = { parts: [{ name: "calm", layer: 20, strength: 0.4 }] } as any;
 	const data = { model: "M", at, steps: (o.steps ?? STEPS).map((layers, i) => ({ name: SIZES[i], n: o.ns?.[i] ?? layers.length, layers, tps: null, replies: 0 })) }, sent: number[] = [], said: string[] = [];
 	const grid = { cols: 32, rows: 12, pos: Array.from({ length: 384 }, (_, e) => e), num_experts: 384, n_layers: 48 };
-	const host: any = { live, captions: false, close() {}, unfocus() {}, panel: o.panel ?? "LENS", steerModel: () => "M",
+	const host: any = { live, captions: false, panel: o.panel ?? "LENS", steerModel: () => "M",
 		fetchJson: async (url: string) => (url.includes("/experts/grid") ? grid : null), now: o.clock && (() => o.clock!.t),
 		steer: async (a: string) => (said.push(a), []), steering: async () => ({ model: "M", concepts: [] }),
 		lensLayers: async (step?: number) => (step !== undefined && (sent.push(step), (data.at = step)), structuredClone(data)) };
 	const d = new Dock({ terminal: { rows, columns: 200 }, requestRender() {} }, { getColorMode: () => "truecolor" }, host);
-	d.stepIn(30);
+	d.sel = 30;
 	if (o.full) d.handleInput("3");
 	d.render(100);
 	await tick();
@@ -449,7 +449,7 @@ test("dull, dullLines, dullPace: every colour toward the background, the text ke
 	assert.deepEqual(dullPace(24), { rows: 2, ticks: 12 });
 	assert.deepEqual(dullPace(25), { rows: 4, ticks: 7 });
 	assert.deepEqual(dullPace(73), { rows: 8, ticks: 10 });
-	const keys = (shut: "" | "off" | "none") => boardKeys("LENS", true, false, PANELS, false, true, true, true, "", 200, "", false, shut);
+	const keys = (shut: "" | "off" | "none") => boardKeys("LENS", { steered: true, layers: true, w: 200, shut });
 	assert.match(keys(""), /↑\/↓ layer · -\/\+ layers · enter edit · x off · s other lens/);
 	assert.equal(keys("off"), "tab experts · ←/→ token · + lenses · x off · 1-6 panel · ? explain · esc back");
 	assert.equal(keys("none"), "tab experts · ←/→ token · -/+ layers · x off · 1-6 panel · ? explain · esc back");
@@ -507,4 +507,20 @@ test("LENS's title keeps the step's count: shorter forms, then a shorter switch,
 	const one = r.tokens[30];
 	assert.deepEqual([38, 28, 24].map((w) => tail(one, w)), ["J-lens | ▮▮▯ medium · 16 layers", "J-lens | ▮▮▯ medium 16", "J-lens | ▮▮▯ 16"]);
 	d.dispose();
+});
+
+test("large layout, SETTLING through - +: the same line at every step, SETTLE_MOST lines of layers at most, a step of fewer a layer a line", async () => {
+	const frames: string[][] = [];
+	for (const s of [0, 1, 2, 3]) {   // 3: the smallest step of 4 layers
+		const { d } = await dockAt(s === 3 ? 90 : 63, s % 3, { steps: s === 3 ? [[11, 23, 35, 47], REAL[1], REAL[2]] : REAL, ns: s === 3 ? [4, 16, 24] : REAL_N });
+		d.render(255);
+		await tick();
+		frames.push(text(d.render(255)).map((l) => l.slice(0, SCOPE_L).trimEnd()));
+		d.dispose();
+	}
+	const at = (ls: string[]) => ls.findIndex((l) => l.startsWith("SETTLING")), tall = (ls: string[]) => ls.slice(at(ls) + 1).findIndex((l) => !l || l.startsWith("─"));
+	assert.ok(at(frames[2]) > 0 && tall(frames[2]) === SETTLE_MOST, `SETTLING at ${at(frames[2])}, ${tall(frames[2])} lines`);
+	for (const [s, ls] of frames.slice(0, 3).entries()) assert.deepEqual([at(ls), tall(ls)], [at(frames[2]), tall(frames[2])], `step ${s}`);
+	assert.equal(tall(frames[3]), 4, "4 layers: 4 lines, on a taller terminal too");
+	assert.notDeepEqual(frames[0].slice(at(frames[0])), frames[2].slice(at(frames[2])), "its bands the step's");
 });

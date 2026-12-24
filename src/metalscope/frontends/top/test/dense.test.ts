@@ -30,7 +30,7 @@ function dockAt(rows: number, o: { moe?: boolean; two?: boolean; dense?: boolean
 	for (let i = 0; i < 30; i++) onEvent(live, tok(i, { moe: o.moe, two: o.two || (o.mixed && i % 2 === 0) }));
 	onEvent(live, { type: "end", rid: "r", n_tokens: 30, trace_id: "T" });
 	if (!o.dense) live.dense = undefined;
-	const host: any = { live, captions: false, close() {}, unfocus() {}, mini: !!o.mini, panel: o.panel ?? "LENS",
+	const host: any = { live, captions: false, mini: !!o.mini, panel: o.panel ?? "LENS",
 		fetchJson: async (u: string) => (o.asked?.push(u), null), layoutChanged() {} };
 	const d = new Dock({ terminal: { rows, columns: 200 }, requestRender() {} }, { getColorMode: () => "truecolor" }, host);
 	return { d, host, live };
@@ -56,7 +56,7 @@ test("no experts: the mini dock gives the lights' room to MAP and SETTLING, no b
 	const map = lines.findIndex((l) => /^MAP /.test(l)), settle = lines.findIndex((l) => /^SETTLING\b/.test(l));
 	assert.ok(map === 1 && settle > map + MINI_MAP[2], `MAP right under the token, past its most:\n${lines.join("\n")}`);
 	assert.ok(!lines.slice(settle, -1).some((l) => l === ""), "SETTLING to the key line");
-	assert.ok(view(dockAt(52, { moe: true, mini: true }).d, MINI_WIDTH).some((l) => /^[▸ ] layer \d+ of \d+$/.test(l)), "experts: the lights");
+	assert.ok(view(dockAt(52, { moe: true, mini: true }).d, MINI_WIDTH).some((l) => /^[▸ ] MoE \d+ of \d+$/.test(l)), "experts: the lights");
 	// Without lights MAP takes the lines, past its most, at any height.
 	const tall = view(dockAt(120, { dense: true, mini: true }).d, MINI_WIDTH), m = tall.findIndex((l) => /^MAP /.test(l)), s = tall.findIndex((l) => /^SETTLING\b/.test(l));
 	assert.ok(tall.length === 120 && m === 1 && s - m - 1 > 60 && tall.slice(m + 1, s).every((l) => /^▀+$/.test(l)), `120 rows: MAP ${s - m - 1} lines`);
@@ -67,7 +67,6 @@ test("no experts: the mini dock gives the lights' room to MAP and SETTLING, no b
 test("no experts, model by model: 4 does nothing; another model without experts too; an MoE model's reply never loses it", async () => {
 	const { d, live } = dockAt(52, { dense: true });
 	d.render(100);
-	d.stepIn(-1);
 	d.handleInput("4");
 	assert.ok(!view(d).some((l) => /EXPERTS/.test(l)));
 	// Another model without experts.
@@ -138,7 +137,7 @@ test("mini dock, a model without experts: no routing asked", async () => {
 test("one lens: LENS's page draws it across the width under its name; the sentence only where the reply has tokens with two; s other lens only with two", () => {
 	const page = (o: any) => {
 		const { d } = dockAt(52, { ...o, panel: "LENS" });
-		d.stepIn(15);
+		d.sel = 15;
 		d.render(100);
 		d.handleInput("3");
 		return view(d);
@@ -152,7 +151,7 @@ test("one lens: LENS's page draws it across the width under its name; the senten
 	assert.ok(two.some((l) => /^both lenses · ↑\/↓ the layer in both/.test(l)));
 	const keys = (o: any) => {
 		const { d } = dockAt(34, { ...o, panel: "LENS" });
-		d.stepIn(15);
+		d.sel = 15;
 		return view(d).slice(-2).join(" ");
 	};
 	assert.ok(!/s other lens/.test(keys({})) && /s other lens/.test(keys({ two: true })), keys({ two: true }));
